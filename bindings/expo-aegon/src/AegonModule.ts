@@ -2,10 +2,22 @@ import { requireNativeModule } from 'expo-modules-core';
 
 export interface NativeTokenEvent {
   requestId: string;
-  sessionId: string;
   tokenId: number;
-  piece: string;
-  index: number;
+  text: string;
+}
+
+export interface NativeHardwareEvent {
+  engineId: string;
+  type: string;
+  route: string;
+  reason: string | null;
+  waitedMs: number;
+  job: number;
+}
+
+export interface NativeLogEvent {
+  level: string;
+  message: string;
 }
 
 export interface NativePackProgressEvent {
@@ -50,8 +62,44 @@ export interface NativeModelSpec {
   readonly drafter?: NativeDownloadDrafterSpec | null;
 }
 
+export interface NativeModelInfo {
+  id: string;
+  name: string;
+  family: string;
+  license: string;
+  memoryBytes: number;
+  maxContextLen: number;
+  vocabSize: number;
+  hasVision: boolean;
+  isMoE: boolean;
+  maxLoops: number;
+  vtcmBytes: number;
+}
+
+export interface NativeLoadResult {
+  engineId: string;
+  route: string;
+  model: NativeModelInfo;
+}
+
+export interface NativeGenerateResult {
+  job: number;
+  route: string;
+  fellBack: boolean;
+  fallbackReason: string | null;
+  hardwareWaitMs: number;
+  firstOutputMs: number;
+  totalMs: number;
+  stopped: boolean;
+  prefillTokens: number;
+  prefillMs: number;
+  decodeTokens: number;
+  decodeMs: number;
+  vtcmBytes: number;
+}
+
 export interface NativeSessionStats {
-  activeBackend: string;
+  route: string;
   prefillTokens: number;
   prefillMs: number;
   decodeTokens: number;
@@ -77,7 +125,7 @@ export interface NativeVisionStats {
   imageTokens: number;
   encodeMs: number;
   loadMs: number;
-  encoderBackend: string;
+  encoderRoute: string;
 }
 
 export interface NativeSessionLoops {
@@ -90,36 +138,68 @@ export interface NativeImageInput {
   maxTokens?: number;
 }
 
-export interface NativeGenerateResult {
-  text: string;
-  tokenCount: number;
-  cancelled: boolean;
-  stats: NativeSessionStats;
-}
-
 export interface NativeEventSubscription {
   remove(): void;
 }
 
 export interface ExpoAegonNativeModule {
   readonly IMAGE_MARKER?: string;
+  readonly CURRENT_JOB?: number;
 
-  createEngine(options: {
-    backend?: string;
-    numThreads?: number;
-    dspLibDir?: string;
-    vkCachePath?: string;
-    maxContextLen?: number;
-    speculativeMode?: string;
-  }): Promise<string>;
-  destroyEngine(engineId: string): Promise<void>;
+  getDeviceTotalRamBytes(): number;
+  isHexagonAvailable(): boolean;
+  isSupported(route: string): boolean;
+  abiVersion(): number;
+  statusName(status: number): string;
+  setLogger(enabled: boolean): void;
 
-  loadModel(engineId: string, modelPath: string): Promise<string>;
-  freeModel(modelId: string): Promise<void>;
-  modelHasVision(modelId: string): Promise<boolean>;
+  verifyModel(modelPath: string): Promise<void>;
+  load(
+    modelPath: string,
+    options: {
+      route?: string;
+      threads?: number;
+      lowPriority?: boolean;
+      npuWaitMs?: number;
+      dspLibDir?: string;
+      vkCachePath?: string;
+      maxContextLen?: number;
+      speculativeMode?: string;
+      moeTopK?: number;
+    }
+  ): Promise<NativeLoadResult>;
+  unload(engineId: string): Promise<void>;
+  getModelInfo(engineId: string): Promise<NativeModelInfo>;
+  getRoute(engineId: string): Promise<string>;
+  isHardwareYielded(engineId: string): Promise<boolean>;
+  yieldHardware(engineId: string, timeoutMs: number): Promise<boolean>;
+  resumeHardware(engineId: string): Promise<void>;
+  cancel(engineId: string, job: number): Promise<void>;
+  stopGeneration(requestId: string): Promise<boolean>;
+  modelHasVision(engineId: string): Promise<boolean>;
+  modelMaxContext(route: string, modelPath: string): Promise<number>;
+  tokenize(engineId: string, text: string, addBos: boolean): Promise<number[]>;
+  trimMemory(level: number): Promise<number>;
+
+  generate(
+    engineId: string,
+    prompt: string,
+    options: {
+      job?: number;
+      maxNewTokens?: number;
+      maxContextLen?: number;
+      temperature?: number;
+      topP?: number;
+      topK?: number;
+      seed?: number;
+      speculativeMode?: string;
+      images?: NativeImageInput[];
+    },
+    requestId: string
+  ): Promise<NativeGenerateResult>;
 
   createSession(
-    modelId: string,
+    engineId: string,
     options: {
       maxContextLen?: number;
       temperature?: number;
@@ -129,6 +209,16 @@ export interface ExpoAegonNativeModule {
       speculativeMode?: string;
     }
   ): Promise<string>;
+  destroySession(sessionId: string): Promise<void>;
+  resetSession(sessionId: string): Promise<void>;
+  sessionMaxContext(sessionId: string): Promise<number>;
+  setSampling(
+    sessionId: string,
+    temperature: number,
+    topP: number,
+    topK: number,
+    seed: number
+  ): Promise<void>;
   setDraftModel(sessionId: string, draftModelDir: string | null): Promise<void>;
   setLoops(
     sessionId: string,
@@ -136,26 +226,29 @@ export interface ExpoAegonNativeModule {
     shareAttentionCache: boolean
   ): Promise<void>;
   getLoops(sessionId: string): Promise<NativeSessionLoops>;
-  resetSession(sessionId: string): Promise<void>;
-  destroySession(sessionId: string): Promise<void>;
-
-  tokenize(modelId: string, text: string, addBos: boolean): Promise<number[]>;
-
-  generate(
+  prefill(sessionId: string, tokens: number[]): Promise<void>;
+  prefillMultimodal(
     sessionId: string,
     prompt: string,
-    maxNewTokens: number,
-    requestId: string
-  ): Promise<NativeGenerateResult>;
-  generateMultimodal(
+    images: NativeImageInput[]
+  ): Promise<void>;
+  decodeStep(sessionId: string): Promise<number>;
+  sessionGenerate(
     sessionId: string,
     prompt: string,
-    images: NativeImageInput[],
-    maxNewTokens: number,
+    options: {
+      job?: number;
+      maxNewTokens?: number;
+      maxContextLen?: number;
+      temperature?: number;
+      topP?: number;
+      topK?: number;
+      seed?: number;
+      speculativeMode?: string;
+      images?: NativeImageInput[];
+    },
     requestId: string
   ): Promise<NativeGenerateResult>;
-  cancelGeneration(sessionId: string): Promise<boolean>;
-
   getStats(sessionId: string): Promise<NativeSessionStats>;
   getSpecStats(sessionId: string): Promise<NativeSpecStats>;
   getVisionStats(sessionId: string): Promise<NativeVisionStats>;
@@ -171,8 +264,6 @@ export interface ExpoAegonNativeModule {
   ): Promise<void>;
   cancelPack(requestId: string | null): Promise<boolean>;
 
-  getDeviceTotalRamBytes(): number;
-  isHexagonAvailable(): boolean;
   downloadModel(
     spec: NativeModelSpec,
     options: {
@@ -200,6 +291,14 @@ export interface ExpoAegonNativeModule {
   addListener(
     eventName: 'onToken',
     listener: (event: NativeTokenEvent) => void
+  ): NativeEventSubscription;
+  addListener(
+    eventName: 'onHardwareEvent',
+    listener: (event: NativeHardwareEvent) => void
+  ): NativeEventSubscription;
+  addListener(
+    eventName: 'onLog',
+    listener: (event: NativeLogEvent) => void
   ): NativeEventSubscription;
   addListener(
     eventName: 'onPackProgress',

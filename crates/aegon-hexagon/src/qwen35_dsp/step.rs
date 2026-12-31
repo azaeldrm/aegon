@@ -8,6 +8,13 @@ impl Qwen35HexagonSession {
         self.model.yield_dsp();
     }
 
+    pub fn force_yield_dsp(&mut self) {
+        if let Some(ref mut moe) = self.moe {
+            let _ = moe.pause_step_link();
+        }
+        self.model.force_yield_dsp();
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         let rp = self.next_rope_pos()?;

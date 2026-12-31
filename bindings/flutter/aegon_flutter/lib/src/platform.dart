@@ -15,49 +15,85 @@ abstract class AegonPlatform {
     instance = MethodChannelAegonPlatform();
   }
 
-  /// Stream of token events emitted by native generation calls.
+  /// Stream of token events emitted by active generation calls.
   Stream<AegonTokenEvent> get tokenEvents;
 
-  /// Stream of progress events emitted by native model packing calls.
+  /// Stream of hardware events emitted by loaded engines.
+  Stream<AegonHardwareEventPayload> get hardwareEvents;
+
+  /// Stream of diagnostic log entries emitted by the native logger.
+  Stream<AegonLogEvent> get logEvents;
+
+  /// Stream of progress events emitted by model packing calls.
   Stream<AegonPackProgressEvent> get packProgressEvents;
 
-  /// Stream of progress events emitted by native model download calls.
+  /// Stream of progress events emitted by model download calls.
   Stream<AegonDownloadProgressEvent> get downloadProgressEvents;
 
-  /// Creates an engine and returns its native handle ID.
-  Future<String> createEngine(AegonEngineOptions options);
+  /// Loads a model from [modelPath] and returns its handle, route, and metadata.
+  Future<AegonLoadResult> load(String modelPath, AegonOptions options);
 
-  /// Closes an engine and its associated models and sessions.
-  Future<void> closeEngine(String engineId);
+  /// Closes an engine and its associated sessions.
+  Future<void> close(String engineId);
+
+  /// Validates [modelPath] without loading weights.
+  Future<void> verifyModel(String modelPath);
+
+  /// Returns whether [route] is supported on this device.
+  Future<bool> isSupported(Route route);
+
+  /// Enables or disables native log event forwarding.
+  Future<void> setLogger(bool enabled);
+
+  /// Runs a generation job on [engineId].
+  Future<GenerateResult> generate(
+    String engineId,
+    String requestId,
+    String prompt,
+    GenerateOptions options,
+  );
+
+  /// Cancels the running job matching [job] (or the current job when 0).
+  Future<void> cancel(String engineId, {int job = aegonCurrentJob});
+
+  /// Requests that a running listener stop cleanly after the current piece.
+  Future<bool> stopGeneration(String requestId);
+
+  /// Pauses at the next safe point and releases NPU/GPU.
+  Future<bool> yieldHardware(String engineId, {int timeoutMs = 1000});
+
+  /// Clears any active hardware yield request.
+  Future<void> resumeHardware(String engineId);
+
+  /// Returns whether [engineId] currently has an active yield request.
+  Future<bool> isHardwareYielded(String engineId);
+
+  /// Returns the route the next job on [engineId] will try first.
+  Future<Route> getRoute(String engineId);
+
+  /// Returns whether the loaded model embeds a vision encoder.
+  Future<bool> modelHasVision(String engineId);
 
   /// Queries the maximum loadable context length in tokens for [modelPath].
-  Future<int> modelMaxContext(String engineId, String modelPath);
-
-  /// Sets active MoE experts per token on [engineId] for subsequent loads.
-  Future<void> setMoeTopK(String engineId, int topK);
+  Future<int> modelMaxContext(Route route, String modelPath);
 
   /// Reclaims memory across active sessions according to [level].
   Future<int> trimMemory(AegonTrimLevel level);
 
-  /// Loads a model on [engineId] from [path] and returns its native handle ID.
-  Future<String> loadModel(String engineId, String path);
+  /// Tokenizes [text] with [engineId] into vocabulary token IDs.
+  Future<Int32List> tokenize(
+    String engineId,
+    String text, {
+    bool addBos = true,
+  });
 
-  /// Closes a model and its associated sessions.
-  Future<void> closeModel(String modelId);
-
-  /// Returns whether [modelId] embeds a vision encoder.
-  Future<bool> modelHasVision(String modelId);
-
-  /// Tokenizes [text] with [modelId] into vocabulary token IDs.
-  Future<Int32List> tokenize(String modelId, String text, {bool addBos = true});
-
-  /// Creates a session for [modelId] and returns its native handle ID.
-  Future<String> createSession(String modelId, AegonSessionOptions options);
+  /// Creates a stateful session attached to [engineId].
+  Future<String> createSession(String engineId, AegonSessionOptions options);
 
   /// Resets the KV cache and counters for [sessionId].
   Future<void> resetSession(String sessionId);
 
-  /// Cancels active work and closes [sessionId].
+  /// Closes [sessionId] and frees its KV cache.
   Future<void> closeSession(String sessionId);
 
   /// Returns the effective context length in tokens for [sessionId].
@@ -68,7 +104,7 @@ abstract class AegonPlatform {
     String sessionId, {
     required double temperature,
     double topP = 0.95,
-    int topK = 40,
+    int topK = 64,
     int seed = 0,
   });
 
@@ -98,27 +134,15 @@ abstract class AegonPlatform {
   /// Decodes and returns the next vocabulary token ID for [sessionId].
   Future<int> decodeStep(String sessionId);
 
-  /// Runs streaming text generation for [sessionId] under [requestId].
-  Future<AegonGenerationResult> generate(
-    String sessionId,
-    String requestId,
-    String prompt, {
-    int maxNewTokens = 256,
-  });
-
-  /// Runs streaming multimodal generation for [sessionId] under [requestId].
-  Future<AegonGenerationResult> generateMultimodal(
+  /// Runs a generation turn on [sessionId].
+  Future<GenerateResult> sessionGenerate(
     String sessionId,
     String requestId,
     String prompt,
-    List<AegonImage> images, {
-    int maxNewTokens = 256,
-  });
+    GenerateOptions options,
+  );
 
-  /// Cancels generation on [sessionId] (optionally matching [requestId]).
-  Future<bool> cancelGeneration(String sessionId, {String? requestId});
-
-  /// Returns cumulative timing and backend statistics for [sessionId].
+  /// Returns cumulative timing and route statistics for [sessionId].
   Future<AegonStats> getStats(String sessionId);
 
   /// Returns cumulative speculative decoding statistics for [sessionId].

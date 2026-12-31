@@ -34,6 +34,12 @@ pub trait Dory2DspBackend: Send + Sync {
     fn invoke_dory2_step(&self, args: &mut [RemoteArg]) -> Result<(), String>;
     fn ensure_active(&self) -> Result<(), String>;
     fn yield_resources(&self);
+    fn force_yield_resources(&self) {
+        self.yield_resources();
+    }
+    fn is_dropped(&self) -> bool {
+        false
+    }
     fn vtcm_bytes(&self) -> u64;
     fn hmx_enabled(&self) -> bool {
         false
@@ -57,7 +63,7 @@ impl FastRpcDory2Backend {
         rpc.enable_unsigned_pd()?;
         let uri = rpc.dsp_skel_uri()?;
         let handle = rpc.open(uri)?;
-        let init_out = match rpc.dsp_init_with_udma(handle, 4, 8 * 1024 * 1024) {
+        let init_out = match rpc.dsp_init_with_udma_watched(handle, 4, 8 * 1024 * 1024) {
             Ok(out) => out,
             Err(e) => {
                 rpc.close(handle);
@@ -143,11 +149,19 @@ impl Dory2DspBackend for FastRpcDory2Backend {
     }
 
     fn ensure_active(&self) -> Result<(), String> {
-        self.lease.ensure_active(&self.rpc, self.handle)
+        self.lease.ensure_active_watched(&self.rpc, self.handle)
     }
 
     fn yield_resources(&self) {
         self.lease.yield_resources(&self.rpc, self.handle);
+    }
+
+    fn force_yield_resources(&self) {
+        self.lease.force_yield_resources(&self.rpc, self.handle);
+    }
+
+    fn is_dropped(&self) -> bool {
+        self.lease.is_dropped()
     }
 
     fn vtcm_bytes(&self) -> u64 {
@@ -1013,6 +1027,14 @@ impl Dory2HexagonModel {
 
     pub fn yield_dsp(&self) {
         self.backend.yield_resources();
+    }
+
+    pub fn force_yield_dsp(&self) {
+        self.backend.force_yield_resources();
+    }
+
+    pub fn is_dsp_dropped(&self) -> bool {
+        self.backend.is_dropped()
     }
 }
 

@@ -103,7 +103,7 @@ public class AegonModelStore internal constructor(
     /**
      * Downloads and SHA-256-verifies [spec] (blocking; call off the main thread).
      * When `wifiOnly` is `true`, requires `android.permission.ACCESS_NETWORK_STATE` and a Wi-Fi or Ethernet connection.
-     * @throws AegonCancelledException on cancellation, [IllegalArgumentException] if `wifiOnly` has no [Context], or [AegonException] on error.
+     * @throws AegonException on cancellation, invalid request, permission error, or I/O failure.
      */
     @JvmOverloads
     public fun download(
@@ -148,7 +148,7 @@ public class AegonModelStore internal constructor(
 
     /**
      * Returns `true` if [spec] (and its drafter when [includeDrafter] is `true`) is present with a valid verification marker.
-     * @throws AegonException with [AegonStatus.ERR_INVALID_ARG] if file names or URLs in [spec] are invalid.
+     * @throws AegonException with [ErrorKind.INVALID_USE] if file names or URLs in [spec] are invalid.
      */
     @JvmOverloads
     public fun isDownloaded(spec: AegonModelSpec, includeDrafter: Boolean = true): Boolean {
@@ -226,25 +226,28 @@ public class AegonModelStore internal constructor(
             ctx.getSystemService(ConnectivityManager::class.java)
         } catch (e: SecurityException) {
             throw AegonException(
-                AegonStatus.ERR_IO,
+                ErrorKind.PERMISSION,
+                false,
                 "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
                 e,
             )
-        } ?: throw AegonException(AegonStatus.ERR_IO, "ConnectivityManager is unavailable.")
+        } ?: throw AegonException(ErrorKind.INTERNAL, false, "ConnectivityManager is unavailable.")
         val network = try {
             cm.activeNetwork
         } catch (e: SecurityException) {
             throw AegonException(
-                AegonStatus.ERR_IO,
+                ErrorKind.PERMISSION,
+                false,
                 "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
                 e,
             )
-        } ?: throw AegonException(AegonStatus.ERR_IO, "No active Wi-Fi or Ethernet connection.")
+        } ?: throw AegonException(ErrorKind.INTERNAL, false, "No active Wi-Fi or Ethernet connection.")
         val capabilities = try {
             cm.getNetworkCapabilities(network)
         } catch (e: SecurityException) {
             throw AegonException(
-                AegonStatus.ERR_IO,
+                ErrorKind.PERMISSION,
+                false,
                 "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
                 e,
             )
@@ -256,7 +259,7 @@ public class AegonModelStore internal constructor(
                     capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
                 )
         if (!isWifiOrEthernet) {
-            throw AegonException(AegonStatus.ERR_IO, "wifiOnly is set, but the active network is not Wi-Fi or Ethernet.")
+            throw AegonException(ErrorKind.INTERNAL, false, "wifiOnly is set, but the active network is not Wi-Fi or Ethernet.")
         }
         return connectionFactory ?: { url -> network.openConnection(url) as HttpURLConnection }
     }
@@ -280,9 +283,9 @@ public class AegonModelStore internal constructor(
 
     private fun ModelFileDownloadException.toAegonException(): AegonException =
         when (kind) {
-            ModelFileDownloadException.Kind.CANCELLED -> AegonCancelledException(message ?: "Download cancelled.", cause)
-            ModelFileDownloadException.Kind.INVALID -> AegonException(AegonStatus.ERR_INVALID_ARG, message ?: "Invalid download request.", cause)
-            ModelFileDownloadException.Kind.IO -> AegonException(AegonStatus.ERR_IO, message ?: "Download failed.", cause)
+            ModelFileDownloadException.Kind.CANCELLED -> AegonException(ErrorKind.CANCELLED, false, message ?: "Download cancelled.", cause)
+            ModelFileDownloadException.Kind.INVALID -> AegonException(ErrorKind.INVALID_USE, false, message ?: "Invalid download request.", cause)
+            ModelFileDownloadException.Kind.IO -> AegonException(ErrorKind.INTERNAL, false, message ?: "Download failed.", cause)
         }
 
     private companion object {

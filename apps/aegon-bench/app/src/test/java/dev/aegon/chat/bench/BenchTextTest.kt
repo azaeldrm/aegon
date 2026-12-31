@@ -38,13 +38,13 @@ class BenchTextTest {
     assertEquals("Failed during prefill", said(engine, loaded))
     assertEquals("Failed during decode", said(engine, writing))
     assertEquals("The model could not be read", said(FileNotFoundException("x"), notLoaded))
-    assertEquals("Not enough memory for this model", said(AegonNativeException(AegonNative.STATUS_ERR_OOM, ""), loaded))
-    assertNull(BenchText.failure(AegonNativeException(AegonNative.STATUS_ERR_OOM, ""), loaded).detail)
+    assertEquals("Not enough memory for this model", said(AegonNativeException(AegonNative.STATUS_ERR_OUT_OF_MEMORY, ""), loaded))
+    assertNull(BenchText.failure(AegonNativeException(AegonNative.STATUS_ERR_OUT_OF_MEMORY, ""), loaded).detail)
     assertEquals(
       "This model has no room for the 640 tokens of the test",
-      said(AegonNativeException(-6, "prefill failed: context length exceeded"), loaded),
+      said(AegonNativeException(AegonNative.STATUS_ERR_INPUT_TOO_LONG, "prefill failed: context length exceeded"), loaded),
     )
-    assertEquals("Failed during prefill", said(AegonNativeException(-6, "device lost"), loaded))
+    assertEquals("Failed during prefill", said(AegonNativeException(AegonNative.STATUS_ERR_HARDWARE_FAILED, "device lost"), loaded))
   }
 
   @Test

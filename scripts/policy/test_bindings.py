@@ -32,22 +32,22 @@ class Packaging(PolicyTest):
 class Contracts(ContractsTest):
     def test_binding_mirrors(self):
         self.tampered("binding-mirrors", (
-            (self.SDK + self.KOTLIN + "Backend.kt", "VULKAN(3)", "VULKAN(4)", "Backend is"),
-            (self.SDK + self.KOTLIN + "AegonStatus.kt", "ERR_IO(-2)", "ERR_IO(-3)", "AegonStatus is"),
+            (self.SDK + self.KOTLIN + "Route.kt", "CPU(3)", "CPU(4)", "Route is"),
+            (self.SDK + self.KOTLIN + "ErrorKind.kt", "NPU_BUSY(5)", "NPU_BUSY(9)", "ErrorKind is"),
             (self.SDK + self.KOTLIN + "AegonOptions.kt", "OFF(2)", "OFF(3)", "SpeculativeMode is"),
             (self.SDK + self.KOTLIN + "AegonTrimLevel.kt", "COMPLETE(80)", "COMPLETE(90)", "AegonTrimLevel is"),
             (self.EXPO_NATIVE, "PACK_PROFILE_Q3_S = 2", "PACK_PROFILE_Q3_S = 3", "PACK_PROFILE_* is"),
-            (self.APP_NATIVE, "BACKEND_VULKAN = 3", "BACKEND_VULKAN = 2", "BACKEND_* is"),
+            (self.APP_NATIVE, "ROUTE_CPU = 3", "ROUTE_CPU = 2", "ROUTE_* is"),
             (self.APP_NATIVE, "TRIM_LEVEL_COMPLETE = 80", "TRIM_LEVEL_COMPLETE = 60", "TRIM_LEVEL_COMPLETE must be 80"),
-            (self.EXPO + "src/index.ts", "Cancelled = -7", "Cancelled = -6", "AegonStatusCode is"),
+            (self.EXPO + "src/index.ts", "Cancelled = 7", "Cancelled = 99", "AegonStatusCode is"),
             (self.EXPO + "src/index.ts", "'<__aegon_image__>'", "'<image>'", "image marker differs"),
         ))
         self.assertClean("binding-mirrors", dict(self.FLUTTER_OVERLAY))
         for path, old, new, expected in (
-            (self.FLUTTER_DART_CONTRACT, "'createEngine'", "'makeEngine'", "value mismatch"),
-            (self.FLUTTER_KT_CONTRACT, '  const val METHOD_CREATE_ENGINE = "createEngine"\n', "", "only in Dart"),
+            (self.FLUTTER_DART_CONTRACT, "'load'", "'loadModel'", "value mismatch"),
+            (self.FLUTTER_KT_CONTRACT, '  const val METHOD_LOAD = "load"\n', "", "only in Dart"),
             (self.FLUTTER_DART_CONTRACT, "  static const String errorCancelled = 'ERR_CANCELLED';\n", "", "ERR_CANCELLED"),
-            (self.FLUTTER_TYPES, "vulkan('vulkan')", "hybrid('hybrid')", "AegonBackend wire values"),
+            (self.FLUTTER_TYPES, "gpu('gpu')", "hybrid('hybrid')", "Route wire values"),
             (self.FLUTTER_TYPES, "off('off')", "disabled('disabled')", "AegonSpeculativeMode wire values"),
             (self.FLUTTER_TYPES, "q3S('q3_s')", "q2M('q2_m')", "AegonPackProfile wire values"),
             (self.FLUTTER_TYPES, "uiHidden(20)", "uiHidden(30)", "AegonTrimLevel is"),
@@ -59,12 +59,12 @@ class Contracts(ContractsTest):
                 self.assertCaught("binding-mirrors", overlay, expected)
         both_missing = dict(self.FLUTTER_OVERLAY)
         both_missing[self.FLUTTER_DART_CONTRACT] = (
-            both_missing[self.FLUTTER_DART_CONTRACT].decode().replace("  static const String errorIo = 'ERR_IO';\n", "").encode()
+            both_missing[self.FLUTTER_DART_CONTRACT].decode().replace("  static const String errorNpuBusy = 'ERR_NPU_BUSY';\n", "").encode()
         )
         both_missing[self.FLUTTER_KT_CONTRACT] = (
-            both_missing[self.FLUTTER_KT_CONTRACT].decode().replace('  const val ERROR_IO = "ERR_IO"\n', "").encode()
+            both_missing[self.FLUTTER_KT_CONTRACT].decode().replace('  const val ERROR_NPU_BUSY = "ERR_NPU_BUSY"\n', "").encode()
         )
-        self.assertCaught("binding-mirrors", both_missing, "ERR_IO")
+        self.assertCaught("binding-mirrors", both_missing, "ERR_NPU_BUSY")
         for name in ("ModelFileDownloader.kt", "HexagonSupport.kt"):
             sdk_path = f"{self.SDK}{self.KOTLIN}{name}"
             expo_path = f"bindings/expo-aegon/android/src/main/java/expo/modules/aegon/{name}"
@@ -88,7 +88,7 @@ class Contracts(ContractsTest):
         sdk, expo = self.SDK + "src/main/cpp/aegon_jni.cpp", self.EXPO + "android/src/main/cpp/aegon_jni.cpp"
         self.tampered("jni", (
             (expo, '"(IIDIDJ)V"', '"(IIDIJJ)V"', "NativeStats.<init> looks up"),
-            (sdk, '"onTokenBytes", "(I[B)Z"', '"onTokenBytes", "(J[B)Z"', "onTokenBytes looks up"),
+            (sdk, 'kRawTokenSig = "(I[B)Z"', 'kRawTokenSig = "(J[B)Z"', "onTokenBytes looks up"),
             (expo, "env->NewObject(", "env->NewStringUTF(", "breaks on 4-byte UTF-8"),
             (self.SDK + "consumer-rules.pro", "<init>(int, int, double, double, int)", "<init>(int)", "no keep rule"),
             (self.APP + "proguard-rules.pro", "-keep class dev.aegon.chat.engine.**", "-keep class dev.x.**", "no keep rule"),

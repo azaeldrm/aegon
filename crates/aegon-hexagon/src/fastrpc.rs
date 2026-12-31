@@ -1,12 +1,137 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 static RPCMEM_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static DSP_LIBRARY_PATH_LOCK: Mutex<()> = Mutex::new(());
 const DSP_LIBRARY_ENV_KEYS: [&str; 2] = ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"];
 const DSP_DEFAULT_SEARCH_DIRS: [&str; 2] = ["/vendor/dsp/cdsp", "/system/lib/rfsa/adsp"];
+
+pub const DEFAULT_NPU_WAIT_MS: u32 = 2_000;
+pub const DEFAULT_DSP_HANG_TIMEOUT: Duration = Duration::from_millis(3_000);
+pub const RULE8_PHANTOM_BUSY_JOBS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpuAcquireErrorKind {
+    Busy,
+    NotSupported,
+    Broken,
+    Timeout,
+    Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NpuLeaseNotice {
+    Waiting,
+    WaitedMs(f64),
+    DroppedHang,
+    DroppedBroken,
+}
+
+thread_local! {
+    static NPU_WAIT_MS_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static NPU_HANG_TIMEOUT_OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+    static NPU_LEASE_OBSERVER: RefCell<Option<*mut dyn FnMut(NpuLeaseNotice)>> = const { RefCell::new(None) };
+}
+
+pub fn with_npu_wait_ms<R>(wait_ms: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NPU_WAIT_MS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = NPU_WAIT_MS_OVERRIDE.with(|c| c.replace(Some(wait_ms)));
+    let _guard = Restore(prev);
+    f()
+}
+
+pub fn current_npu_wait_budget() -> Duration {
+    let ms = NPU_WAIT_MS_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or(DEFAULT_NPU_WAIT_MS);
+    Duration::from_millis(ms as u64)
+}
+
+pub fn with_npu_hang_timeout<R>(timeout: Duration, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NPU_HANG_TIMEOUT_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = NPU_HANG_TIMEOUT_OVERRIDE.with(|c| c.replace(Some(timeout)));
+    let _guard = Restore(prev);
+    f()
+}
+
+pub fn current_npu_hang_timeout() -> Duration {
+    NPU_HANG_TIMEOUT_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or(DEFAULT_DSP_HANG_TIMEOUT)
+}
+
+pub fn with_npu_lease_observer<R>(
+    mut observer: impl FnMut(NpuLeaseNotice),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*mut dyn FnMut(NpuLeaseNotice)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NPU_LEASE_OBSERVER.with(|c| *c.borrow_mut() = self.0);
+        }
+    }
+    let dyn_ref: &mut dyn FnMut(NpuLeaseNotice) = &mut observer;
+    // SAFETY: pointer lifetime is strictly bounded by this stack frame and restored by Restore on Drop.
+    let erased: *mut dyn FnMut(NpuLeaseNotice) = unsafe { std::mem::transmute(dyn_ref) };
+    let prev = NPU_LEASE_OBSERVER.with(|c| c.borrow_mut().replace(erased));
+    let _guard = Restore(prev);
+    f()
+}
+
+fn emit_lease_notice(notice: NpuLeaseNotice) {
+    NPU_LEASE_OBSERVER.with(|c| {
+        if let Some(ptr) = *c.borrow() {
+            // SAFETY: pointer is set by with_npu_lease_observer on this thread and valid for this frame.
+            unsafe { (&mut *ptr)(notice) };
+        }
+    });
+}
+
+pub fn classify_npu_error(msg: &str) -> NpuAcquireErrorKind {
+    if msg.contains("NPU busy (retryable)") {
+        NpuAcquireErrorKind::Busy
+    } else if msg.contains("NPU hung (timeout)") {
+        NpuAcquireErrorKind::Timeout
+    } else if msg.contains("NPU dropped (hardware failed)")
+        || msg.contains("NPU broken (hardware failed)")
+    {
+        NpuAcquireErrorKind::Broken
+    } else if msg.contains("NPU not supported")
+        || msg.contains("is unsupported; requires Hexagon")
+        || msg.contains("libcdsprpc.so unavailable")
+        || msg.contains("does not fit on Hexagon")
+        || msg.contains("exceeds Hexagon")
+    {
+        NpuAcquireErrorKind::NotSupported
+    } else {
+        NpuAcquireErrorKind::Internal
+    }
+}
+
+pub fn run_with_watchdog<T: Send + 'static>(
+    hang_timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let out = f();
+        let _ = tx.send(out);
+    });
+    rx.recv_timeout(hang_timeout).ok()
+}
 
 #[inline]
 pub fn rpcmem_alloc_count() -> u64 {
@@ -42,7 +167,10 @@ const AEE_DSP_EINTERRUPTED: u32 = 0x8000_042e;
 
 pub(crate) const DEFAULT_DSP_ACQUIRE_RETRIES: u32 = 100;
 pub(crate) const DEFAULT_DSP_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
+#[cfg(test)]
 pub(crate) const DEFAULT_DSP_ACQUIRE_BUDGET: Duration = Duration::from_millis(2_000);
+#[cfg(test)]
+pub(crate) const HMX_STEP_POWER_UP: u32 = 5;
 pub(crate) const HMX_STEP_ACQUIRE: u32 = 8;
 
 #[inline]
@@ -75,8 +203,12 @@ fn read_dsp_init_flags() -> (u32, u32) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum DspInitError {
     TransientBusy(String),
+    UnprovenBusy(String),
+    Hung(String),
+    NotSupported(String),
     Fatal(String),
 }
 
@@ -138,6 +270,7 @@ where
     FSleep: FnMut(Duration),
     FElapsed: FnMut() -> Duration,
 {
+    let mut emitted_waiting = false;
     for attempt in 0..=max_retries {
         match init_once() {
             Ok(init_out) => {
@@ -145,8 +278,15 @@ where
                     shutdown();
                     let elapsed = elapsed_fn();
                     if attempt < max_retries && elapsed < max_budget {
-                        sleep_fn(retry_delay);
+                        if !emitted_waiting {
+                            emitted_waiting = true;
+                            emit_lease_notice(NpuLeaseNotice::Waiting);
+                        }
+                        sleep_fn(retry_delay.min(max_budget.saturating_sub(elapsed)));
                         continue;
+                    }
+                    if emitted_waiting {
+                        emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed.as_secs_f64() * 1e3));
                     }
                     return Err(format!(
                         "aegon-hexagon: NPU busy (retryable): HMX unavailable after {} ms ({}; another NPU runtime may be holding HMX)",
@@ -154,20 +294,40 @@ where
                         format_hmx_init_status(hmx_flag, init_out[5])
                     ));
                 }
+                if emitted_waiting {
+                    emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed_fn().as_secs_f64() * 1e3));
+                }
                 return Ok(init_out);
             }
-            Err(DspInitError::TransientBusy(msg)) => {
+            Err(DspInitError::TransientBusy(msg)) | Err(DspInitError::UnprovenBusy(msg)) => {
                 let elapsed = elapsed_fn();
                 if attempt < max_retries && elapsed < max_budget {
-                    sleep_fn(retry_delay);
+                    if !emitted_waiting {
+                        emitted_waiting = true;
+                        emit_lease_notice(NpuLeaseNotice::Waiting);
+                    }
+                    sleep_fn(retry_delay.min(max_budget.saturating_sub(elapsed)));
                     continue;
+                }
+                if emitted_waiting {
+                    emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed.as_secs_f64() * 1e3));
                 }
                 return Err(format!(
                     "aegon-hexagon: NPU busy (retryable): DSP init unavailable after {} ms ({msg})",
                     elapsed.as_millis()
                 ));
             }
-            Err(DspInitError::Fatal(msg)) => return Err(msg),
+            Err(DspInitError::Hung(msg)) => {
+                emit_lease_notice(NpuLeaseNotice::DroppedHang);
+                return Err(format!("aegon-hexagon: NPU hung (timeout): {msg}"));
+            }
+            Err(DspInitError::NotSupported(msg)) => {
+                return Err(format!("aegon-hexagon: NPU not supported: {msg}"));
+            }
+            Err(DspInitError::Fatal(msg)) => {
+                emit_lease_notice(NpuLeaseNotice::DroppedBroken);
+                return Err(msg);
+            }
         }
     }
     unreachable!()
@@ -786,6 +946,75 @@ impl FastRpc {
         self.dsp_init_once_with_flags(dsp_handle, req_threads, req_vtcm, udma_flags, hmx_flag)
     }
 
+    pub(crate) fn dsp_init_once_watched(
+        self: &Arc<Self>,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+        udma_flags: u32,
+        hmx_flag: u32,
+        hang_timeout: Duration,
+    ) -> Result<[u64; 6], DspInitError> {
+        let rpc = Arc::clone(self);
+        match run_with_watchdog(hang_timeout, move || {
+            rpc.dsp_init_once_with_flags(dsp_handle, req_threads, req_vtcm, udma_flags, hmx_flag)
+        }) {
+            Some(res) => res,
+            None => Err(DspInitError::Hung(format!(
+                "DSP op_init did not return within {} ms",
+                hang_timeout.as_millis()
+            ))),
+        }
+    }
+
+    pub fn dsp_init_with_udma_watched(
+        self: &Arc<Self>,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+    ) -> Result<[u64; 6], String> {
+        self.dsp_init_with_udma_quiet_watched(dsp_handle, req_threads, req_vtcm, true)
+    }
+
+    pub fn dsp_init_with_udma_quiet_watched(
+        self: &Arc<Self>,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+        log_status: bool,
+    ) -> Result<[u64; 6], String> {
+        let (udma_flags, hmx_flag) = read_dsp_init_flags();
+        let budget = current_npu_wait_budget();
+        let hang_timeout = current_npu_hang_timeout();
+        let max_retries = (budget.as_millis() / DEFAULT_DSP_ACQUIRE_RETRY_DELAY.as_millis().max(1))
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let t0 = Instant::now();
+        let init_out = retry_dsp_init_with(
+            max_retries,
+            DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
+            budget,
+            hmx_flag,
+            || {
+                self.dsp_init_once_watched(
+                    dsp_handle,
+                    req_threads,
+                    req_vtcm,
+                    udma_flags,
+                    hmx_flag,
+                    hang_timeout,
+                )
+            },
+            || self.dsp_shutdown(dsp_handle),
+            std::thread::sleep,
+            || t0.elapsed(),
+        )?;
+        if log_status {
+            log_dsp_init_status(udma_flags, hmx_flag, &init_out);
+        }
+        Ok(init_out)
+    }
+
     pub fn dsp_init_with_udma_quiet(
         &self,
         dsp_handle: u64,
@@ -794,11 +1023,12 @@ impl FastRpc {
         log_status: bool,
     ) -> Result<[u64; 6], String> {
         let (udma_flags, hmx_flag) = read_dsp_init_flags();
+        let budget = current_npu_wait_budget();
         let t0 = Instant::now();
         let init_out = retry_dsp_init_with(
             DEFAULT_DSP_ACQUIRE_RETRIES,
             DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
-            DEFAULT_DSP_ACQUIRE_BUDGET,
+            budget,
             hmx_flag,
             || {
                 self.dsp_init_once_with_flags(
@@ -925,11 +1155,15 @@ pub(crate) fn parse_hexagon_keep_npu_env(val: Option<&str>) -> bool {
 
 pub struct DspResourceLease {
     active: AtomicBool,
+    dropped: AtomicBool,
+    unproven_busy_jobs: AtomicU32,
     lock: Mutex<()>,
     req_threads: u32,
     req_vtcm: u32,
     require_striped_vtcm: bool,
     require_hmx: bool,
+    wait_budget: Duration,
+    hang_timeout: Duration,
 }
 
 impl DspResourceLease {
@@ -942,12 +1176,22 @@ impl DspResourceLease {
     ) -> Self {
         Self {
             active: AtomicBool::new(initially_active),
+            dropped: AtomicBool::new(false),
+            unproven_busy_jobs: AtomicU32::new(0),
             lock: Mutex::new(()),
             req_threads,
             req_vtcm,
             require_striped_vtcm,
             require_hmx,
+            wait_budget: current_npu_wait_budget(),
+            hang_timeout: current_npu_hang_timeout(),
         }
+    }
+
+    pub fn with_timeouts(mut self, wait_budget: Duration, hang_timeout: Duration) -> Self {
+        self.wait_budget = wait_budget;
+        self.hang_timeout = hang_timeout;
+        self
     }
 
     #[inline]
@@ -955,16 +1199,63 @@ impl DspResourceLease {
         self.active.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
+    }
+
     pub fn ensure_active(&self, rpc: &FastRpc, dsp_handle: u64) -> Result<(), String> {
+        if self.dropped.load(Ordering::Acquire) {
+            return Err("aegon-hexagon: NPU dropped (hardware failed): reload model to retry NPU".into());
+        }
         if self.active.load(Ordering::Acquire) {
             return Ok(());
         }
+        let budget = self.wait_budget;
+        let max_retries = (budget.as_millis() / DEFAULT_DSP_ACQUIRE_RETRY_DELAY.as_millis().max(1))
+            .max(1)
+            .min(u32::MAX as u128) as u32;
         let t0 = Instant::now();
         self.ensure_active_with(
-            DEFAULT_DSP_ACQUIRE_RETRIES,
+            max_retries,
             DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
-            DEFAULT_DSP_ACQUIRE_BUDGET,
+            budget,
             || rpc.dsp_init_once(dsp_handle, self.req_threads, self.req_vtcm),
+            || rpc.dsp_shutdown(dsp_handle),
+            crate::hvx_stripe_enabled,
+            std::thread::sleep,
+            || t0.elapsed(),
+        )
+    }
+
+    pub fn ensure_active_watched(&self, rpc: &Arc<FastRpc>, dsp_handle: u64) -> Result<(), String> {
+        if self.dropped.load(Ordering::Acquire) {
+            return Err("aegon-hexagon: NPU dropped (hardware failed): reload model to retry NPU".into());
+        }
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (udma_flags, hmx_flag) = read_dsp_init_flags();
+        let budget = self.wait_budget;
+        let hang_timeout = self.hang_timeout;
+        let max_retries = (budget.as_millis() / DEFAULT_DSP_ACQUIRE_RETRY_DELAY.as_millis().max(1))
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let t0 = Instant::now();
+        self.ensure_active_with(
+            max_retries,
+            DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
+            budget,
+            || {
+                rpc.dsp_init_once_watched(
+                    dsp_handle,
+                    self.req_threads,
+                    self.req_vtcm,
+                    udma_flags,
+                    hmx_flag,
+                    hang_timeout,
+                )
+            },
             || rpc.dsp_shutdown(dsp_handle),
             crate::hvx_stripe_enabled,
             std::thread::sleep,
@@ -990,23 +1281,40 @@ impl DspResourceLease {
         FSleep: FnMut(Duration),
         FElapsed: FnMut() -> Duration,
     {
+        if self.dropped.load(Ordering::Acquire) {
+            return Err("aegon-hexagon: NPU dropped (hardware failed): reload model to retry NPU".into());
+        }
         if self.active.load(Ordering::Acquire) {
             return Ok(());
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.dropped.load(Ordering::Acquire) {
+            return Err("aegon-hexagon: NPU dropped (hardware failed): reload model to retry NPU".into());
+        }
         if self.active.load(Ordering::Acquire) {
             return Ok(());
         }
         let t0 = Instant::now();
+        let mut emitted_waiting = false;
+        let mut saw_proven_contention = false;
         for attempt in 0..=max_retries {
             match init_once() {
                 Ok(init_out) => {
                     if self.require_striped_vtcm && !is_striped_vtcm(init_out[1]) {
                         shutdown();
+                        saw_proven_contention = true;
+                        self.unproven_busy_jobs.store(0, Ordering::Release);
                         let elapsed = elapsed_fn();
                         if attempt < max_retries && elapsed < max_budget {
-                            sleep_fn(retry_delay);
+                            if !emitted_waiting {
+                                emitted_waiting = true;
+                                emit_lease_notice(NpuLeaseNotice::Waiting);
+                            }
+                            sleep_fn(retry_delay.min(max_budget.saturating_sub(elapsed)));
                             continue;
+                        }
+                        if emitted_waiting {
+                            emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed.as_secs_f64() * 1e3));
                         }
                         return Err(format!(
                             "aegon-hexagon: NPU busy (retryable): 8 MB VTCM unavailable on re-acquire after {} ms (got {} bytes; another NPU runtime may be holding VTCM)",
@@ -1016,16 +1324,28 @@ impl DspResourceLease {
                     }
                     if self.require_hmx && !hmx_init_ok(init_out[5]) {
                         shutdown();
+                        saw_proven_contention = true;
+                        self.unproven_busy_jobs.store(0, Ordering::Release);
                         let elapsed = elapsed_fn();
                         if attempt < max_retries && elapsed < max_budget {
-                            sleep_fn(retry_delay);
+                            if !emitted_waiting {
+                                emitted_waiting = true;
+                                emit_lease_notice(NpuLeaseNotice::Waiting);
+                            }
+                            sleep_fn(retry_delay.min(max_budget.saturating_sub(elapsed)));
                             continue;
+                        }
+                        if emitted_waiting {
+                            emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed.as_secs_f64() * 1e3));
                         }
                         return Err(format!(
                             "aegon-hexagon: NPU busy (retryable): HMX unavailable on re-acquire after {} ms ({}; another NPU runtime may be holding HMX)",
                             elapsed.as_millis(),
                             format_hmx_init_status(1, init_out[5])
                         ));
+                    }
+                    if emitted_waiting {
+                        emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed_fn().as_secs_f64() * 1e3));
                     }
                     if std::env::var("AEGON_PROFILE").is_ok_and(|v| v == "1") {
                         let hmx_on = hmx_init_ok(init_out[5]);
@@ -1036,21 +1356,69 @@ impl DspResourceLease {
                             if hmx_on { "on" } else { "off" }
                         );
                     }
+                    self.unproven_busy_jobs.store(0, Ordering::Release);
                     self.active.store(true, Ordering::Release);
                     return Ok(());
                 }
                 Err(DspInitError::TransientBusy(msg)) => {
+                    saw_proven_contention = true;
+                    self.unproven_busy_jobs.store(0, Ordering::Release);
                     let elapsed = elapsed_fn();
                     if attempt < max_retries && elapsed < max_budget {
-                        sleep_fn(retry_delay);
+                        if !emitted_waiting {
+                            emitted_waiting = true;
+                            emit_lease_notice(NpuLeaseNotice::Waiting);
+                        }
+                        sleep_fn(retry_delay.min(max_budget.saturating_sub(elapsed)));
                         continue;
+                    }
+                    if emitted_waiting {
+                        emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed.as_secs_f64() * 1e3));
                     }
                     return Err(format!(
                         "aegon-hexagon: NPU busy (retryable): DSP init unavailable on re-acquire after {} ms ({msg})",
                         elapsed.as_millis()
                     ));
                 }
+                Err(DspInitError::UnprovenBusy(msg)) => {
+                    let elapsed = elapsed_fn();
+                    if attempt < max_retries && elapsed < max_budget {
+                        if !emitted_waiting {
+                            emitted_waiting = true;
+                            emit_lease_notice(NpuLeaseNotice::Waiting);
+                        }
+                        sleep_fn(retry_delay.min(max_budget.saturating_sub(elapsed)));
+                        continue;
+                    }
+                    if emitted_waiting {
+                        emit_lease_notice(NpuLeaseNotice::WaitedMs(elapsed.as_secs_f64() * 1e3));
+                    }
+                    if !saw_proven_contention {
+                        let jobs = self.unproven_busy_jobs.fetch_add(1, Ordering::AcqRel) + 1;
+                        if jobs >= RULE8_PHANTOM_BUSY_JOBS {
+                            self.dropped.store(true, Ordering::Release);
+                            emit_lease_notice(NpuLeaseNotice::DroppedBroken);
+                            return Err(format!(
+                                "aegon-hexagon: NPU broken (hardware failed): unproven busy across {jobs} jobs ({msg})"
+                            ));
+                        }
+                    }
+                    return Err(format!(
+                        "aegon-hexagon: NPU busy (retryable): DSP init unavailable on re-acquire after {} ms ({msg})",
+                        elapsed.as_millis()
+                    ));
+                }
+                Err(DspInitError::Hung(msg)) => {
+                    self.dropped.store(true, Ordering::Release);
+                    emit_lease_notice(NpuLeaseNotice::DroppedHang);
+                    return Err(format!("aegon-hexagon: NPU hung (timeout): {msg}"));
+                }
+                Err(DspInitError::NotSupported(msg)) => {
+                    return Err(format!("aegon-hexagon: NPU not supported: {msg}"));
+                }
                 Err(DspInitError::Fatal(msg)) => {
+                    self.dropped.store(true, Ordering::Release);
+                    emit_lease_notice(NpuLeaseNotice::DroppedBroken);
                     return Err(msg);
                 }
             }
@@ -1060,6 +1428,13 @@ impl DspResourceLease {
 
     pub fn yield_resources(&self, rpc: &FastRpc, dsp_handle: u64) {
         if read_hexagon_keep_npu_env() || !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        self.force_yield_resources(rpc, dsp_handle);
+    }
+
+    pub fn force_yield_resources(&self, rpc: &FastRpc, dsp_handle: u64) {
+        if !self.active.load(Ordering::Acquire) {
             return;
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2899,5 +3274,288 @@ mod tests {
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(ok[0], 0);
         assert_eq!(ok[1], 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn section8_a_partial_grant_without_hmx_releases_and_retries() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let attempts = Cell::new(0usize);
+        let mut shutdowns = 0usize;
+        let mut notices = Vec::new();
+        with_npu_lease_observer(
+            |n| notices.push(n),
+            || {
+                lease
+                    .ensure_active_with(
+                        5,
+                        Duration::from_millis(5),
+                        Duration::from_millis(200),
+                        || {
+                            let n = attempts.get() + 1;
+                            attempts.set(n);
+                            if n <= 2 {
+                                Ok(init_out_with_vtcm_and_hmx(
+                                    8 * 1024 * 1024,
+                                    hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                                ))
+                            } else {
+                                Ok(init_out_with_vtcm_and_hmx(
+                                    8 * 1024 * 1024,
+                                    hmx_out5(0, true, 0x99),
+                                ))
+                            }
+                        },
+                        || shutdowns += 1,
+                        test_vtcm_striped,
+                        |_| {},
+                        || Duration::from_millis((attempts.get() as u64) * 5),
+                    )
+                    .unwrap();
+            },
+        );
+        assert!(lease.is_active());
+        assert!(!lease.is_dropped());
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(shutdowns, 2);
+        assert!(notices.contains(&NpuLeaseNotice::Waiting));
+        assert!(notices.iter().any(|n| matches!(n, NpuLeaseNotice::WaitedMs(_))));
+    }
+
+    #[test]
+    fn section8_b_partial_vtcm_lock_and_power_vote_failures_release_and_retry() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let attempts = Cell::new(0usize);
+        let mut shutdowns = 0usize;
+        lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(5),
+                Duration::from_millis(200),
+                || {
+                    let n = attempts.get() + 1;
+                    attempts.set(n);
+                    match n {
+                        1 => Ok(init_out_with_vtcm_and_hmx(
+                            4 * 1024 * 1024,
+                            hmx_out5(0, true, 0x1),
+                        )),
+                        2 => Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(HMX_STEP_ACQUIRE, false, 0x20),
+                        )),
+                        3 => Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(HMX_STEP_POWER_UP, false, 0x10),
+                        )),
+                        _ => Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(0, true, 0x2),
+                        )),
+                    }
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |_| {},
+                || Duration::from_millis((attempts.get() as u64) * 5),
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert!(!lease.is_dropped());
+        assert_eq!(attempts.get(), 4);
+        assert_eq!(shutdowns, 3);
+    }
+
+    #[test]
+    fn section8_c_and_d_busy_under_and_over_limit_never_drops_npu() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut notices = Vec::new();
+        let err = with_npu_lease_observer(
+            |n| notices.push(n),
+            || {
+                lease
+                    .ensure_active_with(
+                        20,
+                        Duration::from_millis(10),
+                        Duration::from_millis(50),
+                        || {
+                            clock.set(clock.get() + Duration::from_millis(20));
+                            Err(DspInitError::TransientBusy("VTCM busy".into()))
+                        },
+                        || {},
+                        test_vtcm_striped,
+                        |d| clock.set(clock.get() + d),
+                        || clock.get(),
+                    )
+                    .unwrap_err()
+            },
+        );
+        assert_eq!(classify_npu_error(&err), NpuAcquireErrorKind::Busy);
+        assert!(!lease.is_active());
+        assert!(!lease.is_dropped());
+        assert_eq!(notices.iter().filter(|n| **n == NpuLeaseNotice::Waiting).count(), 1);
+
+        let mut ok_attempts = 0usize;
+        lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+                || {
+                    ok_attempts += 1;
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(0, true, 0x77),
+                    ))
+                },
+                || {},
+                test_vtcm_striped,
+                |_| {},
+                || Duration::ZERO,
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert!(!lease.is_dropped());
+        assert_eq!(ok_attempts, 1);
+    }
+
+    #[test]
+    fn section8_e_hang_watchdog_drops_npu_and_fails_fast_until_reload() {
+        assert_eq!(DEFAULT_DSP_HANG_TIMEOUT, Duration::from_millis(3_000));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let t0 = Instant::now();
+        let hang_res = run_with_watchdog(Duration::from_millis(40), move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            42u32
+        });
+        assert!(hang_res.is_none());
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let _ = release_tx.send(());
+
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let mut notices = Vec::new();
+        let err = with_npu_lease_observer(
+            |n| notices.push(n),
+            || {
+                lease
+                    .ensure_active_with(
+                        5,
+                        Duration::from_millis(10),
+                        Duration::from_millis(200),
+                        || Err(DspInitError::Hung("DSP op_init hung".into())),
+                        || {},
+                        test_vtcm_striped,
+                        |_| {},
+                        || Duration::ZERO,
+                    )
+                    .unwrap_err()
+            },
+        );
+        assert_eq!(classify_npu_error(&err), NpuAcquireErrorKind::Timeout);
+        assert!(lease.is_dropped());
+        assert!(notices.contains(&NpuLeaseNotice::DroppedHang));
+
+        let mut called = false;
+        let next_err = lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(10),
+                Duration::from_millis(200),
+                || {
+                    called = true;
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(0, true, 0x1),
+                    ))
+                },
+                || {},
+                test_vtcm_striped,
+                |_| {},
+                || Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(!called);
+        assert_eq!(classify_npu_error(&next_err), NpuAcquireErrorKind::Broken);
+    }
+
+    #[test]
+    fn section8_f_busy_at_load_retries_and_never_drops_npu() {
+        let attempts = Cell::new(0usize);
+        let mut shutdowns = 0usize;
+        let ok = retry_dsp_init_with(
+            10,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+            1,
+            || {
+                let n = attempts.get() + 1;
+                attempts.set(n);
+                if n <= 2 {
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                    ))
+                } else {
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(0, true, 0x55),
+                    ))
+                }
+            },
+            || shutdowns += 1,
+            |_| {},
+            || Duration::from_millis((attempts.get() as u64) * 5),
+        )
+        .unwrap();
+        assert!(hmx_init_ok(ok[5]));
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(shutdowns, 2);
+
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let err = retry_dsp_init_with(
+            10,
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            1,
+            || {
+                clock.set(clock.get() + Duration::from_millis(20));
+                Err(DspInitError::TransientBusy("held at load".into()))
+            },
+            || {},
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        )
+        .unwrap_err();
+        assert_eq!(classify_npu_error(&err), NpuAcquireErrorKind::Busy);
+    }
+
+    #[test]
+    fn rule8_unproven_busy_drops_only_on_third_separate_job() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        for job in 1..=3 {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let err = lease
+                .ensure_active_with(
+                    10,
+                    Duration::from_millis(10),
+                    Duration::from_millis(30),
+                    || {
+                        clock.set(clock.get() + Duration::from_millis(20));
+                        Err(DspInitError::UnprovenBusy("all memory reported free".into()))
+                    },
+                    || {},
+                    test_vtcm_striped,
+                    |d| clock.set(clock.get() + d),
+                    || clock.get(),
+                )
+                .unwrap_err();
+            if job < 3 {
+                assert_eq!(classify_npu_error(&err), NpuAcquireErrorKind::Busy);
+                assert!(!lease.is_dropped());
+            } else {
+                assert_eq!(classify_npu_error(&err), NpuAcquireErrorKind::Broken);
+                assert!(lease.is_dropped());
+            }
+        }
     }
 }

@@ -105,14 +105,14 @@ def _check_flutter_mirrors(repo: Source, enums: Mapping[str, Mapping[str, int]],
             parts.append(f"value mismatch: {diff_vals}")
         bad.append(f"{FLUTTER_DART_CONTRACT}: AegonChannelContract differs from AegonContract ({'; '.join(parts)})")
 
-    expected_errs = {name.removeprefix("AEGON_") for name, value in enums.get("aegon_status_t", {}).items() if value != 0}
+    expected_errs = {name.removeprefix("AEGON_") for name, value in enums.get("aegon_status", {}).items() if value != 0}
     for path, entries in ((FLUTTER_DART_CONTRACT, dart_entries), (FLUTTER_KOTLIN_CONTRACT, kotlin_entries)):
         if not entries:
             continue
         actual_errs = {v for k, v in entries.items() if k.startswith("ERROR_")}
         missing_errs = sorted(expected_errs - actual_errs)
         if missing_errs:
-            bad.append(f"{path}: missing aegon_status_t error codes {missing_errs}")
+            bad.append(f"{path}: missing aegon_status error codes {missing_errs}")
 
     types_src = repo.read(FLUTTER_TYPES)
     if types_src is None:
@@ -120,9 +120,9 @@ def _check_flutter_mirrors(repo: Source, enums: Mapping[str, Mapping[str, int]],
         return bad
     types_code = strip_comments(FLUTTER_TYPES, types_src)
     for c_name, prefix, dart_enum in (
-        ("aegon_backend_t", "AEGON_BACKEND_", "AegonBackend"),
-        ("aegon_speculative_mode_t", "AEGON_SPECULATIVE_", "AegonSpeculativeMode"),
-        ("aegon_pack_profile_t", "AEGON_PACK_", "AegonPackProfile"),
+        ("aegon_route", "AEGON_ROUTE_", "Route"),
+        ("aegon_speculative_mode", "AEGON_SPECULATIVE_", "AegonSpeculativeMode"),
+        ("aegon_pack_profile", "AEGON_PACK_", "AegonPackProfile"),
     ):
         want = {name.removeprefix(prefix).lower() for name in enums.get(c_name, {})}
         body = re.search(rf"\benum\s+{dart_enum}\b[^{{]*\{{([^;}}]*)", types_code, re.S)
@@ -183,29 +183,42 @@ def check_binding_mirrors(repo: Source) -> list[str]:
     trim_got = {name: int(value) for name, value in trim_entries}
     if not trim_want or trim_got != trim_want:
         bad.append(f"{SDK_KOTLIN}AegonTrimLevel.kt: AegonTrimLevel is {trim_got}, {HEADER} has {trim_want}")
-    for c_name, prefix, file, kotlin, expo in (
-        ("aegon_backend_t", "AEGON_BACKEND_", "Backend.kt", "Backend", "BACKEND_"),
-        ("aegon_status_t", "AEGON_", "AegonStatus.kt", "AegonStatus", "STATUS_"),
-        ("aegon_pack_profile_t", "AEGON_PACK_", "AegonPackProfile.kt", "AegonPackProfile", "PACK_PROFILE_"),
-        ("aegon_speculative_mode_t", "AEGON_SPECULATIVE_", "AegonOptions.kt", "SpeculativeMode", "SPECULATIVE_"),
+    for c_name, prefix, file, kotlin, native_prefix, drop_zero in (
+        ("aegon_route", "AEGON_ROUTE_", "Route.kt", "Route", "ROUTE_", False),
+        ("aegon_status", "AEGON_ERR_", "ErrorKind.kt", "ErrorKind", "STATUS_", True),
+        ("aegon_log_level", "AEGON_LOG_", "Logging.kt", "LogLevel", None, False),
+        ("aegon_hardware_event_type", "AEGON_EVENT_", "HardwareEvents.kt", "HardwareEventType", None, False),
+        ("aegon_hardware_reason", "AEGON_REASON_", "HardwareEvents.kt", "HardwareReason", None, True),
+        ("aegon_pack_profile", "AEGON_PACK_", "AegonPackProfile.kt", "AegonPackProfile", "PACK_PROFILE_", False),
+        ("aegon_speculative_mode", "AEGON_SPECULATIVE_", "AegonOptions.kt", "SpeculativeMode", "SPECULATIVE_", False),
     ):
-        want = {name.removeprefix(prefix): value for name, value in enums.get(c_name, {}).items()}
+        raw_want = enums.get(c_name, {})
+        kt_want = {
+            name.removeprefix(prefix): value
+            for name, value in raw_want.items()
+            if not (drop_zero and value == 0)
+        }
         code = code_of(repo, SDK_KOTLIN + file)
         body = re.search(rf"\benum\s+class\s+{kotlin}\b[^{{]*\{{(.*?)(?:;|\}})", code, re.S)
         entries = re.findall(r"\b([A-Z][A-Z0-9_]*)\((-?\d+)\)", body[1]) if body else []
         got = {name: int(value) for name, value in entries}
-        if not want or got != want:
-            bad.append(f"{SDK_KOTLIN}{file}: {kotlin} is {got}, {HEADER} has {want}")
-        for path, values in native.items():
-            ours = {k.removeprefix(expo): int(v) for k, v in values.items() if k.startswith(expo)}
-            if ours != want:
-                bad.append(f"{path}: {expo}* is {ours}, {HEADER} has {want}")
+        if not kt_want or got != kt_want:
+            bad.append(f"{SDK_KOTLIN}{file}: {kotlin} is {got}, {HEADER} has {kt_want}")
+        if native_prefix is not None:
+            native_want = {
+                name.removeprefix("AEGON_" if c_name == "aegon_status" else prefix): value
+                for name, value in raw_want.items()
+            }
+            for path, values in native.items():
+                ours = {k.removeprefix(native_prefix): int(v) for k, v in values.items() if k.startswith(native_prefix)}
+                if ours != native_want:
+                    bad.append(f"{path}: {native_prefix}* is {ours}, {HEADER} has {native_want}")
     script = code_of(repo, EXPO_TS)
     body = re.search(r"\benum\s+AegonStatusCode\s*\{([^}]*)\}", script)
     got = {n: int(v) for n, v in re.findall(r"(\w+)\s*=\s*(-?\d+)", body[1])} if body else {}
     want = {
         camel(name.removeprefix("AEGON_").removeprefix("ERR_").lower()): value
-        for name, value in enums.get("aegon_status_t", {}).items()
+        for name, value in enums.get("aegon_status", {}).items()
     }
     if got != want:
         bad.append(f"{EXPO_TS}: AegonStatusCode is {got}, {HEADER} has {want}")

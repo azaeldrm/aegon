@@ -35,6 +35,7 @@ pub use context::*;
 
 thread_local! {
     static VK_CACHE_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static VK_LOW_PRIORITY_OVERRIDE: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 pub fn with_vk_cache_path<R>(path: Option<&Path>, f: impl FnOnce() -> R) -> R {
@@ -50,6 +51,20 @@ pub fn with_vk_cache_path<R>(path: Option<&Path>, f: impl FnOnce() -> R) -> R {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf);
     let prev = VK_CACHE_PATH_OVERRIDE.with(|cell| cell.replace(next));
+    let _guard = RestoreGuard(prev);
+    f()
+}
+
+pub fn with_vk_low_priority<R>(low_priority: bool, f: impl FnOnce() -> R) -> R {
+    struct RestoreGuard(Option<bool>);
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            VK_LOW_PRIORITY_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = VK_LOW_PRIORITY_OVERRIDE.with(|cell| cell.replace(Some(low_priority)));
     let _guard = RestoreGuard(prev);
     f()
 }

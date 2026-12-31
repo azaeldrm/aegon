@@ -1,7 +1,73 @@
 package dev.aegoninfer.aegon
 
+internal data class NativeModelInfo(
+    val id: String,
+    val name: String,
+    val family: String,
+    val license: String,
+    val memoryBytes: Long,
+    val route: Int,
+    val maxContextLen: Int,
+    val vocabSize: Int,
+    val hasVision: Boolean,
+    val isMoE: Boolean,
+    val maxLoops: Int,
+    val vtcmBytes: Long,
+) {
+    fun toPublic(fallbackId: String, catalogMatch: AegonModelSpec?): ModelInfo {
+        val resolvedId = id.ifBlank { catalogMatch?.id ?: fallbackId }
+        val resolvedName = name.ifBlank { catalogMatch?.name ?: resolvedId }
+        val resolvedFamily = family.ifBlank { catalogMatch?.family.orEmpty() }
+        return ModelInfo(
+            id = resolvedId,
+            name = resolvedName,
+            family = resolvedFamily,
+            license = license,
+            memoryBytes = memoryBytes,
+            maxContextLen = if (maxContextLen > 0) maxContextLen else catalogMatch?.defaultMaxCtx ?: 0,
+            vocabSize = vocabSize,
+            hasVision = hasVision || (catalogMatch?.hasVision == true),
+            isMoE = isMoE || (catalogMatch?.isMoE == true),
+            maxLoops = if (maxLoops > 0) maxLoops else 1,
+            vtcmBytes = vtcmBytes,
+        )
+    }
+}
+
+internal data class NativeResult(
+    val job: Long,
+    val route: Int,
+    val fellBack: Boolean,
+    val fallbackReason: Int,
+    val hardwareWaitMs: Double,
+    val firstOutputMs: Double,
+    val totalMs: Double,
+    val stopped: Boolean,
+    val prefillTokens: Int,
+    val prefillMs: Double,
+    val decodeTokens: Int,
+    val decodeMs: Double,
+    val vtcmBytes: Long,
+) {
+    fun toPublic(forceStopped: Boolean = false): GenerateResult = GenerateResult(
+        job = job,
+        route = Route.fromNativeValueOrNull(route) ?: Route.CPU,
+        fellBack = fellBack,
+        fallbackReason = HardwareReason.fromNativeValueOrNull(fallbackReason),
+        hardwareWaitMs = hardwareWaitMs,
+        firstOutputMs = firstOutputMs,
+        totalMs = totalMs,
+        stopped = stopped || forceStopped,
+        prefillTokens = prefillTokens,
+        prefillMs = prefillMs,
+        decodeTokens = decodeTokens,
+        decodeMs = decodeMs,
+        vtcmBytes = vtcmBytes,
+    )
+}
+
 internal data class NativeStats(
-    val activeBackend: Int,
+    val route: Int,
     val prefillTokens: Int,
     val prefillMs: Double,
     val decodeTokens: Int,
@@ -9,7 +75,7 @@ internal data class NativeStats(
     val vtcmBytes: Long,
 ) {
     fun toPublic(): AegonStats = AegonStats(
-        activeBackend = Backend.fromNativeCodeOrNull(activeBackend) ?: Backend.AUTO,
+        route = Route.fromNativeValueOrNull(route) ?: Route.AUTO,
         prefillTokens = prefillTokens,
         prefillMs = prefillMs,
         decodeTokens = decodeTokens,
@@ -49,36 +115,66 @@ internal data class NativeVisionStats(
     val imageTokens: Int,
     val encodeMs: Double,
     val loadMs: Double,
-    val encoderBackend: Int,
+    val encoderRoute: Int,
 ) {
     fun toPublic(): AegonVisionStats = AegonVisionStats(
         images = images,
         imageTokens = imageTokens,
         encodeMs = encodeMs,
         loadMs = loadMs,
-        encoderBackend = Backend.fromNativeCodeOrNull(encoderBackend) ?: Backend.CPU,
+        encoderRoute = Route.fromNativeValueOrNull(encoderRoute) ?: Route.CPU,
     )
 }
 
 internal interface AegonNativeBridge {
-    fun getLastError(): String
-    fun trimMemory(level: Int): Long
-    fun createEngine(
-        backend: Int,
-        numThreads: Int,
+    fun abiVersion(): Int
+    fun statusName(status: Int): String
+    fun setLogger(callback: RawLogCallback?)
+    fun verifyModel(modelPath: String)
+    fun load(
+        modelPath: String,
+        route: Int,
+        threads: Int,
+        lowPriority: Boolean,
+        npuWaitMs: Int,
         dspLibDir: String?,
         vkCachePath: String?,
         maxContextLen: Int,
         speculativeMode: Int,
+        moeTopK: Int,
     ): Long
-    fun destroyEngine(enginePtr: Long)
-    fun modelMaxContext(enginePtr: Long, modelPath: String): Int
-    fun setMoeTopK(enginePtr: Long, topK: Int)
-    fun loadModel(enginePtr: Long, modelPath: String): Long
-    fun freeModel(modelPtr: Long)
-    fun modelHasVision(modelPtr: Long): Boolean
-    fun createSession(
-        modelPtr: Long,
+    fun unload(enginePtr: Long)
+    fun getModelInfo(enginePtr: Long): NativeModelInfo
+    fun getRoute(enginePtr: Long): Int
+    fun isYielded(enginePtr: Long): Boolean
+    fun generate(
+        enginePtr: Long,
+        promptUtf8: ByteArray,
+        job: Long,
+        maxNewTokens: Int,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        strides: IntArray,
+        maxTokensPerImage: IntArray,
+        callback: RawTokenCallback?,
+    ): NativeResult
+    fun cancel(enginePtr: Long, job: Long)
+    fun yieldHardware(enginePtr: Long, timeoutMs: Int): Boolean
+    fun resumeHardware(enginePtr: Long)
+    fun setHardwareListener(enginePtr: Long, callback: RawHardwareCallback?)
+    fun modelHasVision(enginePtr: Long): Boolean
+    fun modelMaxContext(route: Int, modelPath: String): Int
+    fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
+    fun trimMemory(level: Int): Long
+    fun sessionCreate(
+        enginePtr: Long,
         maxContextLen: Int,
         temperature: Float,
         topP: Float,
@@ -86,22 +182,18 @@ internal interface AegonNativeBridge {
         seed: Long,
         speculativeMode: Int,
     ): Long
-    fun resetSession(sessionPtr: Long)
-    fun destroySession(sessionPtr: Long)
+    fun sessionDestroy(sessionPtr: Long)
+    fun sessionReset(sessionPtr: Long)
     fun sessionMaxContext(sessionPtr: Long): Int
-    fun setSampling(
+    fun sessionSetSampling(
         sessionPtr: Long,
         temperature: Float,
         topP: Float,
         topK: Int,
         seed: Long,
     )
-    fun setDraftModel(sessionPtr: Long, draftDir: String?)
-    fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
-    fun getLoops(sessionPtr: Long): IntArray
-    fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
-    fun prefill(sessionPtr: Long, tokens: IntArray)
-    fun prefillMultimodal(
+    fun sessionPrefill(sessionPtr: Long, tokens: IntArray)
+    fun sessionPrefillMultimodal(
         sessionPtr: Long,
         promptUtf8: ByteArray,
         imagesRgb: Array<ByteArray>,
@@ -110,28 +202,31 @@ internal interface AegonNativeBridge {
         strides: IntArray,
         maxTokensPerImage: IntArray,
     )
-    fun decodeStep(sessionPtr: Long): Int
-    fun generate(
+    fun sessionDecodeStep(sessionPtr: Long): Int
+    fun sessionGenerate(
         sessionPtr: Long,
         promptUtf8: ByteArray,
+        job: Long,
         maxNewTokens: Int,
-        callback: RawTokenCallback?,
-    ): Boolean
-    fun generateMultimodal(
-        sessionPtr: Long,
-        promptUtf8: ByteArray,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
         imagesRgb: Array<ByteArray>,
         widths: IntArray,
         heights: IntArray,
         strides: IntArray,
         maxTokensPerImage: IntArray,
-        maxNewTokens: Int,
         callback: RawTokenCallback?,
-    ): Boolean
-    fun cancelGeneration(sessionPtr: Long)
-    fun getStats(sessionPtr: Long): NativeStats
-    fun getSpecStats(sessionPtr: Long): NativeSpecStats
-    fun getVisionStats(sessionPtr: Long): NativeVisionStats
+    ): NativeResult
+    fun sessionGetStats(sessionPtr: Long): NativeStats
+    fun sessionSetDraftModel(sessionPtr: Long, draftDir: String?)
+    fun sessionGetSpecStats(sessionPtr: Long): NativeSpecStats
+    fun sessionGetVisionStats(sessionPtr: Long): NativeVisionStats
+    fun sessionSetLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
+    fun sessionGetLoops(sessionPtr: Long): IntArray
     fun packFile(
         inputPath: String,
         outputPath: String,
@@ -154,42 +249,90 @@ internal object AegonNative {
     }
 
     @JvmStatic
-    external fun nativeGetLastError(): String
+    external fun nativeAbiVersion(): Int
+
+    @JvmStatic
+    external fun nativeStatusName(status: Int): String
+
+    @JvmStatic
+    external fun nativeLogSet(callback: RawLogCallback?)
+
+    @JvmStatic
+    external fun nativeVerifyModel(modelPath: String)
+
+    @JvmStatic
+    external fun nativeLoad(
+        modelPath: String,
+        route: Int,
+        threads: Int,
+        lowPriority: Boolean,
+        npuWaitMs: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+        moeTopK: Int,
+    ): Long
+
+    @JvmStatic
+    external fun nativeUnload(enginePtr: Long)
+
+    @JvmStatic
+    external fun nativeGetModelInfo(enginePtr: Long): NativeModelInfo
+
+    @JvmStatic
+    external fun nativeGetRoute(enginePtr: Long): Int
+
+    @JvmStatic
+    external fun nativeIsYielded(enginePtr: Long): Boolean
+
+    @JvmStatic
+    external fun nativeGenerate(
+        enginePtr: Long,
+        promptUtf8: ByteArray,
+        job: Long,
+        maxNewTokens: Int,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        strides: IntArray,
+        maxTokensPerImage: IntArray,
+        callback: RawTokenCallback?,
+    ): NativeResult
+
+    @JvmStatic
+    external fun nativeCancel(enginePtr: Long, job: Long)
+
+    @JvmStatic
+    external fun nativeYield(enginePtr: Long, timeoutMs: Int): Boolean
+
+    @JvmStatic
+    external fun nativeResume(enginePtr: Long)
+
+    @JvmStatic
+    external fun nativeSetHardwareListener(enginePtr: Long, callback: RawHardwareCallback?)
+
+    @JvmStatic
+    external fun nativeModelHasVision(enginePtr: Long): Boolean
+
+    @JvmStatic
+    external fun nativeModelMaxContext(route: Int, modelPath: String): Int
+
+    @JvmStatic
+    external fun nativeTokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
 
     @JvmStatic
     external fun nativeTrimMemory(level: Int): Long
 
     @JvmStatic
-    external fun nativeCreateEngine(
-        backend: Int,
-        numThreads: Int,
-        dspLibDir: String?,
-        vkCachePath: String?,
-        maxContextLen: Int,
-        speculativeMode: Int,
-    ): Long
-
-    @JvmStatic
-    external fun nativeDestroyEngine(enginePtr: Long)
-
-    @JvmStatic
-    external fun nativeModelMaxContext(enginePtr: Long, modelPath: String): Int
-
-    @JvmStatic
-    external fun nativeSetMoeTopK(enginePtr: Long, topK: Int)
-
-    @JvmStatic
-    external fun nativeLoadModel(enginePtr: Long, modelPath: String): Long
-
-    @JvmStatic
-    external fun nativeFreeModel(modelPtr: Long)
-
-    @JvmStatic
-    external fun nativeModelHasVision(modelPtr: Long): Boolean
-
-    @JvmStatic
-    external fun nativeCreateSession(
-        modelPtr: Long,
+    external fun nativeSessionCreate(
+        enginePtr: Long,
         maxContextLen: Int,
         temperature: Float,
         topP: Float,
@@ -199,16 +342,16 @@ internal object AegonNative {
     ): Long
 
     @JvmStatic
-    external fun nativeResetSession(sessionPtr: Long)
+    external fun nativeSessionDestroy(sessionPtr: Long)
 
     @JvmStatic
-    external fun nativeDestroySession(sessionPtr: Long)
+    external fun nativeSessionReset(sessionPtr: Long)
 
     @JvmStatic
     external fun nativeSessionMaxContext(sessionPtr: Long): Int
 
     @JvmStatic
-    external fun nativeSetSampling(
+    external fun nativeSessionSetSampling(
         sessionPtr: Long,
         temperature: Float,
         topP: Float,
@@ -217,22 +360,10 @@ internal object AegonNative {
     )
 
     @JvmStatic
-    external fun nativeSetDraftModel(sessionPtr: Long, draftDir: String?)
+    external fun nativeSessionPrefill(sessionPtr: Long, tokens: IntArray)
 
     @JvmStatic
-    external fun nativeSetLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
-
-    @JvmStatic
-    external fun nativeGetLoops(sessionPtr: Long): IntArray
-
-    @JvmStatic
-    external fun nativeTokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
-
-    @JvmStatic
-    external fun nativePrefill(sessionPtr: Long, tokens: IntArray)
-
-    @JvmStatic
-    external fun nativePrefillMultimodal(
+    external fun nativeSessionPrefillMultimodal(
         sessionPtr: Long,
         promptUtf8: ByteArray,
         imagesRgb: Array<ByteArray>,
@@ -243,40 +374,45 @@ internal object AegonNative {
     )
 
     @JvmStatic
-    external fun nativeDecodeStep(sessionPtr: Long): Int
+    external fun nativeSessionDecodeStep(sessionPtr: Long): Int
 
     @JvmStatic
-    external fun nativeGenerate(
+    external fun nativeSessionGenerate(
         sessionPtr: Long,
         promptUtf8: ByteArray,
+        job: Long,
         maxNewTokens: Int,
-        callback: RawTokenCallback?,
-    ): Boolean
-
-    @JvmStatic
-    external fun nativeGenerateMultimodal(
-        sessionPtr: Long,
-        promptUtf8: ByteArray,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
         imagesRgb: Array<ByteArray>,
         widths: IntArray,
         heights: IntArray,
         strides: IntArray,
         maxTokensPerImage: IntArray,
-        maxNewTokens: Int,
         callback: RawTokenCallback?,
-    ): Boolean
+    ): NativeResult
 
     @JvmStatic
-    external fun nativeCancelGeneration(sessionPtr: Long)
+    external fun nativeSessionGetStats(sessionPtr: Long): NativeStats
 
     @JvmStatic
-    external fun nativeGetStats(sessionPtr: Long): NativeStats
+    external fun nativeSessionSetDraftModel(sessionPtr: Long, draftDir: String?)
 
     @JvmStatic
-    external fun nativeGetSpecStats(sessionPtr: Long): NativeSpecStats
+    external fun nativeSessionGetSpecStats(sessionPtr: Long): NativeSpecStats
 
     @JvmStatic
-    external fun nativeGetVisionStats(sessionPtr: Long): NativeVisionStats
+    external fun nativeSessionGetVisionStats(sessionPtr: Long): NativeVisionStats
+
+    @JvmStatic
+    external fun nativeSessionSetLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean)
+
+    @JvmStatic
+    external fun nativeSessionGetLoops(sessionPtr: Long): IntArray
 
     @JvmStatic
     external fun nativePackFile(
@@ -297,51 +433,113 @@ internal object AegonNative {
 }
 
 internal object JniAegonNativeBridge : AegonNativeBridge {
-    override fun getLastError(): String = AegonNative.nativeGetLastError()
+    override fun abiVersion(): Int = AegonNative.nativeAbiVersion()
 
-    override fun trimMemory(level: Int): Long = AegonNative.nativeTrimMemory(level)
+    override fun statusName(status: Int): String = AegonNative.nativeStatusName(status)
 
-    override fun createEngine(
-        backend: Int,
-        numThreads: Int,
+    override fun setLogger(callback: RawLogCallback?) = AegonNative.nativeLogSet(callback)
+
+    override fun verifyModel(modelPath: String) = AegonNative.nativeVerifyModel(modelPath)
+
+    override fun load(
+        modelPath: String,
+        route: Int,
+        threads: Int,
+        lowPriority: Boolean,
+        npuWaitMs: Int,
         dspLibDir: String?,
         vkCachePath: String?,
         maxContextLen: Int,
         speculativeMode: Int,
-    ): Long = AegonNative.nativeCreateEngine(
-        backend,
-        numThreads,
+        moeTopK: Int,
+    ): Long = AegonNative.nativeLoad(
+        modelPath,
+        route,
+        threads,
+        lowPriority,
+        npuWaitMs,
         dspLibDir,
         vkCachePath,
         maxContextLen,
         speculativeMode,
+        moeTopK,
     )
 
-    override fun destroyEngine(enginePtr: Long) = AegonNative.nativeDestroyEngine(enginePtr)
+    override fun unload(enginePtr: Long) = AegonNative.nativeUnload(enginePtr)
 
-    override fun modelMaxContext(enginePtr: Long, modelPath: String): Int =
-        AegonNative.nativeModelMaxContext(enginePtr, modelPath)
+    override fun getModelInfo(enginePtr: Long): NativeModelInfo =
+        AegonNative.nativeGetModelInfo(enginePtr)
 
-    override fun setMoeTopK(enginePtr: Long, topK: Int) =
-        AegonNative.nativeSetMoeTopK(enginePtr, topK)
+    override fun getRoute(enginePtr: Long): Int = AegonNative.nativeGetRoute(enginePtr)
 
-    override fun loadModel(enginePtr: Long, modelPath: String): Long =
-        AegonNative.nativeLoadModel(enginePtr, modelPath)
+    override fun isYielded(enginePtr: Long): Boolean = AegonNative.nativeIsYielded(enginePtr)
 
-    override fun freeModel(modelPtr: Long) = AegonNative.nativeFreeModel(modelPtr)
-
-    override fun modelHasVision(modelPtr: Long): Boolean = AegonNative.nativeModelHasVision(modelPtr)
-
-    override fun createSession(
-        modelPtr: Long,
+    override fun generate(
+        enginePtr: Long,
+        promptUtf8: ByteArray,
+        job: Long,
+        maxNewTokens: Int,
         maxContextLen: Int,
         temperature: Float,
         topP: Float,
         topK: Int,
         seed: Long,
         speculativeMode: Int,
-    ): Long = AegonNative.nativeCreateSession(
-        modelPtr,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        strides: IntArray,
+        maxTokensPerImage: IntArray,
+        callback: RawTokenCallback?,
+    ): NativeResult = AegonNative.nativeGenerate(
+        enginePtr,
+        promptUtf8,
+        job,
+        maxNewTokens,
+        maxContextLen,
+        temperature,
+        topP,
+        topK,
+        seed,
+        speculativeMode,
+        imagesRgb,
+        widths,
+        heights,
+        strides,
+        maxTokensPerImage,
+        callback,
+    )
+
+    override fun cancel(enginePtr: Long, job: Long) = AegonNative.nativeCancel(enginePtr, job)
+
+    override fun yieldHardware(enginePtr: Long, timeoutMs: Int): Boolean =
+        AegonNative.nativeYield(enginePtr, timeoutMs)
+
+    override fun resumeHardware(enginePtr: Long) = AegonNative.nativeResume(enginePtr)
+
+    override fun setHardwareListener(enginePtr: Long, callback: RawHardwareCallback?) =
+        AegonNative.nativeSetHardwareListener(enginePtr, callback)
+
+    override fun modelHasVision(enginePtr: Long): Boolean = AegonNative.nativeModelHasVision(enginePtr)
+
+    override fun modelMaxContext(route: Int, modelPath: String): Int =
+        AegonNative.nativeModelMaxContext(route, modelPath)
+
+    override fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
+        AegonNative.nativeTokenize(enginePtr, textUtf8, addBos)
+
+    override fun trimMemory(level: Int): Long = AegonNative.nativeTrimMemory(level)
+
+    override fun sessionCreate(
+        enginePtr: Long,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
+    ): Long = AegonNative.nativeSessionCreate(
+        enginePtr,
         maxContextLen,
         temperature,
         topP,
@@ -350,37 +548,25 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
         speculativeMode,
     )
 
-    override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
+    override fun sessionDestroy(sessionPtr: Long) = AegonNative.nativeSessionDestroy(sessionPtr)
 
-    override fun destroySession(sessionPtr: Long) = AegonNative.nativeDestroySession(sessionPtr)
+    override fun sessionReset(sessionPtr: Long) = AegonNative.nativeSessionReset(sessionPtr)
 
     override fun sessionMaxContext(sessionPtr: Long): Int =
         AegonNative.nativeSessionMaxContext(sessionPtr)
 
-    override fun setSampling(
+    override fun sessionSetSampling(
         sessionPtr: Long,
         temperature: Float,
         topP: Float,
         topK: Int,
         seed: Long,
-    ) = AegonNative.nativeSetSampling(sessionPtr, temperature, topP, topK, seed)
+    ) = AegonNative.nativeSessionSetSampling(sessionPtr, temperature, topP, topK, seed)
 
-    override fun setDraftModel(sessionPtr: Long, draftDir: String?) =
-        AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
+    override fun sessionPrefill(sessionPtr: Long, tokens: IntArray) =
+        AegonNative.nativeSessionPrefill(sessionPtr, tokens)
 
-    override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) =
-        AegonNative.nativeSetLoops(sessionPtr, loops, shareAttentionCache)
-
-    override fun getLoops(sessionPtr: Long): IntArray =
-        AegonNative.nativeGetLoops(sessionPtr)
-
-    override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
-        AegonNative.nativeTokenize(modelPtr, textUtf8, addBos)
-
-    override fun prefill(sessionPtr: Long, tokens: IntArray) =
-        AegonNative.nativePrefill(sessionPtr, tokens)
-
-    override fun prefillMultimodal(
+    override fun sessionPrefillMultimodal(
         sessionPtr: Long,
         promptUtf8: ByteArray,
         imagesRgb: Array<ByteArray>,
@@ -388,7 +574,7 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
         heights: IntArray,
         strides: IntArray,
         maxTokensPerImage: IntArray,
-    ) = AegonNative.nativePrefillMultimodal(
+    ) = AegonNative.nativeSessionPrefillMultimodal(
         sessionPtr,
         promptUtf8,
         imagesRgb,
@@ -398,46 +584,61 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
         maxTokensPerImage,
     )
 
-    override fun decodeStep(sessionPtr: Long): Int = AegonNative.nativeDecodeStep(sessionPtr)
+    override fun sessionDecodeStep(sessionPtr: Long): Int = AegonNative.nativeSessionDecodeStep(sessionPtr)
 
-    override fun generate(
+    override fun sessionGenerate(
         sessionPtr: Long,
         promptUtf8: ByteArray,
+        job: Long,
         maxNewTokens: Int,
-        callback: RawTokenCallback?,
-    ): Boolean = AegonNative.nativeGenerate(sessionPtr, promptUtf8, maxNewTokens, callback)
-
-    override fun generateMultimodal(
-        sessionPtr: Long,
-        promptUtf8: ByteArray,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        speculativeMode: Int,
         imagesRgb: Array<ByteArray>,
         widths: IntArray,
         heights: IntArray,
         strides: IntArray,
         maxTokensPerImage: IntArray,
-        maxNewTokens: Int,
         callback: RawTokenCallback?,
-    ): Boolean = AegonNative.nativeGenerateMultimodal(
+    ): NativeResult = AegonNative.nativeSessionGenerate(
         sessionPtr,
         promptUtf8,
+        job,
+        maxNewTokens,
+        maxContextLen,
+        temperature,
+        topP,
+        topK,
+        seed,
+        speculativeMode,
         imagesRgb,
         widths,
         heights,
         strides,
         maxTokensPerImage,
-        maxNewTokens,
         callback,
     )
 
-    override fun cancelGeneration(sessionPtr: Long) = AegonNative.nativeCancelGeneration(sessionPtr)
+    override fun sessionGetStats(sessionPtr: Long): NativeStats =
+        AegonNative.nativeSessionGetStats(sessionPtr)
 
-    override fun getStats(sessionPtr: Long): NativeStats = AegonNative.nativeGetStats(sessionPtr)
+    override fun sessionSetDraftModel(sessionPtr: Long, draftDir: String?) =
+        AegonNative.nativeSessionSetDraftModel(sessionPtr, draftDir)
 
-    override fun getSpecStats(sessionPtr: Long): NativeSpecStats =
-        AegonNative.nativeGetSpecStats(sessionPtr)
+    override fun sessionGetSpecStats(sessionPtr: Long): NativeSpecStats =
+        AegonNative.nativeSessionGetSpecStats(sessionPtr)
 
-    override fun getVisionStats(sessionPtr: Long): NativeVisionStats =
-        AegonNative.nativeGetVisionStats(sessionPtr)
+    override fun sessionGetVisionStats(sessionPtr: Long): NativeVisionStats =
+        AegonNative.nativeSessionGetVisionStats(sessionPtr)
+
+    override fun sessionSetLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) =
+        AegonNative.nativeSessionSetLoops(sessionPtr, loops, shareAttentionCache)
+
+    override fun sessionGetLoops(sessionPtr: Long): IntArray =
+        AegonNative.nativeSessionGetLoops(sessionPtr)
 
     override fun packFile(
         inputPath: String,

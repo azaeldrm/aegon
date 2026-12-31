@@ -51,25 +51,24 @@ class NativeBenchEngine(context: Context) : BenchEngine {
     val vkCachePath = AegonEngine.vkCachePath(appContext)
 
     var engine = 0L
-    var model = 0L
     var session = 0L
     try {
       if (isStopped()) return false
       trace.onStart(System.nanoTime())
-      engine = AegonNative.nativeCreateEngine(
-        backend = backend.nativeCode,
+      engine = AegonNative.nativeLoad(
+        modelPath = modelPath,
+        route = backend.nativeCode,
         numThreads = 0,
         dspLibDir = dspDir?.absolutePath,
         vkCachePath = vkCachePath,
         maxContextLen = BenchPlan.CONTEXT_TOKENS,
         speculativeMode = AegonEngine.speculativeMode(hasDraftModel),
       )
-      model = AegonNative.nativeLoadModel(engine, modelPath)
       val opened = openBenchSession(
         hasDraftModel = hasDraftModel,
         create = { speculative ->
           AegonNative.nativeCreateSession(
-            modelPtr = model,
+            enginePtr = engine,
             maxContextLen = BenchPlan.CONTEXT_TOKENS,
             temperature = 0f,
             topP = 1f,
@@ -85,7 +84,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
       trace.onLoaded(System.nanoTime())
       if (isStopped()) return false
 
-      val prompt = BenchPrompt.tokens { AegonNative.nativeTokenize(model, it.toByteArray(), true) }
+      val prompt = BenchPrompt.tokens { AegonNative.nativeTokenize(engine, it.toByteArray(), true) }
       trace.onPromptStart(System.nanoTime())
       AegonNative.nativePrefill(session, prompt)
       trace.onToken(System.nanoTime())
@@ -109,8 +108,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
       return true
     } finally {
       if (session != 0L) runCatching { AegonNative.nativeDestroySession(session) }
-      if (model != 0L) runCatching { AegonNative.nativeFreeModel(model) }
-      if (engine != 0L) runCatching { AegonNative.nativeDestroyEngine(engine) }
+      if (engine != 0L) runCatching { AegonNative.nativeUnload(engine) }
     }
   }
 

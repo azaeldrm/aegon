@@ -377,7 +377,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertFalse(File(tempDir, "model.aegon").exists())
         assertFalse(File(tempDir, "model.aegon.part").exists())
         assertFalse(File(tempDir, "model.aegon.verified").exists())
@@ -412,7 +412,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertFalse(File(tempDir, "model.aegon").exists())
     }
 
@@ -433,7 +433,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertFalse(File(tempDir, "model.aegon").exists())
         assertFalse(File(tempDir, "model.aegon.part").exists())
     }
@@ -467,7 +467,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertTrue(File(tempDir, "model.aegon.part").exists())
         assertEquals(6_000L, File(tempDir, "model.aegon.part").length())
 
@@ -538,7 +538,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertFalse(File(tempDir, "test-model-drafter/model.safetensors").exists())
         assertFalse(store.isDownloaded(spec, includeDrafter = true))
         assertTrue(store.isDownloaded(spec, includeDrafter = false))
@@ -610,7 +610,7 @@ class AegonModelStoreTest {
         allowFinish.countDown()
         worker.join(5_000)
 
-        assertTrue("Expected AegonCancelledException, got ${caught.get()}", caught.get() is AegonCancelledException)
+        assertTrue("Expected CANCELLED, got ${caught.get()}", (caught.get() as? AegonException)?.kind == ErrorKind.CANCELLED)
         val part = File(tempDir, "model.aegon.part")
         assertTrue(part.exists())
         assertTrue(part.length() > 0L)
@@ -653,7 +653,7 @@ class AegonModelStoreTest {
         release.countDown()
         worker.join(5_000)
 
-        assertTrue("Expected AegonCancelledException, got ${caught.get()}", caught.get() is AegonCancelledException)
+        assertTrue("Expected CANCELLED, got ${caught.get()}", (caught.get() as? AegonException)?.kind == ErrorKind.CANCELLED)
         assertTrue(File(tempDir, "model.aegon.part").exists())
         assertTrue(File(tempDir, "model.aegon.part").length() > 0L)
     }
@@ -747,7 +747,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_INVALID_ARG, err.status)
+        assertEquals(ErrorKind.INVALID_USE, err.kind)
     }
 
     @Test
@@ -775,7 +775,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_INVALID_ARG, err.status)
+        assertEquals(ErrorKind.INVALID_USE, err.kind)
         assertTrue(err.message.orEmpty().contains("redirect", ignoreCase = true))
     }
 
@@ -803,7 +803,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
     }
 
     @Test
@@ -833,7 +833,7 @@ class AegonModelStoreTest {
             } catch (e: AegonException) {
                 e
             }
-            assertEquals(badName, AegonStatus.ERR_INVALID_ARG, err.status)
+            assertEquals(badName, ErrorKind.INVALID_USE, err.kind)
         }
 
         val badDrafter = AegonDrafterSpec(
@@ -849,7 +849,7 @@ class AegonModelStoreTest {
         } catch (e: AegonException) {
             e
         }
-        assertEquals(AegonStatus.ERR_INVALID_ARG, err.status)
+        assertEquals(ErrorKind.INVALID_USE, err.kind)
     }
 
     @Test
@@ -872,7 +872,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertEquals(0, requests.get())
     }
 
@@ -927,7 +927,7 @@ class AegonModelStoreTest {
         Thread.sleep(100)
         cancelControl.cancel()
         t3.join(2_000)
-        assertTrue(cancelWaiterErr.get() is AegonCancelledException)
+        assertTrue((cancelWaiterErr.get() as? AegonException)?.kind == ErrorKind.CANCELLED)
 
         releaseFirst.countDown()
         t1.join(5_000)
@@ -970,7 +970,7 @@ class AegonModelStoreTest {
             } catch (e: AegonException) {
                 e
             }
-            assertEquals(AegonStatus.ERR_INVALID_ARG, err.status)
+            assertEquals(ErrorKind.INVALID_USE, err.kind)
             assertTrue(sentinel.isFile)
         } finally {
             sibling.deleteRecursively()
@@ -1007,7 +1007,7 @@ class AegonModelStoreTest {
         releaseServer.countDown()
 
         assertFalse("Worker thread stayed blocked after cancel", worker.isAlive)
-        assertTrue("Expected AegonCancelledException, got ${caught.get()}", caught.get() is AegonCancelledException)
+        assertTrue("Expected CANCELLED, got ${caught.get()}", (caught.get() as? AegonException)?.kind == ErrorKind.CANCELLED)
     }
 
     @Test
@@ -1039,7 +1039,7 @@ class AegonModelStoreTest {
             e
         }
 
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertEquals(0, requests.get())
     }
 
@@ -1085,7 +1085,7 @@ class AegonModelStoreTest {
         } catch (e: AegonException) {
             e
         }
-        assertEquals(AegonStatus.ERR_IO, err.status)
+        assertEquals(ErrorKind.INTERNAL, err.kind)
         assertNotNull(err.cause)
         assertTrue(err.cause is IOException)
     }

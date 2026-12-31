@@ -81,17 +81,10 @@ npm --prefix bindings/expo-aegon run build
 
 ```ts
 import {
+  Aegon,
   recommendedModel,
   downloadModel,
-  createEngine,
-  loadModel,
-  createSession,
-  setDraftModel,
   formatChatMessages,
-  generate,
-  destroySession,
-  freeModel,
-  destroyEngine,
 } from 'expo-aegon';
 
 const spec = recommendedModel();
@@ -101,42 +94,39 @@ const { modelPath, drafterDir } = await downloadModel(spec, {
   },
 });
 
-const engine = await createEngine();
-const model = await loadModel(engine, modelPath);
-const session = await createSession(model, { maxContextLen: spec.defaultMaxCtx });
+const engine = await Aegon.load(modelPath, {
+  route: 'auto',
+  maxContextLen: spec.defaultMaxCtx,
+});
+const session = await engine.createSession({ maxContextLen: spec.defaultMaxCtx });
 try {
   if (drafterDir) {
-    await setDraftModel(session, drafterDir);
+    await session.setDraftModel(drafterDir);
   }
   const prompt = formatChatMessages([{ role: 'user', content: 'Hello!' }], {
     model: spec,
   });
-  const result = await generate(session, prompt);
-  console.log(result.text);
+  let text = '';
+  await session.generate(prompt, { maxNewTokens: 256 }, (_tokenId, piece) => {
+    text += piece;
+    return true;
+  });
+  console.log(text);
 } finally {
-  await destroySession(session);
-  await freeModel(model);
-  await destroyEngine(engine);
+  await session.close();
+  await engine.close();
 }
 ```
 
 Passing `{ wifiOnly: true }` to `downloadModel()` requires `<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />` in your app's `AndroidManifest.xml`.
 
-### Text Generation & Speculative Decoding
+### Text Generation, Speculative Decoding & Cooperative Pause
 
 ```ts
 import {
-  createEngine,
-  loadModel,
-  createSession,
-  setDraftModel,
-  generate,
-  getSpecStats,
-  resetSession,
-  destroySession,
-  freeModel,
-  destroyEngine,
-  isAegonError,
+  Aegon,
+  nextJob,
+  isAegonException,
 } from 'expo-aegon';
 
 export async function runChatTurn(
@@ -144,77 +134,80 @@ export async function runChatTurn(
   prompt: string,
   draftModelDir?: string
 ) {
-  // 'auto' | 'cpu' | 'hexagon' | 'vulkan'
-  const engine = await createEngine({ backend: 'auto', numThreads: 4 });
-  const model = await loadModel(engine, modelPath);
-  const session = await createSession(model, {
+  const engine = await Aegon.load(modelPath, {
+    route: 'auto',
+    threads: 4,
+    lowPriority: true,
+    npuWaitMs: 2000,
+  });
+  const unsubHw = engine.addHardwareListener((event) => {
+    console.log(`HW event: ${event.type} route=${event.route} reason=${event.reason}`);
+  });
+  const session = await engine.createSession({
     maxContextLen: 4096,
     temperature: 0.2,
     topP: 0.95,
     topK: 64,
   });
 
-  // Optional: attach a native MTP draft model directory before prefill (or pass null to detach)
   if (draftModelDir) {
-    await setDraftModel(session, draftModelDir);
+    await session.setDraftModel(draftModelDir);
   }
 
-  const controller = new AbortController();
   try {
-    const result = await generate(session, prompt, {
-      maxNewTokens: 256,
-      signal: controller.signal,
-      onToken: ({ piece, tokenId, index }) => {
-        console.log(`[${index}] (${tokenId}): ${piece}`);
-      },
-    });
+    const job = nextJob();
+    const result = await session.generate(
+      prompt,
+      { job, maxNewTokens: 256 },
+      (tokenId, piece) => {
+        console.log(`(${tokenId}): ${piece}`);
+        return true;
+      }
+    );
 
-    const spec = await getSpecStats(session);
+    const spec = await session.getSpecStats();
     console.log(
-      `Backend: ${result.stats.activeBackend} | ` +
-        `Prefill: ${result.stats.prefillTokensPerSec.toFixed(1)} tok/s | ` +
-        `Decode: ${result.stats.decodeTokensPerSec.toFixed(1)} tok/s | ` +
+      `Route: ${result.route} | ` +
+        `First token: ${result.firstOutputMs.toFixed(1)} ms | ` +
+        `Total: ${result.totalMs.toFixed(1)} ms | ` +
         `MTP accepted: ${spec.mtpAccepted}/${spec.mtpDrafted}`
     );
   } catch (err) {
-    if (isAegonError(err) && err.code === 'ERR_CONTEXT_FULL') {
-      await resetSession(session);
+    if (isAegonException(err) && err.kind === 'inputTooLong') {
+      await session.reset();
     } else {
       throw err;
     }
   } finally {
-    await destroySession(session);
-    await freeModel(model);
-    await destroyEngine(engine);
+    unsubHw();
+    await session.close();
+    await engine.close();
   }
 }
 ```
 
+Use `await engine.yieldHardware(1000)` to pause at the next safe point and release the NPU/GPU for another on-device engine, and `await engine.resumeHardware()` to resume the same call seamlessly.
+
 ### Multimodal Vision Inference
 
-Models packed with a vision encoder accept image file paths, `file://` URIs, or Android `content://` URIs. Images are decoded natively via Android `Bitmap` (with EXIF uprighting, subsampling/scaling, and alpha compositing) into RGB before invoking `aegon_generate_multimodal()`.
+Models packed with a vision encoder accept image file paths, `file://` URIs, or Android `content://` URIs. Images are decoded natively via Android `Bitmap` (with EXIF uprighting, subsampling/scaling, and alpha compositing) into RGB before invoking native multimodal generation.
 
 ```ts
-import {
-  IMAGE_MARKER,
-  modelHasVision,
-  generate,
-  getVisionStats,
-} from 'expo-aegon';
+import { IMAGE_MARKER } from 'expo-aegon';
 
-if (await modelHasVision(model)) {
+if (engine.model.hasVision) {
   const safeUserText = userText.replaceAll(IMAGE_MARKER, '');
   const prompt = `<|turn>user\n${IMAGE_MARKER}\n${safeUserText}<turn|>\n<|turn>model\n`;
 
-  const res = await generate(session, prompt, {
+  await session.generate(prompt, {
     maxNewTokens: 256,
     images: [{ uri: 'content://media/external/images/media/42', maxTokens: 280 }],
   });
 
-  const visionStats = await getVisionStats(session);
+  const visionStats = await session.getVisionStats();
   console.log(
     `Encoded ${visionStats.images} image(s) (${visionStats.imageTokens} tokens) ` +
-      `in ${visionStats.encodeMs.toFixed(1)} ms on ${visionStats.encoderBackend}`
+      `in ${visionStats.encodeMs.toFixed(1)} ms on ${visionStats.encoderRoute}`
   );
 }
 ```
@@ -222,7 +215,7 @@ if (await modelHasVision(model)) {
 ### On-Device Model Packing (`.gguf` → `.aegon`)
 
 ```ts
-import { packFile, isAegonError } from 'expo-aegon';
+import { packFile, isAegonException } from 'expo-aegon';
 
 const controller = new AbortController();
 try {
@@ -235,7 +228,7 @@ try {
     },
   });
 } catch (err) {
-  if (isAegonError(err) && err.code === 'ERR_CANCELLED') {
+  if (isAegonException(err) && err.kind === 'cancelled') {
     console.log('Packing cancelled');
   } else {
     throw err;
@@ -243,21 +236,26 @@ try {
 }
 ```
 
-### Error Codes
+### Error Kinds
 
-Native C ABI errors (`aegon_status_t`) are rejected as Expo `CodedException`s carrying the message from `aegon_last_error()` and a typed `AegonErrorCode`:
+Native C ABI errors (`aegon_status`) are rejected as `AegonException` instances carrying `kind: ErrorKind`, `retryable: boolean`, and the detail message from `aegon_last_error()`:
 
-| Native `aegon_status_t` | `AegonStatusCode` | `AegonErrorCode` |
-| --- | --- | --- |
-| `AEGON_ERR_INVALID_ARG` | `-1` | `ERR_INVALID_ARG` |
-| `AEGON_ERR_IO` | `-2` | `ERR_IO` |
-| `AEGON_ERR_FORMAT` | `-3` | `ERR_FORMAT` |
-| `AEGON_ERR_BACKEND` | `-4` | `ERR_BACKEND` |
-| `AEGON_ERR_OOM` | `-5` | `ERR_OOM` |
-| `AEGON_ERR_CONTEXT_FULL` | `-6` | `ERR_CONTEXT_FULL` |
-| `AEGON_ERR_CANCELLED` | `-7` | `ERR_CANCELLED` |
+| Native `aegon_status` | `AegonStatusCode` | `ErrorKind` | `retryable` |
+| --- | --- | --- | --- |
+| `AEGON_ERR_INVALID_USE` | `1` | `invalidUse` | `false` |
+| `AEGON_ERR_OUT_OF_MEMORY` | `2` | `outOfMemory` | `false` |
+| `AEGON_ERR_MODEL_INVALID` | `3` | `modelInvalid` | `false` |
+| `AEGON_ERR_HARDWARE_FAILED` | `4` | `hardwareFailed` | `false` |
+| `AEGON_ERR_NPU_BUSY` | `5` | `npuBusy` | `true` |
+| `AEGON_ERR_ENGINE_BUSY` | `6` | `engineBusy` | `true` |
+| `AEGON_ERR_CANCELLED` | `7` | `cancelled` | `false` |
+| `AEGON_ERR_TIMEOUT` | `8` | `timeout` | `true` |
+| `AEGON_ERR_INPUT` | `9` | `input` | `false` |
+| `AEGON_ERR_INPUT_TOO_LONG` | `10` | `inputTooLong` | `false` |
+| `AEGON_ERR_PERMISSION` | `11` | `permission` | `false` |
+| `AEGON_ERR_INTERNAL` | `12` | `internal` | `false` |
 
-Use `isAegonError(err)` or `getAegonErrorCode(err)` in TypeScript to branch on error codes.
+Use `isAegonException(err)` or `getErrorKind(err)` in TypeScript to branch on `ErrorKind`.
 
 ## Murmur Drop-In Adapter (`MurmurEdgeLlm` Compatible)
 

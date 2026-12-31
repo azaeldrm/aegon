@@ -17,6 +17,23 @@ class AegonNativeAbiContractTest {
       ),
     )
     assertNotNull(
+      "NativeModelInfo must keep JNI constructor descriptor (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JIIIZZIJ)V",
+      NativeModelInfo::class.java.getConstructor(
+        String::class.java,
+        String::class.java,
+        String::class.java,
+        String::class.java,
+        Long::class.javaPrimitiveType,
+        Int::class.javaPrimitiveType,
+        Int::class.javaPrimitiveType,
+        Int::class.javaPrimitiveType,
+        Boolean::class.javaPrimitiveType,
+        Boolean::class.javaPrimitiveType,
+        Int::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+      ),
+    )
+    assertNotNull(
       "NativeStats must keep JNI constructor descriptor (IIDIDJ)V",
       NativeStats::class.java.getConstructor(
         Int::class.javaPrimitiveType,
@@ -25,6 +42,21 @@ class AegonNativeAbiContractTest {
         Int::class.javaPrimitiveType,
         Double::class.javaPrimitiveType,
         Long::class.javaPrimitiveType,
+      ),
+    )
+    assertNotNull(
+      "NativeSpecStats must keep JNI constructor descriptor (JJJJJJJDDD)V",
+      NativeSpecStats::class.java.getConstructor(
+        Long::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+        Long::class.javaPrimitiveType,
+        Double::class.javaPrimitiveType,
+        Double::class.javaPrimitiveType,
+        Double::class.javaPrimitiveType,
       ),
     )
     assertNotNull(
@@ -70,5 +102,21 @@ class AegonNativeAbiContractTest {
       AegonNative.IMAGE_MARKER,
       ChatTemplate.IMAGE_MARKER,
     )
+  }
+
+  @Test
+  fun routeConstantsMatchBackendMapping() {
+    assertEquals(0, AegonNative.ROUTE_AUTO)
+    assertEquals(1, AegonNative.ROUTE_NPU)
+    assertEquals(2, AegonNative.ROUTE_GPU)
+    assertEquals(3, AegonNative.ROUTE_CPU)
+    assertEquals(Backend.AUTO, Backend.fromNativeCode(AegonNative.ROUTE_AUTO))
+    assertEquals(Backend.HEXAGON, Backend.fromNativeCode(AegonNative.ROUTE_NPU))
+    assertEquals(Backend.VULKAN, Backend.fromNativeCode(AegonNative.ROUTE_GPU))
+    assertEquals(Backend.CPU, Backend.fromNativeCode(AegonNative.ROUTE_CPU))
+    assertEquals(AegonNative.ROUTE_AUTO, Backend.AUTO.nativeCode)
+    assertEquals(AegonNative.ROUTE_NPU, Backend.HEXAGON.nativeCode)
+    assertEquals(AegonNative.ROUTE_GPU, Backend.VULKAN.nativeCode)
+    assertEquals(AegonNative.ROUTE_CPU, Backend.CPU.nativeCode)
   }
 }

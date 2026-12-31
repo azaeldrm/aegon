@@ -5,19 +5,19 @@ enum class Backend(
   val displayLabel: String,
   val badgeLabel: String = displayLabel,
 ) {
-  AUTO(AegonNative.BACKEND_AUTO, "Auto"),
-  HEXAGON(AegonNative.BACKEND_HEXAGON, "Hexagon NPU"),
-  VULKAN(AegonNative.BACKEND_VULKAN, "Vulkan GPU"),
-  CPU(AegonNative.BACKEND_CPU, "CPU");
+  AUTO(AegonNative.ROUTE_AUTO, "Auto"),
+  HEXAGON(AegonNative.ROUTE_NPU, "Hexagon NPU"),
+  VULKAN(AegonNative.ROUTE_GPU, "Vulkan GPU"),
+  CPU(AegonNative.ROUTE_CPU, "CPU");
 
   val requiresDspSkeleton: Boolean
     get() = this == AUTO || this == HEXAGON
 
   companion object {
     fun fromNativeCode(code: Int): Backend = when (code) {
-      AegonNative.BACKEND_CPU -> CPU
-      AegonNative.BACKEND_HEXAGON -> HEXAGON
-      AegonNative.BACKEND_VULKAN -> VULKAN
+      AegonNative.ROUTE_NPU -> HEXAGON
+      AegonNative.ROUTE_GPU -> VULKAN
+      AegonNative.ROUTE_CPU -> CPU
       else -> AUTO
     }
   }

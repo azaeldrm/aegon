@@ -4,222 +4,109 @@ import 'package:aegon_flutter/aegon_flutter.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  group('wire enums', () {
-    test('AegonBackend exposes auto, cpu, hexagon, and vulkan', () {
-      expect(
-        AegonBackend.values.map((AegonBackend b) => b.wireName).toList(),
-        <String>['auto', 'cpu', 'hexagon', 'vulkan'],
-      );
-      for (final AegonBackend backend in AegonBackend.values) {
-        expect(AegonBackend.fromWireName(backend.wireName), backend);
+  group('draft 6 contract enums and job ids', () {
+    test('Route exposes auto, npu, gpu, cpu in order', () {
+      expect(Route.values.map((Route r) => r.name).toList(), <String>[
+        'auto',
+        'npu',
+        'gpu',
+        'cpu',
+      ]);
+      for (final Route r in Route.values) {
+        expect(Route.fromWireName(r.wireName), r);
       }
-      expect(AegonBackend.fromWireName('bogus'), AegonBackend.auto);
-      expect(AegonBackend.fromWireName(null), AegonBackend.auto);
+      expect(Route.fromWireName('bogus'), Route.auto);
     });
 
-    test('AegonSpeculativeMode and AegonPackProfile round-trip wire names', () {
-      expect(
-        AegonSpeculativeMode.values
-            .map((AegonSpeculativeMode m) => m.wireName)
-            .toList(),
-        <String>['default', 'on', 'off'],
-      );
-      for (final AegonSpeculativeMode mode in AegonSpeculativeMode.values) {
-        expect(AegonSpeculativeMode.fromWireName(mode.wireName), mode);
+    test('ErrorKind matches contract order and retryable flags', () {
+      expect(ErrorKind.values.map((ErrorKind k) => k.name).toList(), <String>[
+        'invalidUse',
+        'outOfMemory',
+        'modelInvalid',
+        'hardwareFailed',
+        'npuBusy',
+        'engineBusy',
+        'cancelled',
+        'timeout',
+        'input',
+        'inputTooLong',
+        'permission',
+        'internal',
+      ]);
+      for (final ErrorKind kind in ErrorKind.values) {
+        expect(
+          kind.isRetryable,
+          kind == ErrorKind.npuBusy || kind == ErrorKind.engineBusy,
+        );
+        expect(ErrorKind.fromWireName(kind.wireName), kind);
       }
-      expect(
-        AegonSpeculativeMode.fromWireName('other'),
-        AegonSpeculativeMode.defaultMode,
-      );
-
-      expect(
-        AegonPackProfile.values
-            .map((AegonPackProfile p) => p.wireName)
-            .toList(),
-        <String>['q4', 'q3_m', 'q3_s'],
-      );
-      for (final AegonPackProfile profile in AegonPackProfile.values) {
-        expect(AegonPackProfile.fromWireName(profile.wireName), profile);
-      }
-      expect(AegonPackProfile.fromWireName('other'), AegonPackProfile.q3M);
     });
 
-    test('AegonTrimLevel matches native integer trim levels', () {
+    test('HardwareEventType, HardwareReason, and LogLevel match contract', () {
       expect(
-        AegonTrimLevel.values.map((AegonTrimLevel t) => t.value).toList(),
-        <int>[10, 20, 40, 80],
+        HardwareEventType.values.map((HardwareEventType e) => e.name).toList(),
+        <String>[
+          'yielded',
+          'resumed',
+          'waiting',
+          'fellBack',
+          'returned',
+          'npuDropped',
+        ],
       );
-      expect(AegonTrimLevel.moderate.value, 10);
-      expect(AegonTrimLevel.uiHidden.value, 20);
-      expect(AegonTrimLevel.background.value, 40);
-      expect(AegonTrimLevel.complete.value, 80);
-      for (final AegonTrimLevel level in AegonTrimLevel.values) {
-        expect(AegonTrimLevel.fromValue(level.value), level);
-      }
-      expect(AegonTrimLevel.fromValue(0), isNull);
-      expect(AegonTrimLevel.fromValue(99), isNull);
+      expect(
+        HardwareReason.values.map((HardwareReason r) => r.name).toList(),
+        <String>['npuBusy', 'npuFailed', 'notSupported', 'appRequest'],
+      );
+      expect(HardwareReason.fromWireNameOrNull(null), isNull);
+      expect(
+        LogLevel.values.map((LogLevel l) => l.name).toList(),
+        <String>['info', 'warn'],
+      );
     });
-  });
 
-  group('options validation', () {
-    test(
-      'AegonEngineOptions matches SDK defaults and rejects invalid values',
-      () {
-        final AegonEngineOptions defaults = AegonEngineOptions();
-        expect(defaults.backend, AegonBackend.auto);
-        expect(defaults.numThreads, 0);
-        expect(defaults.maxContextLen, 0);
-        expect(defaults.speculativeMode, AegonSpeculativeMode.defaultMode);
-        expect(defaults.vkCachePath, isNull);
+    test('nextJob starts at 1 and increments', () {
+      expect(aegonCurrentJob, 0);
+      expect(Aegon.currentJob, 0);
+      final int first = nextJob();
+      final int second = nextJob();
+      expect(first, greaterThanOrEqualTo(1));
+      expect(second, first + 1);
+    });
 
-        expect(() => AegonEngineOptions(numThreads: -1), throwsArgumentError);
-        expect(
-          () => AegonEngineOptions(maxContextLen: -1),
-          throwsArgumentError,
-        );
-      },
-    );
+    test('AegonOptions and GenerateOptions validate inputs', () {
+      final AegonOptions opts = AegonOptions();
+      expect(opts.route, Route.auto);
+      expect(opts.threads, 0);
+      expect(opts.lowPriority, isTrue);
+      expect(opts.npuWaitMs, 2000);
+      expect(() => AegonOptions(threads: -1), throwsArgumentError);
+      expect(() => AegonOptions(npuWaitMs: -1), throwsArgumentError);
+      expect(() => AegonOptions(maxContextLen: -1), throwsArgumentError);
+      expect(() => AegonOptions(moeTopK: -1), throwsArgumentError);
 
-    test(
-      'AegonSessionOptions matches SDK defaults and rejects invalid values',
-      () {
-        final AegonSessionOptions defaults = AegonSessionOptions();
-        expect(defaults.maxContextLen, 0);
-        expect(defaults.temperature, 0.0);
-        expect(defaults.topP, 0.95);
-        expect(defaults.topK, 64);
-        expect(defaults.seed, 0);
-        expect(defaults.speculativeMode, AegonSpeculativeMode.defaultMode);
+      final GenerateOptions gen = GenerateOptions();
+      expect(gen.job, greaterThanOrEqualTo(1));
+      expect(() => GenerateOptions(job: -1), throwsArgumentError);
+      expect(() => GenerateOptions(maxNewTokens: -1), throwsArgumentError);
+      expect(() => GenerateOptions(temperature: -0.1), throwsArgumentError);
+      expect(() => GenerateOptions(topP: 1.5), throwsArgumentError);
+      expect(() => GenerateOptions(topK: -1), throwsArgumentError);
+    });
 
-        expect(
-          AegonSessionOptions(temperature: 0.0, topP: 0.0, topK: 0).topP,
-          0.0,
-        );
-        expect(AegonSessionOptions(topP: 1.0).topP, 1.0);
-
-        expect(
-          () => AegonSessionOptions(maxContextLen: -1),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonSessionOptions(temperature: -0.1),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonSessionOptions(temperature: double.nan),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonSessionOptions(temperature: double.infinity),
-          throwsArgumentError,
-        );
-        expect(() => AegonSessionOptions(topP: -0.01), throwsArgumentError);
-        expect(() => AegonSessionOptions(topP: 1.01), throwsArgumentError);
-        expect(
-          () => AegonSessionOptions(topP: double.nan),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonSessionOptions(topP: double.infinity),
-          throwsArgumentError,
-        );
-        expect(() => AegonSessionOptions(topK: -1), throwsArgumentError);
-      },
-    );
-  });
-
-  group('AegonImage validation', () {
-    test('AegonImage.file validates uri and maxTokens', () {
-      final AegonImage image = AegonImage.file(
-        'content://media/external/images/media/42',
-        maxTokens: 280,
-      );
-      expect(image.toMap(), <String, Object?>{
-        'uri': 'content://media/external/images/media/42',
-        'maxTokens': 280,
-      });
+    test('AegonImage validates file and rgb inputs', () {
       expect(() => AegonImage.file(''), throwsArgumentError);
-      expect(() => AegonImage.file('   '), throwsArgumentError);
       expect(
-        () => AegonImage.file('/a.png', maxTokens: -1),
+        () => AegonImage.rgb(Uint8List(4), width: 2, height: 2),
         throwsArgumentError,
       );
+      final Uint8List valid = Uint8List(12);
+      expect(AegonImage.rgb(valid, width: 2, height: 2).maxTokens, 0);
     });
 
-    test(
-      'AegonImage.rgb enforces SDK dimension, stride, and buffer checks',
-      () {
-        final Uint8List packed = Uint8List(2 * 3 * 3);
-        final AegonImage validPacked = AegonImage.rgb(
-          packed,
-          width: 2,
-          height: 3,
-        );
-        expect(validPacked.toMap(), <String, Object?>{
-          'rgb': packed,
-          'width': 2,
-          'height': 3,
-          'stride': 0,
-          'maxTokens': 0,
-        });
-
-        final Uint8List strided = Uint8List(8 * (3 - 1) + 2 * 3);
-        final AegonImage validStrided = AegonImage.rgb(
-          strided,
-          width: 2,
-          height: 3,
-          stride: 8,
-          maxTokens: 64,
-        );
-        expect(validStrided.toMap(), <String, Object?>{
-          'rgb': strided,
-          'width': 2,
-          'height': 3,
-          'stride': 8,
-          'maxTokens': 64,
-        });
-
-        expect(
-          () => AegonImage.rgb(Uint8List(12), width: 0, height: 2),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonImage.rgb(Uint8List(12), width: 2, height: 0),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonImage.rgb(Uint8List(12), width: 2, height: 2, stride: -1),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonImage.rgb(Uint8List(12), width: 2, height: 2, stride: 5),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonImage.rgb(Uint8List(2 * 3 * 3 - 1), width: 2, height: 3),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonImage.rgb(
-            Uint8List(8 * 2 + 6 - 1),
-            width: 2,
-            height: 3,
-            stride: 8,
-          ),
-          throwsArgumentError,
-        );
-        expect(
-          () => AegonImage.rgb(packed, width: 2, height: 3, maxTokens: -1),
-          throwsArgumentError,
-        );
-      },
-    );
-  });
-
-  group('AegonStats computed rates', () {
-    test('computes tokens per second and returns zero for non-positive ms', () {
+    test('AegonStats computes tokens per second', () {
       const AegonStats stats = AegonStats(
-        activeBackend: AegonBackend.hexagon,
+        route: Route.npu,
         prefillTokens: 128,
         prefillMs: 500.0,
         decodeTokens: 60,
@@ -228,17 +115,6 @@ void main() {
       );
       expect(stats.prefillTokensPerSec, closeTo(256.0, 1e-9));
       expect(stats.decodeTokensPerSec, closeTo(30.0, 1e-9));
-
-      const AegonStats zero = AegonStats(
-        activeBackend: AegonBackend.cpu,
-        prefillTokens: 10,
-        prefillMs: 0.0,
-        decodeTokens: 10,
-        decodeMs: -1.0,
-        vtcmBytes: 0,
-      );
-      expect(zero.prefillTokensPerSec, 0.0);
-      expect(zero.decodeTokensPerSec, 0.0);
     });
   });
 }

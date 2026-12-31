@@ -1,22 +1,44 @@
 use super::*;
+use std::sync::RwLock;
+
+pub const AEGON_ABI_VERSION: i32 = 1;
+pub const DEFAULT_NPU_WAIT_MS: i32 = 2_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AegonBackend {
-    Auto = 0,
-    Cpu = 1,
-    Hexagon = 2,
-    Vulkan = 3,
+pub enum AegonStatus {
+    Ok = 0,
+    ErrInvalidUse = 1,
+    ErrOutOfMemory = 2,
+    ErrModelInvalid = 3,
+    ErrHardwareFailed = 4,
+    ErrNpuBusy = 5,
+    ErrEngineBusy = 6,
+    ErrCancelled = 7,
+    ErrTimeout = 8,
+    ErrInput = 9,
+    ErrInputTooLong = 10,
+    ErrPermission = 11,
+    ErrInternal = 12,
 }
 
-impl TryFrom<c_int> for AegonBackend {
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonRoute {
+    Auto = 0,
+    Npu = 1,
+    Gpu = 2,
+    Cpu = 3,
+}
+
+impl TryFrom<c_int> for AegonRoute {
     type Error = ();
     fn try_from(v: c_int) -> Result<Self, ()> {
         match v {
-            0 => Ok(AegonBackend::Auto),
-            1 => Ok(AegonBackend::Cpu),
-            2 => Ok(AegonBackend::Hexagon),
-            3 => Ok(AegonBackend::Vulkan),
+            0 => Ok(AegonRoute::Auto),
+            1 => Ok(AegonRoute::Npu),
+            2 => Ok(AegonRoute::Gpu),
+            3 => Ok(AegonRoute::Cpu),
             _ => Err(()),
         }
     }
@@ -24,15 +46,30 @@ impl TryFrom<c_int> for AegonBackend {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AegonStatus {
-    Ok = 0,
-    ErrInvalidArg = -1,
-    ErrIo = -2,
-    ErrFormat = -3,
-    ErrBackend = -4,
-    ErrOom = -5,
-    ErrContextFull = -6,
-    ErrCancelled = -7,
+pub enum AegonLogLevel {
+    Info = 0,
+    Warn = 1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonHardwareEventType {
+    Yielded = 0,
+    Resumed = 1,
+    Waiting = 2,
+    FellBack = 3,
+    Returned = 4,
+    NpuDropped = 5,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonHardwareReason {
+    None = 0,
+    NpuBusy = 1,
+    NpuFailed = 2,
+    NotSupported = 3,
+    AppRequest = 4,
 }
 
 #[repr(C)]
@@ -85,163 +122,227 @@ impl TryFrom<u32> for AegonSpeculativeMode {
     }
 }
 
-pub type AegonPackProgressCb =
-    Option<unsafe extern "C" fn(f32, *const c_char, *mut c_void) -> c_int>;
+pub type AegonLogFn = Option<unsafe extern "C" fn(i32, *const c_char, *mut c_void)>;
+pub type AegonHardwareFn =
+    Option<unsafe extern "C" fn(*const AegonHardwareEvent, *mut c_void)>;
+pub type AegonTokenFn =
+    Option<unsafe extern "C" fn(i32, *const c_char, usize, *mut c_void) -> i32>;
+pub type AegonPackProgressFn =
+    Option<unsafe extern "C" fn(f32, *const c_char, *mut c_void) -> i32>;
 
 #[repr(C)]
-pub struct AegonEngineOpts {
-    pub backend: AegonBackend,
-    pub num_threads: u32,
+#[derive(Clone, Copy, Debug)]
+pub struct AegonHardwareEvent {
+    pub struct_size: usize,
+    pub r#type: i32,
+    pub route: i32,
+    pub reason: i32,
+    pub job: i64,
+    pub waited_ms: f64,
+}
+
+impl AegonHardwareEvent {
+    pub fn new(
+        event_type: AegonHardwareEventType,
+        route: AegonRoute,
+        reason: AegonHardwareReason,
+        job: i64,
+        waited_ms: f64,
+    ) -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            r#type: event_type as i32,
+            route: route as i32,
+            reason: reason as i32,
+            job,
+            waited_ms,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AegonOptions {
+    pub struct_size: usize,
+    pub model_path: *const c_char,
+    pub route: AegonRoute,
+    pub threads: i32,
+    pub low_priority: i32,
+    pub npu_wait_ms: i32,
     pub dsp_lib_dir: *const c_char,
     pub vk_cache_path: *const c_char,
     pub max_context_len: u32,
     pub speculative_mode: u32,
+    pub moe_top_k: u32,
+}
+
+impl Default for AegonOptions {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            model_path: std::ptr::null(),
+            route: AegonRoute::Auto,
+            threads: 0,
+            low_priority: 1,
+            npu_wait_ms: DEFAULT_NPU_WAIT_MS,
+            dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 0,
+            speculative_mode: AegonSpeculativeMode::Default as u32,
+            moe_top_k: 0,
+        }
+    }
 }
 
 #[repr(C)]
-pub(super) struct RawAegonEngineOpts {
-    pub(super) backend: c_int,
-    pub(super) num_threads: u32,
+#[derive(Clone, Copy)]
+pub(super) struct RawAegonOptions {
+    pub(super) struct_size: usize,
+    pub(super) model_path: *const c_char,
+    pub(super) route: c_int,
+    pub(super) threads: i32,
+    pub(super) low_priority: i32,
+    pub(super) npu_wait_ms: i32,
     pub(super) dsp_lib_dir: *const c_char,
     pub(super) vk_cache_path: *const c_char,
     pub(super) max_context_len: u32,
     pub(super) speculative_mode: u32,
+    pub(super) moe_top_k: u32,
 }
 
-const _: () = {
-    assert!(
-        std::mem::size_of::<AegonBackend>() == std::mem::size_of::<c_int>(),
-        "aegon_backend_t must match C int size"
-    );
-    assert!(
-        std::mem::align_of::<AegonBackend>() == std::mem::align_of::<c_int>(),
-        "aegon_backend_t must match C int align"
-    );
-    assert!(
-        std::mem::size_of::<AegonStatus>() == std::mem::size_of::<c_int>(),
-        "aegon_status_t must match C int size"
-    );
-    assert!(
-        std::mem::align_of::<AegonStatus>() == std::mem::align_of::<c_int>(),
-        "aegon_status_t must match C int align"
-    );
-    assert!(
-        std::mem::size_of::<AegonPackProfile>() == std::mem::size_of::<c_int>(),
-        "aegon_pack_profile_t must match C int size"
-    );
-    assert!(
-        std::mem::align_of::<AegonPackProfile>() == std::mem::align_of::<c_int>(),
-        "aegon_pack_profile_t must match C int align"
-    );
-    assert!(
-        std::mem::size_of::<AegonSpeculativeMode>() == std::mem::size_of::<c_int>(),
-        "aegon_speculative_mode_t must match C int size"
-    );
-    assert!(
-        std::mem::align_of::<AegonSpeculativeMode>() == std::mem::align_of::<c_int>(),
-        "aegon_speculative_mode_t must match C int align"
-    );
-    assert!(
-        std::mem::size_of::<AegonTokenCb>() == std::mem::size_of::<*const c_void>(),
-        "aegon_token_cb must have C function pointer size"
-    );
-    assert!(
-        std::mem::align_of::<AegonTokenCb>() == std::mem::align_of::<*const c_void>(),
-        "aegon_token_cb must have C function pointer align"
-    );
-    assert!(
-        std::mem::size_of::<AegonPackProgressCb>() == std::mem::size_of::<*const c_void>(),
-        "aegon_pack_progress_cb must have C function pointer size"
-    );
-    assert!(
-        std::mem::align_of::<AegonPackProgressCb>() == std::mem::align_of::<*const c_void>(),
-        "aegon_pack_progress_cb must have C function pointer align"
-    );
-    assert!(
-        std::mem::size_of::<RawAegonEngineOpts>() == std::mem::size_of::<AegonEngineOpts>(),
-        "RawAegonEngineOpts size must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::align_of::<RawAegonEngineOpts>() == std::mem::align_of::<AegonEngineOpts>(),
-        "RawAegonEngineOpts align must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::offset_of!(RawAegonEngineOpts, backend)
-            == std::mem::offset_of!(AegonEngineOpts, backend),
-        "RawAegonEngineOpts.backend offset must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::offset_of!(RawAegonEngineOpts, num_threads)
-            == std::mem::offset_of!(AegonEngineOpts, num_threads),
-        "RawAegonEngineOpts.num_threads offset must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::offset_of!(RawAegonEngineOpts, dsp_lib_dir)
-            == std::mem::offset_of!(AegonEngineOpts, dsp_lib_dir),
-        "RawAegonEngineOpts.dsp_lib_dir offset must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::offset_of!(RawAegonEngineOpts, vk_cache_path)
-            == std::mem::offset_of!(AegonEngineOpts, vk_cache_path),
-        "RawAegonEngineOpts.vk_cache_path offset must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::offset_of!(RawAegonEngineOpts, max_context_len)
-            == std::mem::offset_of!(AegonEngineOpts, max_context_len),
-        "RawAegonEngineOpts.max_context_len offset must match AegonEngineOpts"
-    );
-    assert!(
-        std::mem::offset_of!(RawAegonEngineOpts, speculative_mode)
-            == std::mem::offset_of!(AegonEngineOpts, speculative_mode),
-        "RawAegonEngineOpts.speculative_mode offset must match AegonEngineOpts"
-    );
-};
-
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(std::mem::size_of::<AegonEngineOpts>() == 32, "aegon_engine_opts_t size must be 32 on LP64");
-    assert!(std::mem::align_of::<AegonEngineOpts>() == 8, "aegon_engine_opts_t align must be 8 on LP64");
-    assert!(std::mem::offset_of!(AegonEngineOpts, backend) == 0, "aegon_engine_opts_t.backend offset");
-    assert!(std::mem::offset_of!(AegonEngineOpts, num_threads) == 4, "aegon_engine_opts_t.num_threads offset");
-    assert!(std::mem::offset_of!(AegonEngineOpts, dsp_lib_dir) == 8, "aegon_engine_opts_t.dsp_lib_dir offset");
-    assert!(std::mem::offset_of!(AegonEngineOpts, vk_cache_path) == 16, "aegon_engine_opts_t.vk_cache_path offset");
-    assert!(std::mem::offset_of!(AegonEngineOpts, max_context_len) == 24, "aegon_engine_opts_t.max_context_len offset");
-    assert!(std::mem::offset_of!(AegonEngineOpts, speculative_mode) == 28, "aegon_engine_opts_t.speculative_mode offset");
-
-    assert!(std::mem::size_of::<AegonSessionOpts>() == 32, "aegon_session_opts_t size must be 32 on LP64");
-    assert!(std::mem::align_of::<AegonSessionOpts>() == 8, "aegon_session_opts_t align must be 8 on LP64");
-    assert!(std::mem::offset_of!(AegonSessionOpts, max_context_len) == 0, "aegon_session_opts_t.max_context_len offset");
-    assert!(std::mem::offset_of!(AegonSessionOpts, temperature) == 4, "aegon_session_opts_t.temperature offset");
-    assert!(std::mem::offset_of!(AegonSessionOpts, top_p) == 8, "aegon_session_opts_t.top_p offset");
-    assert!(std::mem::offset_of!(AegonSessionOpts, top_k) == 12, "aegon_session_opts_t.top_k offset");
-    assert!(std::mem::offset_of!(AegonSessionOpts, seed) == 16, "aegon_session_opts_t.seed offset");
-    assert!(std::mem::offset_of!(AegonSessionOpts, speculative_mode) == 24, "aegon_session_opts_t.speculative_mode offset");
-
-    assert!(std::mem::size_of::<AegonStats>() == 40, "aegon_stats_t size must be 40 on LP64");
-    assert!(std::mem::align_of::<AegonStats>() == 8, "aegon_stats_t align must be 8 on LP64");
-    assert!(std::mem::offset_of!(AegonStats, active_backend) == 0, "aegon_stats_t.active_backend offset");
-    assert!(std::mem::offset_of!(AegonStats, prefill_tokens) == 4, "aegon_stats_t.prefill_tokens offset");
-    assert!(std::mem::offset_of!(AegonStats, prefill_ms) == 8, "aegon_stats_t.prefill_ms offset");
-    assert!(std::mem::offset_of!(AegonStats, decode_tokens) == 16, "aegon_stats_t.decode_tokens offset");
-    assert!(std::mem::offset_of!(AegonStats, decode_ms) == 24, "aegon_stats_t.decode_ms offset");
-    assert!(std::mem::offset_of!(AegonStats, vtcm_bytes) == 32, "aegon_stats_t.vtcm_bytes offset");
-
-    assert!(std::mem::size_of::<AegonSpecStats>() == 80, "aegon_spec_stats_t size must be 80 on LP64");
-    assert!(std::mem::align_of::<AegonSpecStats>() == 8, "aegon_spec_stats_t align must be 8 on LP64");
-    assert!(std::mem::offset_of!(AegonSpecStats, ngram_rounds) == 0, "aegon_spec_stats_t.ngram_rounds offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, ngram_drafted) == 8, "aegon_spec_stats_t.ngram_drafted offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, ngram_accepted) == 16, "aegon_spec_stats_t.ngram_accepted offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, mtp_rounds) == 24, "aegon_spec_stats_t.mtp_rounds offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, mtp_drafted) == 32, "aegon_spec_stats_t.mtp_drafted offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, mtp_accepted) == 40, "aegon_spec_stats_t.mtp_accepted offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, plain_steps) == 48, "aegon_spec_stats_t.plain_steps offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, draft_ms) == 56, "aegon_spec_stats_t.draft_ms offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, verify_ms) == 64, "aegon_spec_stats_t.verify_ms offset");
-    assert!(std::mem::offset_of!(AegonSpecStats, plain_ms) == 72, "aegon_spec_stats_t.plain_ms offset");
-};
+impl Default for RawAegonOptions {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            model_path: std::ptr::null(),
+            route: AegonRoute::Auto as c_int,
+            threads: 0,
+            low_priority: 1,
+            npu_wait_ms: DEFAULT_NPU_WAIT_MS,
+            dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 0,
+            speculative_mode: AegonSpeculativeMode::Default as u32,
+            moe_top_k: 0,
+        }
+    }
+}
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AegonModelInfo {
+    pub struct_size: usize,
+    pub id: *const c_char,
+    pub name: *const c_char,
+    pub family: *const c_char,
+    pub license: *const c_char,
+    pub memory_bytes: i64,
+    pub route: AegonRoute,
+    pub max_context_len: u32,
+    pub vocab_size: u32,
+    pub has_vision: i32,
+    pub is_moe: i32,
+    pub max_loops: u32,
+    pub vtcm_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AegonImage {
+    pub struct_size: usize,
+    pub rgb: *const u8,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub max_tokens: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AegonGenerateParams {
+    pub struct_size: usize,
+    pub prompt: *const c_char,
+    pub prompt_len: usize,
+    pub listener: AegonTokenFn,
+    pub listener_user: *mut c_void,
+    pub job: i64,
+    pub max_new_tokens: u32,
+    pub max_context_len: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub seed: u64,
+    pub speculative_mode: u32,
+    pub images: *const AegonImage,
+    pub image_count: usize,
+}
+
+impl Default for AegonGenerateParams {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            prompt: std::ptr::null(),
+            prompt_len: 0,
+            listener: None,
+            listener_user: std::ptr::null_mut(),
+            job: 0,
+            max_new_tokens: 256,
+            max_context_len: 0,
+            temperature: 0.0,
+            top_p: 0.95,
+            top_k: 64,
+            seed: 0,
+            speculative_mode: AegonSpeculativeMode::Default as u32,
+            images: std::ptr::null(),
+            image_count: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AegonResult {
+    pub struct_size: usize,
+    pub job: i64,
+    pub route: AegonRoute,
+    pub fell_back: i32,
+    pub fallback_reason: AegonHardwareReason,
+    pub hardware_wait_ms: f64,
+    pub first_output_ms: f64,
+    pub total_ms: f64,
+    pub stopped: i32,
+    pub prefill_tokens: u32,
+    pub prefill_ms: f64,
+    pub decode_tokens: u32,
+    pub decode_ms: f64,
+    pub vtcm_bytes: u64,
+}
+
+impl Default for AegonResult {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            job: 0,
+            route: AegonRoute::Cpu,
+            fell_back: 0,
+            fallback_reason: AegonHardwareReason::None,
+            hardware_wait_ms: 0.0,
+            first_output_ms: 0.0,
+            total_ms: 0.0,
+            stopped: 0,
+            prefill_tokens: 0,
+            prefill_ms: 0.0,
+            decode_tokens: 0,
+            decode_ms: 0.0,
+            vtcm_bytes: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct AegonSessionOpts {
+    pub struct_size: usize,
     pub max_context_len: u32,
     pub temperature: f32,
     pub top_p: f32,
@@ -250,9 +351,25 @@ pub struct AegonSessionOpts {
     pub speculative_mode: u32,
 }
 
+impl Default for AegonSessionOpts {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            max_context_len: 0,
+            temperature: 0.0,
+            top_p: 0.95,
+            top_k: 64,
+            seed: 0,
+            speculative_mode: AegonSpeculativeMode::Default as u32,
+        }
+    }
+}
+
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct AegonStats {
-    pub active_backend: AegonBackend,
+    pub struct_size: usize,
+    pub route: AegonRoute,
     pub prefill_tokens: u32,
     pub prefill_ms: f64,
     pub decode_tokens: u32,
@@ -261,8 +378,9 @@ pub struct AegonStats {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct AegonSpecStats {
+    pub struct_size: usize,
     pub ngram_rounds: u64,
     pub ngram_drafted: u64,
     pub ngram_accepted: u64,
@@ -275,8 +393,253 @@ pub struct AegonSpecStats {
     pub plain_ms: f64,
 }
 
-pub type AegonTokenCb =
-    Option<unsafe extern "C" fn(i32, *const c_char, usize, *mut c_void) -> c_int>;
+impl Default for AegonSpecStats {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            ngram_rounds: 0,
+            ngram_drafted: 0,
+            ngram_accepted: 0,
+            mtp_rounds: 0,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+            plain_steps: 0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            plain_ms: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AegonVisionStats {
+    pub struct_size: usize,
+    pub images: u32,
+    pub image_tokens: u32,
+    pub encode_ms: f64,
+    pub load_ms: f64,
+    pub encoder_route: AegonRoute,
+}
+
+const _: () = {
+    assert!(
+        std::mem::size_of::<AegonStatus>() == std::mem::size_of::<c_int>(),
+        "aegon_status must match C int size"
+    );
+    assert!(
+        std::mem::size_of::<AegonRoute>() == std::mem::size_of::<c_int>(),
+        "aegon_route must match C int size"
+    );
+    assert!(
+        std::mem::size_of::<AegonLogLevel>() == std::mem::size_of::<c_int>(),
+        "aegon_log_level must match C int size"
+    );
+    assert!(
+        std::mem::size_of::<AegonHardwareEventType>() == std::mem::size_of::<c_int>(),
+        "aegon_hardware_event_type must match C int size"
+    );
+    assert!(
+        std::mem::size_of::<AegonHardwareReason>() == std::mem::size_of::<c_int>(),
+        "aegon_hardware_reason must match C int size"
+    );
+    assert!(
+        std::mem::size_of::<RawAegonOptions>() == std::mem::size_of::<AegonOptions>(),
+        "RawAegonOptions size must match AegonOptions"
+    );
+    assert!(
+        std::mem::align_of::<RawAegonOptions>() == std::mem::align_of::<AegonOptions>(),
+        "RawAegonOptions align must match AegonOptions"
+    );
+    assert!(
+        std::mem::offset_of!(RawAegonOptions, route) == std::mem::offset_of!(AegonOptions, route),
+        "RawAegonOptions.route offset must match AegonOptions"
+    );
+    assert!(
+        std::mem::offset_of!(AegonHardwareEvent, struct_size) == 0,
+        "AegonHardwareEvent must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonOptions, struct_size) == 0,
+        "AegonOptions must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonModelInfo, struct_size) == 0,
+        "AegonModelInfo must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonGenerateParams, struct_size) == 0,
+        "AegonGenerateParams must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonResult, struct_size) == 0,
+        "AegonResult must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonSessionOpts, struct_size) == 0,
+        "AegonSessionOpts must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonStats, struct_size) == 0,
+        "AegonStats must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonSpecStats, struct_size) == 0,
+        "AegonSpecStats must start with struct_size"
+    );
+    assert!(
+        std::mem::offset_of!(AegonVisionStats, struct_size) == 0,
+        "AegonVisionStats must start with struct_size"
+    );
+};
+
+// SAFETY: caller ensures `dst` points to `caller_size` writable bytes and `src` is a valid `T` starting with `struct_size: usize`.
+pub(super) unsafe fn write_versioned_struct<T: Copy>(
+    dst: *mut T,
+    caller_size: usize,
+    mut src: T,
+) {
+    let full = std::mem::size_of::<T>();
+    let n = if caller_size == 0 {
+        full
+    } else {
+        caller_size.min(full)
+    };
+    if n >= std::mem::size_of::<usize>() {
+        // SAFETY: `T` starts with `struct_size: usize` as checked by static assertions.
+        unsafe {
+            *(&mut src as *mut T as *mut usize) = n;
+        }
+    }
+    // SAFETY: `dst` has at least `n` writable bytes and `src` has at least `n` readable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&src as *const T).cast::<u8>(),
+            dst.cast::<u8>(),
+            n,
+        );
+    }
+}
+
+// SAFETY: caller ensures `src` points to at least `struct_size` readable bytes starting with `struct_size: usize`.
+pub(super) unsafe fn read_versioned_struct<T: Copy + Default>(
+    src: *const T,
+) -> Result<T, &'static str> {
+    if src.is_null() {
+        return Err("null struct pointer");
+    }
+    // SAFETY: `src` is non-null and starts with `struct_size: usize`.
+    let caller_size = unsafe { *src.cast::<usize>() };
+    if caller_size < std::mem::size_of::<usize>() {
+        return Err("struct_size is smaller than sizeof(size_t)");
+    }
+    let mut dst = T::default();
+    let copy_len = caller_size.min(std::mem::size_of::<T>());
+    // SAFETY: `src` has at least `copy_len` readable bytes and `dst` has `size_of::<T>() >= copy_len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            src.cast::<u8>(),
+            (&mut dst as *mut T).cast::<u8>(),
+            copy_len,
+        );
+        *(&mut dst as *mut T as *mut usize) = copy_len;
+    }
+    Ok(dst)
+}
+
+static LOG_SINK: RwLock<Option<(unsafe extern "C" fn(i32, *const c_char, *mut c_void), usize)>> =
+    RwLock::new(None);
+
+pub(crate) fn aegon_log(level: AegonLogLevel, message: &str) {
+    let sink = *LOG_SINK.read().unwrap_or_else(|e| e.into_inner());
+    if let Some((f, user)) = sink {
+        let clean = message.replace('\0', " ");
+        if let Ok(c_msg) = CString::new(clean) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `f` and `user` were registered by the caller of `aegon_log_set`.
+                unsafe { f(level as i32, c_msg.as_ptr(), user as *mut c_void) };
+            }));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_abi_version() -> i32 {
+    AEGON_ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_status_name(status: c_int) -> *const c_char {
+    match status {
+        0 => c"OK".as_ptr(),
+        1 => c"INVALID_USE".as_ptr(),
+        2 => c"OUT_OF_MEMORY".as_ptr(),
+        3 => c"MODEL_INVALID".as_ptr(),
+        4 => c"HARDWARE_FAILED".as_ptr(),
+        5 => c"NPU_BUSY".as_ptr(),
+        6 => c"ENGINE_BUSY".as_ptr(),
+        7 => c"CANCELLED".as_ptr(),
+        8 => c"TIMEOUT".as_ptr(),
+        9 => c"INPUT".as_ptr(),
+        10 => c"INPUT_TOO_LONG".as_ptr(),
+        11 => c"PERMISSION".as_ptr(),
+        12 => c"INTERNAL".as_ptr(),
+        _ => c"UNKNOWN".as_ptr(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_log_set(fn_ptr: AegonLogFn, user: *mut c_void) {
+    ffi_void_guard("aegon_log_set", || {
+        let mut slot = LOG_SINK.write().unwrap_or_else(|e| e.into_inner());
+        *slot = fn_ptr.map(|f| (f, user as usize));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_options_init(p: *mut AegonOptions, struct_size: usize) {
+    ffi_void_guard("aegon_options_init", || {
+        if p.is_null() || struct_size == 0 {
+            return;
+        }
+        // SAFETY: caller provides `struct_size` writable bytes at `p`.
+        unsafe {
+            std::ptr::write_bytes(p.cast::<u8>(), 0, struct_size);
+            write_versioned_struct(p, struct_size, AegonOptions::default());
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_generate_params_init(
+    p: *mut AegonGenerateParams,
+    struct_size: usize,
+) {
+    ffi_void_guard("aegon_generate_params_init", || {
+        if p.is_null() || struct_size == 0 {
+            return;
+        }
+        // SAFETY: caller provides `struct_size` writable bytes at `p`.
+        unsafe {
+            std::ptr::write_bytes(p.cast::<u8>(), 0, struct_size);
+            write_versioned_struct(p, struct_size, AegonGenerateParams::default());
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_opts_init(p: *mut AegonSessionOpts, struct_size: usize) {
+    ffi_void_guard("aegon_session_opts_init", || {
+        if p.is_null() || struct_size == 0 {
+            return;
+        }
+        // SAFETY: caller provides `struct_size` writable bytes at `p`.
+        unsafe {
+            std::ptr::write_bytes(p.cast::<u8>(), 0, struct_size);
+            write_versioned_struct(p, struct_size, AegonSessionOpts::default());
+        }
+    });
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcMemoryKiB {

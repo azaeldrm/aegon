@@ -1,11 +1,9 @@
 import type {
-  AegonBackend,
-  EngineHandle,
+  AegonOptions,
+  GenerateListener,
   GenerateOptions,
   GenerateResult,
-  ModelHandle,
-  SessionHandle,
-  SessionOptions,
+  Route,
 } from './index';
 import {
   formatChatMessages,
@@ -49,16 +47,20 @@ export class EdgeLlmError extends Error {
   }
 }
 
-/** Injectable low-level driver (defaults to the native `expo-aegon` bindings). */
+/** Injectable engine handle interface used by `createMurmurAegonAdapter`. */
+export interface AegonDriverEngine {
+  generate(
+    prompt: string,
+    options?: GenerateOptions,
+    listener?: GenerateListener
+  ): Promise<GenerateResult>;
+  cancel(job?: number): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Injectable loader driver (defaults to `Aegon.load`). */
 export interface AegonDriver {
-  createEngine(options?: { backend?: AegonBackend; numThreads?: number; dspLibDir?: string }): Promise<EngineHandle>;
-  destroyEngine(engine: EngineHandle): Promise<void>;
-  loadModel(engine: EngineHandle, modelPath: string): Promise<ModelHandle>;
-  freeModel(model: ModelHandle): Promise<void>;
-  createSession(model: ModelHandle, options?: SessionOptions): Promise<SessionHandle>;
-  destroySession(session: SessionHandle): Promise<void>;
-  generate(session: SessionHandle, prompt: string, options?: GenerateOptions): Promise<GenerateResult>;
-  cancelGeneration(session: SessionHandle): Promise<boolean>;
+  load(modelPath: string, options?: AegonOptions): Promise<AegonDriverEngine>;
 }
 
 let cachedNativeDriver: AegonDriver | null = null;
@@ -69,30 +71,23 @@ async function resolveNativeDriver(): Promise<AegonDriver> {
   }
   const mod = await import('./index');
   cachedNativeDriver = {
-    createEngine: mod.createEngine,
-    destroyEngine: mod.destroyEngine,
-    loadModel: mod.loadModel,
-    freeModel: mod.freeModel,
-    createSession: mod.createSession,
-    destroySession: mod.destroySession,
-    generate: mod.generate,
-    cancelGeneration: mod.cancelGeneration,
+    load: mod.Aegon.load,
   };
   return cachedNativeDriver;
 }
 
 export interface MurmurAegonAdapterOptions {
-  /** Preferred backend; defaults to `'auto'`. */
-  backend?: AegonBackend;
+  /** Preferred hardware route; defaults to `'auto'`. */
+  route?: Route;
   /** CPU worker thread count (`0` = automatic). */
-  numThreads?: number;
+  threads?: number;
   /** Optional directory containing the Hexagon DSP skeleton. */
   dspLibDir?: string;
-  /** Chat template override; defaults to `'auto'` (inferred from model filename). */
+  /** Chat template override; defaults to `'auto'`. */
   template?: ChatTemplateFamily;
   /** Enable `<think>` reasoning blocks on supported models; defaults to `false`. */
   enableThinking?: boolean;
-  /** Idle timeout in milliseconds before auto-releasing the model; defaults to `60_000`. */
+  /** Idle timeout in milliseconds before auto-releasing the model. */
   idleTimeoutMs?: number;
   /** Optional driver override for testing. */
   driver?: AegonDriver;
@@ -100,19 +95,25 @@ export interface MurmurAegonAdapterOptions {
 
 export interface MurmurAegonAdapter {
   /** Loads the model; idempotent if the same path and context window are already loaded. */
-  llmLoad(path: string, contextWindow: number, cacheDir?: string): Promise<{ ms: number }>;
-  /** Generates an answer in an isolated conversation; calls run strictly one at a time in FIFO order. */
+  llmLoad(
+    path: string,
+    contextWindow: number,
+    cacheDir?: string
+  ): Promise<{ ms: number }>;
+  /** Generates an answer in an isolated conversation; calls run strictly one at a time. */
   llmGenerate(
     requestId: string,
     messages: EdgeLlmMessage[],
     options: { maxTokens: number; temperature: number }
   ): Promise<EdgeLlmAnswer>;
-  /** Cancels a queued or running answer (which rejects with `ERR_CANCELLED`); finished ones are ignored. */
+  /** Cancels a queued or running answer; finished ones are ignored. */
   llmCancel(requestId: string): void;
-  /** Cancels every queued or running answer and frees the loaded model and engine. */
+  /** Cancels every queued or running answer and frees the loaded model. */
   llmRelease(): Promise<void>;
   /** Subscribes to `{ requestId, text }` streaming token events. */
-  addTokenListener(listener: (event: EdgeLlmTokenEvent) => void): EdgeLlmTokenSubscription;
+  addTokenListener(
+    listener: (event: EdgeLlmTokenEvent) => void
+  ): EdgeLlmTokenSubscription;
   /** Returns whether a model is currently loaded in memory. */
   isLoaded(): boolean;
 }
@@ -138,7 +139,7 @@ interface GlobalTimers {
 
 const globalTimers = globalThis as unknown as GlobalTimers;
 
-/** Create a Murmur `MurmurEdgeLlm`-compatible adapter backed by `expo-aegon`. */
+/** Create a Murmur `MurmurEdgeLlm`-compatible adapter backed by `Aegon`. */
 export function createMurmurAegonAdapter(
   options: MurmurAegonAdapterOptions = {}
 ): MurmurAegonAdapter {
@@ -152,13 +153,11 @@ export function createMurmurAegonAdapter(
     return driver;
   }
 
-  let engine: EngineHandle | null = null;
-  let model: ModelHandle | null = null;
+  let engine: AegonDriverEngine | null = null;
   let loadedPath: string | null = null;
   let loadedContextWindow = 0;
 
   let activeRequest: QueuedRequest | null = null;
-  let activeSession: SessionHandle | null = null;
   const queue: QueuedRequest[] = [];
   let processing = false;
   let idleTimer: unknown = null;
@@ -174,12 +173,12 @@ export function createMurmurAegonAdapter(
 
   function armIdleTimer(): void {
     clearIdleTimer();
-    if (idleTimeoutMs <= 0 || model === null) {
+    if (idleTimeoutMs <= 0 || engine === null) {
       return;
     }
     idleTimer = globalTimers.setTimeout(() => {
       idleTimer = null;
-      if (!processing && queue.length === 0 && model !== null) {
+      if (!processing && queue.length === 0 && engine !== null) {
         void releaseInternal();
       }
     }, idleTimeoutMs);
@@ -200,35 +199,30 @@ export function createMurmurAegonAdapter(
     while (queue.length > 0) {
       const req = queue.shift()!;
       req.cancelled = true;
-      req.reject(new EdgeLlmError('ERR_CANCELLED', `Request ${req.requestId} cancelled by llmRelease`));
+      req.reject(
+        new EdgeLlmError(
+          'ERR_CANCELLED',
+          `Request ${req.requestId} cancelled by llmRelease`
+        )
+      );
     }
 
     if (activeRequest) {
       activeRequest.cancelled = true;
     }
-    if (activeSession && driver) {
-      try {
-        await driver.cancelGeneration(activeSession);
-      } catch {
-      }
-    }
 
-    const oldModel = model;
     const oldEngine = engine;
-    model = null;
     engine = null;
     loadedPath = null;
     loadedContextWindow = 0;
 
-    if (oldModel && driver) {
+    if (oldEngine) {
       try {
-        await driver.freeModel(oldModel);
+        await oldEngine.cancel(0);
       } catch {
       }
-    }
-    if (oldEngine && driver) {
       try {
-        await driver.destroyEngine(oldEngine);
+        await oldEngine.close();
       } catch {
       }
     }
@@ -245,59 +239,70 @@ export function createMurmurAegonAdapter(
       while (queue.length > 0) {
         const req = queue.shift()!;
         if (req.cancelled) {
-          req.reject(new EdgeLlmError('ERR_CANCELLED', `Request ${req.requestId} was cancelled`));
+          req.reject(
+            new EdgeLlmError(
+              'ERR_CANCELLED',
+              `Request ${req.requestId} was cancelled`
+            )
+          );
           continue;
         }
-        if (model === null) {
-          req.reject(new EdgeLlmError('ERR_NOT_LOADED', 'No Aegon model is loaded'));
+        const currentEngine = engine;
+        if (currentEngine === null) {
+          req.reject(
+            new EdgeLlmError('ERR_NOT_LOADED', 'No Aegon model is loaded')
+          );
           continue;
         }
 
         activeRequest = req;
         const startedAt = Date.now();
         let firstTokenMs: number | null = null;
-        let session: SessionHandle | null = null;
+        let outputText = '';
+        let outputTokens = 0;
 
-        const drv = await getDriver();
         try {
-          session = await drv.createSession(model, {
-            maxContextLen: loadedContextWindow,
-            temperature: req.temperature,
-            topP: 0.95,
-            topK: 64,
-          });
-          activeSession = session;
-
-          if (req.cancelled) {
-            throw new EdgeLlmError('ERR_CANCELLED', `Request ${req.requestId} was cancelled`);
-          }
-
           const prompt = formatChatMessages(req.messages, {
             template: options.template,
             modelPath: loadedPath ?? undefined,
             enableThinking: options.enableThinking,
           });
 
-          const result = await drv.generate(session, prompt, {
-            maxNewTokens: req.maxTokens,
-            onToken: (ev) => {
+          const result = await currentEngine.generate(
+            prompt,
+            {
+              maxNewTokens: req.maxTokens,
+              maxContextLen: loadedContextWindow,
+              temperature: req.temperature,
+              topP: 0.95,
+              topK: 64,
+            },
+            (_tokenId, piece) => {
               if (req.cancelled) {
-                return;
+                return false;
               }
               if (firstTokenMs === null) {
                 firstTokenMs = Date.now() - startedAt;
               }
-              emitToken(req.requestId, ev.piece);
-            },
-          });
+              outputText += piece;
+              outputTokens += 1;
+              emitToken(req.requestId, piece);
+              return true;
+            }
+          );
 
-          if (req.cancelled || result.cancelled) {
-            req.reject(new EdgeLlmError('ERR_CANCELLED', `Request ${req.requestId} was cancelled`));
+          if (req.cancelled) {
+            req.reject(
+              new EdgeLlmError(
+                'ERR_CANCELLED',
+                `Request ${req.requestId} was cancelled`
+              )
+            );
           } else {
             req.resolve({
-              text: result.text,
-              promptTokens: result.stats.prefillTokens,
-              outputTokens: result.tokenCount,
+              text: outputText,
+              promptTokens: result.prefillTokens,
+              outputTokens: result.decodeTokens || outputTokens,
               firstTokenMs,
               ms: Date.now() - startedAt,
             });
@@ -306,20 +311,18 @@ export function createMurmurAegonAdapter(
           if (err instanceof EdgeLlmError) {
             req.reject(err);
           } else if (req.cancelled) {
-            req.reject(new EdgeLlmError('ERR_CANCELLED', `Request ${req.requestId} was cancelled`));
+            req.reject(
+              new EdgeLlmError(
+                'ERR_CANCELLED',
+                `Request ${req.requestId} was cancelled`
+              )
+            );
           } else {
             const msg = err instanceof Error ? err.message : String(err);
             req.reject(new EdgeLlmError('ERR_GENERATE', msg));
           }
         } finally {
-          activeSession = null;
           activeRequest = null;
-          if (session) {
-            try {
-              await drv.destroySession(session);
-            } catch {
-            }
-          }
         }
       }
     } finally {
@@ -338,7 +341,7 @@ export function createMurmurAegonAdapter(
       const effectiveCtx = contextWindow > 0 ? contextWindow : 2048;
 
       if (
-        model !== null &&
+        engine !== null &&
         loadedPath === normalizedPath &&
         loadedContextWindow === effectiveCtx
       ) {
@@ -351,23 +354,16 @@ export function createMurmurAegonAdapter(
 
       try {
         const drv = await getDriver();
-        const eng = await drv.createEngine({
-          backend: options.backend ?? 'auto',
-          numThreads: options.numThreads ?? 0,
+        engine = await drv.load(normalizedPath, {
+          route: options.route ?? 'auto',
+          threads: options.threads ?? 0,
           dspLibDir: options.dspLibDir,
+          maxContextLen: effectiveCtx,
         });
-        try {
-          const mdl = await drv.loadModel(eng, normalizedPath);
-          engine = eng;
-          model = mdl;
-          loadedPath = normalizedPath;
-          loadedContextWindow = effectiveCtx;
-          armIdleTimer();
-          return { ms: Date.now() - startedAt };
-        } catch (err) {
-          await drv.destroyEngine(eng).catch(() => {});
-          throw err;
-        }
+        loadedPath = normalizedPath;
+        loadedContextWindow = effectiveCtx;
+        armIdleTimer();
+        return { ms: Date.now() - startedAt };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new EdgeLlmError('ERR_LOAD', msg);
@@ -379,9 +375,12 @@ export function createMurmurAegonAdapter(
       messages: EdgeLlmMessage[],
       genOptions: { maxTokens: number; temperature: number }
     ): Promise<EdgeLlmAnswer> {
-      if (model === null) {
+      if (engine === null) {
         return Promise.reject(
-          new EdgeLlmError('ERR_NOT_LOADED', 'Call llmLoad() before llmGenerate()')
+          new EdgeLlmError(
+            'ERR_NOT_LOADED',
+            'Call llmLoad() before llmGenerate()'
+          )
         );
       }
       return new Promise<EdgeLlmAnswer>((resolve, reject) => {
@@ -401,8 +400,8 @@ export function createMurmurAegonAdapter(
     llmCancel(requestId: string): void {
       if (activeRequest && activeRequest.requestId === requestId) {
         activeRequest.cancelled = true;
-        if (activeSession && driver) {
-          void driver.cancelGeneration(activeSession).catch(() => {});
+        if (engine) {
+          void engine.cancel(0).catch(() => {});
         }
         return;
       }
@@ -410,7 +409,12 @@ export function createMurmurAegonAdapter(
       if (idx !== -1) {
         const [req] = queue.splice(idx, 1);
         req.cancelled = true;
-        req.reject(new EdgeLlmError('ERR_CANCELLED', `Request ${requestId} was cancelled`));
+        req.reject(
+          new EdgeLlmError(
+            'ERR_CANCELLED',
+            `Request ${requestId} was cancelled`
+          )
+        );
       }
     },
 
@@ -430,7 +434,7 @@ export function createMurmurAegonAdapter(
     },
 
     isLoaded(): boolean {
-      return model !== null;
+      return engine !== null;
     },
   };
 }
