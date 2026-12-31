@@ -891,4 +891,260 @@ class ToolOutputParsersTest {
       assertParsesIdenticallyAcrossSplits(f, "<$close", listOf(ParsedPart.Content("<")))
     }
   }
+
+  @Test
+  fun gemmaParsesCapturedLivePiRoamCodemodeJsonQuotedEmission() {
+    val codemodeTool = makeTool(
+      """
+      {
+        "type": "function",
+        "function": {
+          "name": "codemode",
+          "description": "Execute JavaScript.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"}
+            },
+            "required": ["code"]
+          }
+        }
+      }
+      """.trimIndent(),
+    )
+    val emission =
+      "<|tool_call>call:codemode{code: \"return await tools.pi__agent_to_agent__messages__send(" +
+        "{session:\\\"01a2ce1a-59e0-7605-9ed7-b70aaf13f289\\\"," +
+        "message:\\\"A wanderer lifts a gold-veined leaf under a lantern in a twilight moss clearing. " +
+        "The air is thick with the scent of damp earth and distant woodsmoke. " +
+        "A single, oversized dewdrop clings to the edge of the leaf, reflecting the lantern's warm glow " +
+        "like a miniature, suspended star.\\\"})\"\n}<tool_call|>"
+    val expectedCode =
+      "return await tools.pi__agent_to_agent__messages__send(" +
+        "{session:\"01a2ce1a-59e0-7605-9ed7-b70aaf13f289\"," +
+        "message:\"A wanderer lifts a gold-veined leaf under a lantern in a twilight moss clearing. " +
+        "The air is thick with the scent of damp earth and distant woodsmoke. " +
+        "A single, oversized dewdrop clings to the edge of the leaf, reflecting the lantern's warm glow " +
+        "like a miniature, suspended star.\"})"
+    val expected = listOf(
+      ParsedPart.Call(
+        "codemode",
+        MiniJsonValue.Obj(mapOf("code" to MiniJsonValue.Str(expectedCode))),
+      ),
+    )
+
+    assertParsesIdenticallyAcrossSplits(
+      ChatTemplateFamily.GEMMA4,
+      emission,
+      expected,
+      tools = listOf(codemodeTool),
+    )
+  }
+
+  @Test
+  fun gemmaNativeDelimitersRemainRawAndUnescaped() {
+    val text =
+      "<|tool_call>call:typed_op{" +
+        "str_param:<|\"|>raw \\\"quoted\\\" \\n \\t \\\\ \\u0041\nreal line<|\"|>" +
+        "}<tool_call|>"
+    val expected = listOf(
+      ParsedPart.Call(
+        "typed_op",
+        MiniJsonValue.Obj(
+          mapOf("str_param" to MiniJsonValue.Str("raw \\\"quoted\\\" \\n \\t \\\\ \\u0041\nreal line")),
+        ),
+      ),
+    )
+    assertParsesIdenticallyAcrossSplits(ChatTemplateFamily.GEMMA4, text, expected)
+  }
+
+  @Test
+  fun gemmaSupportsJsonQuotedKeysBareKeysAndMixedNativeFallbackValues() {
+    val text =
+      "<|tool_call>call:typed_op{" +
+        "\"str_param\": \"json val\", " +
+        "bare_key: \"bare val\", " +
+        "<|\"|>native_key<|\"|>: \"under native key\", " +
+        "\"native_val\": <|\"|>raw \\\"text\\\"<|\"|>, " +
+        "\"arr_param\": [\"a\", <|\"|>b\\\"c<|\"|>, \"d\\\"e\", 42, true, null], " +
+        "\"obj_param\": {\"inner\": \"ok\", bare: <|\"|>v<|\"|>, nested: [{\"k\": \"<tool_call|> } ] <|\\\"|>\"}]}" +
+        "\n}<tool_call|>"
+
+    val expected = listOf(
+      ParsedPart.Call(
+        "typed_op",
+        MiniJsonValue.Obj(
+          linkedMapOf(
+            "str_param" to MiniJsonValue.Str("json val"),
+            "bare_key" to MiniJsonValue.Str("bare val"),
+            "native_key" to MiniJsonValue.Str("under native key"),
+            "native_val" to MiniJsonValue.Str("raw \\\"text\\\""),
+            "arr_param" to MiniJsonValue.Arr(
+              listOf(
+                MiniJsonValue.Str("a"),
+                MiniJsonValue.Str("b\\\"c"),
+                MiniJsonValue.Str("d\"e"),
+                MiniJsonValue.Num("42"),
+                MiniJsonValue.Bool(true),
+                MiniJsonValue.Null,
+              ),
+            ),
+            "obj_param" to MiniJsonValue.Obj(
+              linkedMapOf(
+                "inner" to MiniJsonValue.Str("ok"),
+                "bare" to MiniJsonValue.Str("v"),
+                "nested" to MiniJsonValue.Arr(
+                  listOf(
+                    MiniJsonValue.Obj(mapOf("k" to MiniJsonValue.Str("<tool_call|> } ] <|\"|>"))),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+    assertParsesIdenticallyAcrossSplits(ChatTemplateFamily.GEMMA4, text, expected)
+
+    val forcedExpected = listOf(
+      ParsedPart.Call(
+        "get_weather",
+        MiniJsonValue.Obj(mapOf("city" to MiniJsonValue.Str("Paris"))),
+      ),
+    )
+    assertParsesIdenticallyAcrossSplits(
+      ChatTemplateFamily.GEMMA4,
+      "get_weather {\"city\": \"Paris\"\n}<tool_call|>",
+      forcedExpected,
+      tools = listOf(weatherTool),
+      choice = ApiToolChoice.Required,
+    )
+    assertParsesIdenticallyAcrossSplits(
+      ChatTemplateFamily.GEMMA4,
+      "<|tool_call>call: get_weather {\"city\": \"Paris\"\n}<tool_call|>",
+      forcedExpected,
+      tools = listOf(weatherTool),
+    )
+    assertParsesIdenticallyAcrossSplits(
+      ChatTemplateFamily.GEMMA4,
+      "\"city\": \"Paris\"\n}<tool_call|>",
+      forcedExpected,
+      tools = listOf(weatherTool),
+      choice = ApiToolChoice.Named("get_weather"),
+    )
+  }
+
+  @Test
+  fun gemmaJsonStringFallbackUnescapesAndRejectsInvalidEscapesAndControls() {
+    val validEscapes =
+      "<|tool_call>call:typed_op{" +
+        "\"k\\n1\": \"quote:\\\" slash:\\\\ fwd:\\/ bs:\\b ff:\\f nl:\\n cr:\\r tab:\\t " +
+        "bmp:\\u0041\\u00e9\\u00E9\\u4e2d emoji:\\uD83D\\uDE00\", " +
+        "empty: \"\"" +
+        "}<tool_call|>"
+    val expectedValid = listOf(
+      ParsedPart.Call(
+        "typed_op",
+        MiniJsonValue.Obj(
+          linkedMapOf(
+            "k\n1" to MiniJsonValue.Str(
+              "quote:\" slash:\\ fwd:/ bs:\b ff:\u000C nl:\n cr:\r tab:\t bmp:Aéé中 emoji:\uD83D\uDE00",
+            ),
+            "empty" to MiniJsonValue.Str(""),
+          ),
+        ),
+      ),
+    )
+    assertParsesIdenticallyAcrossSplits(ChatTemplateFamily.GEMMA4, validEscapes, expectedValid)
+
+    val invalidCalls = listOf(
+      "<|tool_call>call:typed_op{code: \"bad \\x escape\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"bad \\u123G escape\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"short \\u12\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"signed \\u+041\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"signed \\u-041\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"raw\nnewline\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"raw\ttab\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"raw\u0000nul\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code: \"raw\u001Fctrl\"}<tool_call|>",
+      "<|tool_call>call:typed_op{code\": \"broken bare key\"}<tool_call|>",
+    )
+    for (bad in invalidCalls) {
+      assertParsesIdenticallyAcrossSplits(
+        ChatTemplateFamily.GEMMA4,
+        bad,
+        listOf(ParsedPart.Content(bad)),
+      )
+    }
+
+    val invalidThenValid =
+      "<|tool_call>call:typed_op{code: \"bad \\x\"}<tool_call|>" +
+        "<|tool_call>call:get_weather{\"city\": \"Oslo\"}<tool_call|>"
+    assertParsesIdenticallyAcrossSplits(
+      ChatTemplateFamily.GEMMA4,
+      invalidThenValid,
+      listOf(
+        ParsedPart.Content("<|tool_call>call:typed_op{code: \"bad \\x\"}<tool_call|>"),
+        ParsedPart.Call("get_weather", MiniJsonValue.Obj(mapOf("city" to MiniJsonValue.Str("Oslo")))),
+      ),
+    )
+  }
+
+  @Test
+  fun gemmaJsonStringStreamingIncompleteBoundariesHoldUntilCompleteOrFinish() {
+    val full = "<|tool_call>call:typed_op{\"code\": \"a\\\"b\\u0041\\uD83D\\uDE00\"\n}  <tool_call|>"
+    val expected = listOf(
+      ParsedPart.Call(
+        "typed_op",
+        MiniJsonValue.Obj(mapOf("code" to MiniJsonValue.Str("a\"bA\uD83D\uDE00"))),
+      ),
+    )
+
+    val splitIndices = listOf(
+      full.indexOf("\"code\"") + 1,
+      full.indexOf("\"code\"") + 3,
+      full.indexOf("\"code\"") + 6,
+      full.indexOf("\"a") + 1,
+      full.indexOf("\\\"") + 1,
+      full.indexOf("\\u0041") + 1,
+      full.indexOf("\\u0041") + 2,
+      full.indexOf("\\u0041") + 4,
+      full.indexOf("\\uD83D") + 6,
+      full.indexOf("\\uDE00") + 3,
+      full.indexOf("\"\n"),
+      full.indexOf("\"\n") + 1,
+      full.indexOf("\n}") + 1,
+      full.indexOf("}") + 1,
+      full.indexOf("<tool_call|>") + 5,
+    )
+
+    for (split in splitIndices) {
+      val prefix = full.substring(0, split)
+      val parser = ToolTemplates.of(ChatTemplateFamily.GEMMA4).parser(listOf(typedTool), ApiToolChoice.Auto)
+      val first = parser.feed(prefix)
+      assertEquals("Prefix at split=$split must stay Incomplete without leaking", emptyList<ParsedPart>(), first)
+      val rest = parser.feed(full.substring(split)) + parser.finish()
+      assertEquals("Remainder at split=$split must emit parsed call", expected, mergeAdjacent(rest))
+
+      val eofParser = ToolTemplates.of(ChatTemplateFamily.GEMMA4).parser(listOf(typedTool), ApiToolChoice.Auto)
+      assertEquals(emptyList<ParsedPart>(), eofParser.feed(prefix))
+      assertEquals(
+        "Truncated prefix at split=$split must fall back to content on finish()",
+        listOf(ParsedPart.Content(prefix)),
+        mergeAdjacent(eofParser.finish()),
+      )
+    }
+
+    val truncatedJsonCalls = listOf(
+      "Hi <|tool_call>call:typed_op{\"co",
+      "Hi <|tool_call>call:typed_op{code: \"unterminated",
+      "Hi <|tool_call>call:typed_op{code: \"trailing\\",
+      "Hi <|tool_call>call:typed_op{code: \"partial\\u00",
+      "Hi <|tool_call>call:typed_op{code: \"done\"\n}",
+    )
+    for (raw in truncatedJsonCalls) {
+      assertParsesIdenticallyAcrossSplits(ChatTemplateFamily.GEMMA4, raw, listOf(ParsedPart.Content(raw)))
+      assertParsesIdenticallyAcrossSplits(ChatTemplateFamily.GEMMA4, "$raw<turn|>", listOf(ParsedPart.Content(raw)))
+    }
+  }
 }
