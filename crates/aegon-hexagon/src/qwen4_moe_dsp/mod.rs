@@ -37,7 +37,7 @@ use aegon_core::weights::{TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
-use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
+use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf, hmx_init_ok};
 use crate::qwen35_dsp::{AegonAuxTapCfg, AuxTapOwnerTracker};
 use crate::step_link::{
     METHOD_STEP_LINK_SERVE, Q4_OUT_HEAD_FLAG_RET_MIXED, Q4_OUT_HEAD_FLAG_TOP2, ROUTE_BYTES,

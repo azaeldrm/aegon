@@ -1183,7 +1183,7 @@ impl Qwen35HexagonModel {
 
         let init_out = rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024)?;
         let stripe_on = hvx_stripe_enabled(init_out[1]);
-        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
+        let hmx_on = hmx_init_ok(init_out[5]);
         let has_3d_moe = moe_expert_names.iter().any(|en| en.is_aegon_3d);
         if has_3d_moe && !stripe_on {
             return Err(
@@ -1191,7 +1191,7 @@ impl Qwen35HexagonModel {
                     .into(),
             );
         }
-        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
+        let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, hmx_on, true);
         dsp_lease.yield_resources(&rpc, dsp_handle);
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;

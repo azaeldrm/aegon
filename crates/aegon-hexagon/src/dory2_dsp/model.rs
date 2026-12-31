@@ -9,7 +9,7 @@ use aegon_core::weights::WeightSource;
 use aegon_cpu::kernels::gemv_view_pool;
 use aegon_cpu::pool::CpuPool;
 
-use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf};
+use crate::fastrpc::{DspResourceLease, FastRpc, RemoteArg, RemoteBuf, hmx_init_ok};
 use crate::{
     MAT_DTYPE_FITQ, MAT_DTYPE_Q4_G32, alloc_dsp_mat_allow_fitq, copy_dsp_mat_striped,
     hex_kv_format_from_env, hvx_stripe_enabled, mat_dtype_at, mat_is_striped, merge_group_had,
@@ -65,9 +65,9 @@ impl FastRpcDory2Backend {
             }
         };
         let vtcm_bytes = init_out[1];
-        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
+        let hmx_on = hmx_init_ok(init_out[5]);
         let stripe_on = hvx_stripe_enabled(vtcm_bytes);
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, true);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, hmx_on, true);
         lease.yield_resources(&rpc, handle);
         Ok(Self {
             rpc,

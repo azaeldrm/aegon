@@ -42,6 +42,37 @@ const AEE_DSP_EINTERRUPTED: u32 = 0x8000_042e;
 
 pub(crate) const DEFAULT_DSP_ACQUIRE_RETRIES: u32 = 100;
 pub(crate) const DEFAULT_DSP_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
+pub(crate) const DEFAULT_DSP_ACQUIRE_BUDGET: Duration = Duration::from_millis(2_000);
+pub(crate) const HMX_STEP_ACQUIRE: u32 = 8;
+
+#[inline]
+pub(crate) fn hmx_init_ok(out5: u64) -> bool {
+    ((out5 >> 40) & 1) != 0
+}
+
+#[inline]
+pub(crate) fn hmx_init_step(out5: u64) -> u32 {
+    ((out5 >> 32) & 0xff) as u32
+}
+
+#[inline]
+pub(crate) fn is_hmx_acquire_busy(hmx_flag: u32, out5: u64) -> bool {
+    (hmx_flag & 1) != 0 && !hmx_init_ok(out5) && hmx_init_step(out5) == HMX_STEP_ACQUIRE
+}
+
+fn read_dsp_init_flags() -> (u32, u32) {
+    let udma_flags = read_hvx_udma_env();
+    let hmx_enable = read_hexagon_hmx_env();
+    let hmx_attn = read_hexagon_hmx_attn_env();
+    let hmx_flag = if hmx_enable == 0 {
+        0u32
+    } else if hmx_attn == 0 {
+        1u32 | 2u32
+    } else {
+        1u32
+    };
+    (udma_flags, hmx_flag)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DspInitError {
@@ -91,27 +122,49 @@ fn log_dsp_init_status(udma_flags: u32, hmx_flag: u32, init_out: &[u64; 6]) {
     );
 }
 
-fn retry_dsp_init_with<FInit, FSleep>(
+fn retry_dsp_init_with<FInit, FShutdown, FSleep, FElapsed>(
     max_retries: u32,
     retry_delay: Duration,
+    max_budget: Duration,
+    hmx_flag: u32,
     mut init_once: FInit,
+    mut shutdown: FShutdown,
     mut sleep_fn: FSleep,
+    mut elapsed_fn: FElapsed,
 ) -> Result<[u64; 6], String>
 where
     FInit: FnMut() -> Result<[u64; 6], DspInitError>,
+    FShutdown: FnMut(),
     FSleep: FnMut(Duration),
+    FElapsed: FnMut() -> Duration,
 {
     for attempt in 0..=max_retries {
         match init_once() {
-            Ok(init_out) => return Ok(init_out),
+            Ok(init_out) => {
+                if is_hmx_acquire_busy(hmx_flag, init_out[5]) {
+                    shutdown();
+                    let elapsed = elapsed_fn();
+                    if attempt < max_retries && elapsed < max_budget {
+                        sleep_fn(retry_delay);
+                        continue;
+                    }
+                    return Err(format!(
+                        "aegon-hexagon: NPU busy (retryable): HMX unavailable after {} ms ({}; another NPU runtime may be holding HMX)",
+                        elapsed.as_millis(),
+                        format_hmx_init_status(hmx_flag, init_out[5])
+                    ));
+                }
+                return Ok(init_out);
+            }
             Err(DspInitError::TransientBusy(msg)) => {
-                if attempt < max_retries {
+                let elapsed = elapsed_fn();
+                if attempt < max_retries && elapsed < max_budget {
                     sleep_fn(retry_delay);
                     continue;
                 }
                 return Err(format!(
                     "aegon-hexagon: NPU busy (retryable): DSP init unavailable after {} ms ({msg})",
-                    retry_delay.as_millis() * u128::from(max_retries)
+                    elapsed.as_millis()
                 ));
             }
             Err(DspInitError::Fatal(msg)) => return Err(msg),
@@ -677,23 +730,14 @@ impl FastRpc {
         self.dsp_init_with_udma_quiet(dsp_handle, req_threads, req_vtcm, true)
     }
 
-    pub(crate) fn dsp_init_once(
+    fn dsp_init_once_with_flags(
         &self,
         dsp_handle: u64,
         req_threads: u32,
         req_vtcm: u32,
-        log_status: bool,
+        udma_flags: u32,
+        hmx_flag: u32,
     ) -> Result<[u64; 6], DspInitError> {
-        let udma_flags = read_hvx_udma_env();
-        let hmx_enable = read_hexagon_hmx_env();
-        let hmx_attn = read_hexagon_hmx_attn_env();
-        let hmx_flag = if hmx_enable == 0 {
-            0u32
-        } else if hmx_attn == 0 {
-            1u32 | 2u32
-        } else {
-            1u32
-        };
         let init_params = [req_threads, req_vtcm, udma_flags, hmx_flag];
         let mut init_out = [0u64; 6];
         let mut init_args = [
@@ -722,12 +766,7 @@ impl FastRpc {
             };
         }
         match init_out[0] {
-            0 => {
-                if log_status {
-                    log_dsp_init_status(udma_flags, hmx_flag, &init_out);
-                }
-                Ok(init_out)
-            }
+            0 => Ok(init_out),
             1 => Err(DspInitError::TransientBusy(
                 "DSP op_init failed with status 1 (VTCM busy)".into(),
             )),
@@ -737,6 +776,16 @@ impl FastRpc {
         }
     }
 
+    pub(crate) fn dsp_init_once(
+        &self,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+    ) -> Result<[u64; 6], DspInitError> {
+        let (udma_flags, hmx_flag) = read_dsp_init_flags();
+        self.dsp_init_once_with_flags(dsp_handle, req_threads, req_vtcm, udma_flags, hmx_flag)
+    }
+
     pub fn dsp_init_with_udma_quiet(
         &self,
         dsp_handle: u64,
@@ -744,12 +793,30 @@ impl FastRpc {
         req_vtcm: u32,
         log_status: bool,
     ) -> Result<[u64; 6], String> {
-        retry_dsp_init_with(
+        let (udma_flags, hmx_flag) = read_dsp_init_flags();
+        let t0 = Instant::now();
+        let init_out = retry_dsp_init_with(
             DEFAULT_DSP_ACQUIRE_RETRIES,
             DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
-            || self.dsp_init_once(dsp_handle, req_threads, req_vtcm, log_status),
+            DEFAULT_DSP_ACQUIRE_BUDGET,
+            hmx_flag,
+            || {
+                self.dsp_init_once_with_flags(
+                    dsp_handle,
+                    req_threads,
+                    req_vtcm,
+                    udma_flags,
+                    hmx_flag,
+                )
+            },
+            || self.dsp_shutdown(dsp_handle),
             std::thread::sleep,
-        )
+            || t0.elapsed(),
+        )?;
+        if log_status {
+            log_dsp_init_status(udma_flags, hmx_flag, &init_out);
+        }
+        Ok(init_out)
     }
 
     pub fn dsp_shutdown(&self, dsp_handle: u64) {
@@ -862,6 +929,7 @@ pub struct DspResourceLease {
     req_threads: u32,
     req_vtcm: u32,
     require_striped_vtcm: bool,
+    require_hmx: bool,
 }
 
 impl DspResourceLease {
@@ -869,6 +937,7 @@ impl DspResourceLease {
         req_threads: u32,
         req_vtcm: u32,
         require_striped_vtcm: bool,
+        require_hmx: bool,
         initially_active: bool,
     ) -> Self {
         Self {
@@ -877,6 +946,7 @@ impl DspResourceLease {
             req_threads,
             req_vtcm,
             require_striped_vtcm,
+            require_hmx,
         }
     }
 
@@ -886,30 +956,39 @@ impl DspResourceLease {
     }
 
     pub fn ensure_active(&self, rpc: &FastRpc, dsp_handle: u64) -> Result<(), String> {
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
         self.ensure_active_with(
             DEFAULT_DSP_ACQUIRE_RETRIES,
             DEFAULT_DSP_ACQUIRE_RETRY_DELAY,
-            || rpc.dsp_init_once(dsp_handle, self.req_threads, self.req_vtcm, false),
+            DEFAULT_DSP_ACQUIRE_BUDGET,
+            || rpc.dsp_init_once(dsp_handle, self.req_threads, self.req_vtcm),
             || rpc.dsp_shutdown(dsp_handle),
             crate::hvx_stripe_enabled,
             std::thread::sleep,
+            || t0.elapsed(),
         )
     }
 
-    pub(crate) fn ensure_active_with<FInit, FShutdown, FStripe, FSleep>(
+    pub(crate) fn ensure_active_with<FInit, FShutdown, FStripe, FSleep, FElapsed>(
         &self,
         max_retries: u32,
         retry_delay: Duration,
+        max_budget: Duration,
         mut init_once: FInit,
         mut shutdown: FShutdown,
         mut is_striped_vtcm: FStripe,
         mut sleep_fn: FSleep,
+        mut elapsed_fn: FElapsed,
     ) -> Result<(), String>
     where
         FInit: FnMut() -> Result<[u64; 6], DspInitError>,
         FShutdown: FnMut(),
         FStripe: FnMut(u64) -> bool,
         FSleep: FnMut(Duration),
+        FElapsed: FnMut() -> Duration,
     {
         if self.active.load(Ordering::Acquire) {
             return Ok(());
@@ -924,18 +1003,32 @@ impl DspResourceLease {
                 Ok(init_out) => {
                     if self.require_striped_vtcm && !is_striped_vtcm(init_out[1]) {
                         shutdown();
-                        if attempt < max_retries {
+                        let elapsed = elapsed_fn();
+                        if attempt < max_retries && elapsed < max_budget {
                             sleep_fn(retry_delay);
                             continue;
                         }
                         return Err(format!(
                             "aegon-hexagon: NPU busy (retryable): 8 MB VTCM unavailable on re-acquire after {} ms (got {} bytes; another NPU runtime may be holding VTCM)",
-                            retry_delay.as_millis() * u128::from(max_retries),
+                            elapsed.as_millis(),
                             init_out[1]
                         ));
                     }
+                    if self.require_hmx && !hmx_init_ok(init_out[5]) {
+                        shutdown();
+                        let elapsed = elapsed_fn();
+                        if attempt < max_retries && elapsed < max_budget {
+                            sleep_fn(retry_delay);
+                            continue;
+                        }
+                        return Err(format!(
+                            "aegon-hexagon: NPU busy (retryable): HMX unavailable on re-acquire after {} ms ({}; another NPU runtime may be holding HMX)",
+                            elapsed.as_millis(),
+                            format_hmx_init_status(1, init_out[5])
+                        ));
+                    }
                     if std::env::var("AEGON_PROFILE").is_ok_and(|v| v == "1") {
-                        let hmx_on = ((init_out[5] >> 40) & 1) != 0;
+                        let hmx_on = hmx_init_ok(init_out[5]);
                         eprintln!(
                             "[aegon-hexagon] re-acquired NPU resources in {:.2} ms (vtcm={} KiB, hmx={})",
                             t0.elapsed().as_secs_f64() * 1e3,
@@ -947,13 +1040,14 @@ impl DspResourceLease {
                     return Ok(());
                 }
                 Err(DspInitError::TransientBusy(msg)) => {
-                    if attempt < max_retries {
+                    let elapsed = elapsed_fn();
+                    if attempt < max_retries && elapsed < max_budget {
                         sleep_fn(retry_delay);
                         continue;
                     }
                     return Err(format!(
                         "aegon-hexagon: NPU busy (retryable): DSP init unavailable on re-acquire after {} ms ({msg})",
-                        retry_delay.as_millis() * u128::from(max_retries)
+                        elapsed.as_millis()
                     ));
                 }
                 Err(DspInitError::Fatal(msg)) => {
@@ -1020,9 +1114,8 @@ pub(crate) fn parse_hexagon_hmx_attn_env(val: Option<&str>) -> u32 {
 
 pub fn format_hmx_init_status(requested: u32, out5: u64) -> String {
     let rc = (out5 & 0xFFFF_FFFF) as u32;
-    let hi = (out5 >> 32) as u32;
-    let step = hi & 0xFF;
-    let ok = (hi & (1u32 << 8)) != 0;
+    let step = hmx_init_step(out5);
+    let ok = hmx_init_ok(out5);
     if ok {
         if (requested & 2) != 0 {
             return format!("HMX on (ctx=0x{rc:08x}, attn=off)");
@@ -1631,7 +1724,7 @@ mod tests {
         SHUTDOWN_CALLS.store(0, Ordering::SeqCst);
         BUSY_LEFT.store(2, Ordering::SeqCst);
 
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
         assert!(!lease.is_active());
         lease.ensure_active(&rpc, 1).unwrap();
         assert!(lease.is_active());
@@ -1949,8 +2042,17 @@ mod tests {
         assert_eq!(*unmaps.lock().unwrap(), vec![(u32::MAX as u64, 4096)]);
     }
 
+    fn hmx_out5(step: u32, ok: bool, rc: u32) -> u64 {
+        let hi = (step & 0xff) | (if ok { 1u32 << 8 } else { 0 });
+        (u64::from(hi) << 32) | u64::from(rc)
+    }
+
     fn init_out_with_vtcm(vtcm_bytes: u64) -> [u64; 6] {
         [0, vtcm_bytes, 4, 0, 0, 0]
+    }
+
+    fn init_out_with_vtcm_and_hmx(vtcm_bytes: u64, out5: u64) -> [u64; 6] {
+        [0, vtcm_bytes, 4, 0, 0, out5]
     }
 
     fn test_vtcm_striped(vtcm_bytes: u64) -> bool {
@@ -1959,15 +2061,57 @@ mod tests {
 
     #[test]
     fn default_dsp_acquire_budget_is_two_seconds() {
+        assert_eq!(DEFAULT_DSP_ACQUIRE_BUDGET, Duration::from_millis(2000));
         assert_eq!(
             DEFAULT_DSP_ACQUIRE_RETRY_DELAY * DEFAULT_DSP_ACQUIRE_RETRIES,
-            Duration::from_millis(2000)
+            DEFAULT_DSP_ACQUIRE_BUDGET
         );
     }
 
     #[test]
+    fn hmx_init_status_decoding_and_acquire_busy_classification() {
+        let hmx_ok = hmx_out5(0, true, 0x7405_2930);
+        assert!(hmx_init_ok(hmx_ok));
+        assert_eq!(hmx_init_step(hmx_ok), 0);
+        assert!(!is_hmx_acquire_busy(1, hmx_ok));
+        assert!(!is_hmx_acquire_busy(1 | 2, hmx_ok));
+        assert!(!is_hmx_acquire_busy(0, hmx_ok));
+
+        let acquire_busy = hmx_out5(HMX_STEP_ACQUIRE, false, 0);
+        assert!(!hmx_init_ok(acquire_busy));
+        assert_eq!(hmx_init_step(acquire_busy), HMX_STEP_ACQUIRE);
+        assert!(is_hmx_acquire_busy(1, acquire_busy));
+        assert!(is_hmx_acquire_busy(1 | 2, acquire_busy));
+        assert!(!is_hmx_acquire_busy(0, acquire_busy));
+
+        let acquire_ok = hmx_out5(HMX_STEP_ACQUIRE, true, 0x1234);
+        assert!(hmx_init_ok(acquire_ok));
+        assert!(!is_hmx_acquire_busy(1, acquire_ok));
+
+        let hmx_ok_powered = hmx_out5(0, true, 0x7405_2930) | (1u64 << 41);
+        assert!(hmx_init_ok(hmx_ok_powered));
+        assert_eq!(hmx_init_step(hmx_ok_powered), 0);
+        assert!(!is_hmx_acquire_busy(1, hmx_ok_powered));
+
+        let acquire_busy_powered = hmx_out5(HMX_STEP_ACQUIRE, false, 0) | (1u64 << 41);
+        assert!(!hmx_init_ok(acquire_busy_powered));
+        assert_eq!(hmx_init_step(acquire_busy_powered), HMX_STEP_ACQUIRE);
+        assert!(is_hmx_acquire_busy(1, acquire_busy_powered));
+
+        for step in [0u32, 1, 2, 3, 4, 5, 6, 7, 9] {
+            let out5 = hmx_out5(step, false, 0);
+            assert!(!hmx_init_ok(out5));
+            assert_eq!(hmx_init_step(out5), step);
+            assert!(
+                !is_hmx_acquire_busy(1, out5),
+                "step {step} should not be classified as HMX acquire busy"
+            );
+        }
+    }
+
+    #[test]
     fn ensure_active_with_immediate_success_and_fast_path() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let mut inits = 0usize;
         let mut shutdowns = 0usize;
         let mut sleeps = Vec::new();
@@ -1975,6 +2119,7 @@ mod tests {
             .ensure_active_with(
                 5,
                 Duration::from_millis(20),
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     Ok(init_out_with_vtcm(8 * 1024 * 1024))
@@ -1982,6 +2127,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -1993,6 +2139,7 @@ mod tests {
             .ensure_active_with(
                 5,
                 Duration::from_millis(20),
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     Ok(init_out_with_vtcm(8 * 1024 * 1024))
@@ -2000,6 +2147,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -2010,7 +2158,7 @@ mod tests {
 
     #[test]
     fn ensure_active_with_retries_small_vtcm_then_succeeds() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let delay = Duration::from_millis(20);
         let mut inits = 0usize;
         let mut shutdowns = 0usize;
@@ -2019,6 +2167,7 @@ mod tests {
             .ensure_active_with(
                 5,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     if inits <= 3 {
@@ -2030,6 +2179,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -2040,7 +2190,7 @@ mod tests {
 
     #[test]
     fn ensure_active_with_retries_transient_init_busy_then_succeeds() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let delay = Duration::from_millis(20);
         let mut inits = 0usize;
         let mut shutdowns = 0usize;
@@ -2049,6 +2199,7 @@ mod tests {
             .ensure_active_with(
                 5,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     if inits <= 3 {
@@ -2060,6 +2211,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -2070,7 +2222,7 @@ mod tests {
 
     #[test]
     fn ensure_active_with_retries_mixed_transient_busy_and_small_vtcm() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let delay = Duration::from_millis(20);
         let mut seq = vec![
             Err(DspInitError::TransientBusy("eagain".into())),
@@ -2087,6 +2239,7 @@ mod tests {
             .ensure_active_with(
                 4,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     seq.next().unwrap()
@@ -2094,6 +2247,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -2104,7 +2258,7 @@ mod tests {
 
     #[test]
     fn ensure_active_with_exhausts_small_vtcm_then_recovers_cleanly() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let delay = Duration::from_millis(20);
         let max_retries = 3u32;
         let mut inits = 0usize;
@@ -2114,6 +2268,7 @@ mod tests {
             .ensure_active_with(
                 max_retries,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     Ok(init_out_with_vtcm(4 * 1024 * 1024))
@@ -2121,6 +2276,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap_err();
         assert!(err.contains("busy"), "unexpected err: {err}");
@@ -2138,6 +2294,7 @@ mod tests {
             .ensure_active_with(
                 max_retries,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     retry_inits += 1;
                     Ok(init_out_with_vtcm(8 * 1024 * 1024))
@@ -2145,6 +2302,7 @@ mod tests {
                 || retry_shutdowns += 1,
                 test_vtcm_striped,
                 |d| retry_sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -2155,7 +2313,7 @@ mod tests {
 
     #[test]
     fn ensure_active_with_exhausts_transient_busy_then_recovers_cleanly() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let delay = Duration::from_millis(20);
         let max_retries = 3u32;
         let mut inits = 0usize;
@@ -2165,6 +2323,7 @@ mod tests {
             .ensure_active_with(
                 max_retries,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     Err(DspInitError::TransientBusy("ebusy".into()))
@@ -2172,6 +2331,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap_err();
         assert!(err.contains("busy"), "unexpected err: {err}");
@@ -2189,6 +2349,7 @@ mod tests {
             .ensure_active_with(
                 max_retries,
                 delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     retry_inits += 1;
                     Ok(init_out_with_vtcm(8 * 1024 * 1024))
@@ -2196,6 +2357,7 @@ mod tests {
                 || retry_shutdowns += 1,
                 test_vtcm_striped,
                 |d| retry_sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap();
         assert!(lease.is_active());
@@ -2206,7 +2368,7 @@ mod tests {
 
     #[test]
     fn ensure_active_with_fatal_error_fails_fast() {
-        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false);
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
         let mut inits = 0usize;
         let mut shutdowns = 0usize;
         let mut sleeps = Vec::new();
@@ -2214,6 +2376,7 @@ mod tests {
             .ensure_active_with(
                 5,
                 Duration::from_millis(20),
+                DEFAULT_DSP_ACQUIRE_BUDGET,
                 || {
                     inits += 1;
                     Err(DspInitError::Fatal("DSP op_init failed with status 2".into()))
@@ -2221,6 +2384,7 @@ mod tests {
                 || shutdowns += 1,
                 test_vtcm_striped,
                 |d| sleeps.push(d),
+                || Duration::ZERO,
             )
             .unwrap_err();
         assert_eq!(err, "DSP op_init failed with status 2");
@@ -2231,61 +2395,381 @@ mod tests {
     }
 
     #[test]
+    fn ensure_active_with_require_hmx_retries_and_succeeds() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let delay = Duration::from_millis(20);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                5,
+                delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
+                || {
+                    inits += 1;
+                    if inits <= 3 {
+                        Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                        ))
+                    } else {
+                        Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(0, true, 0x1234),
+                        ))
+                    }
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+                || Duration::ZERO,
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 4);
+        assert_eq!(shutdowns, 3);
+        assert_eq!(sleeps, vec![delay; 3]);
+    }
+
+    #[test]
+    fn ensure_active_with_require_hmx_exhausts_then_recovers_cleanly() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let delay = Duration::from_millis(20);
+        let max_retries = 3u32;
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        let err = lease
+            .ensure_active_with(
+                max_retries,
+                delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
+                || {
+                    inits += 1;
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                    ))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+                || Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(err.contains("busy"), "unexpected err: {err}");
+        assert!(err.contains("retryable"), "unexpected err: {err}");
+        assert!(err.contains("HMX"), "unexpected err: {err}");
+        assert!(err.contains("unavailable"), "unexpected err: {err}");
+        assert!(!lease.is_active());
+        assert_eq!(inits, (max_retries + 1) as usize);
+        assert_eq!(shutdowns, (max_retries + 1) as usize);
+        assert_eq!(sleeps, vec![delay; max_retries as usize]);
+
+        let mut retry_inits = 0usize;
+        let mut retry_shutdowns = 0usize;
+        let mut retry_sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                max_retries,
+                delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
+                || {
+                    retry_inits += 1;
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(0, true, 0x1234),
+                    ))
+                },
+                || retry_shutdowns += 1,
+                test_vtcm_striped,
+                |d| retry_sleeps.push(d),
+                || Duration::ZERO,
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(retry_inits, 1);
+        assert_eq!(retry_shutdowns, 0);
+        assert!(retry_sleeps.is_empty());
+    }
+
+    #[test]
+    fn ensure_active_with_require_hmx_false_accepts_hmx_off_immediately() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, false, false);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        lease
+            .ensure_active_with(
+                5,
+                Duration::from_millis(20),
+                DEFAULT_DSP_ACQUIRE_BUDGET,
+                || {
+                    inits += 1;
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                    ))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| sleeps.push(d),
+                || Duration::ZERO,
+            )
+            .unwrap();
+        assert!(lease.is_active());
+        assert_eq!(inits, 1);
+        assert_eq!(shutdowns, 0);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn ensure_active_with_stops_at_wall_clock_budget_before_max_retries() {
+        let lease = DspResourceLease::new(4, 8 * 1024 * 1024, true, true, false);
+        let delay = Duration::from_millis(20);
+        let budget = Duration::from_millis(300);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut inits = 0usize;
+        let mut shutdowns = 0usize;
+        let mut sleeps = Vec::new();
+        let err = lease
+            .ensure_active_with(
+                100,
+                delay,
+                budget,
+                || {
+                    inits += 1;
+                    clock.set(clock.get() + Duration::from_millis(100));
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                    ))
+                },
+                || shutdowns += 1,
+                test_vtcm_striped,
+                |d| {
+                    sleeps.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || clock.get(),
+            )
+            .unwrap_err();
+        assert!(err.contains("busy"), "unexpected err: {err}");
+        assert!(err.contains("retryable"), "unexpected err: {err}");
+        assert!(err.contains("HMX"), "unexpected err: {err}");
+        assert!(err.contains("340 ms"), "unexpected err: {err}");
+        assert!(!lease.is_active());
+        assert_eq!(inits, 3);
+        assert_eq!(shutdowns, 3);
+        assert_eq!(sleeps, vec![delay; 2]);
+    }
+
+    #[test]
     fn retry_dsp_init_with_handles_transient_timeout_and_fatal() {
         let delay = Duration::from_millis(20);
         let mut inits = 0usize;
+        let mut shutdowns = 0usize;
         let mut sleeps = Vec::new();
         let out = retry_dsp_init_with(
             3,
             delay,
+            DEFAULT_DSP_ACQUIRE_BUDGET,
+            1,
             || {
                 inits += 1;
                 if inits <= 2 {
                     Err(DspInitError::TransientBusy("busy".into()))
                 } else {
-                    Ok(init_out_with_vtcm(8 * 1024 * 1024))
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(0, true, 0x1234),
+                    ))
                 }
             },
+            || shutdowns += 1,
             |d| sleeps.push(d),
+            || Duration::ZERO,
         )
         .unwrap();
         assert_eq!(out[1], 8 * 1024 * 1024);
         assert_eq!(inits, 3);
+        assert_eq!(shutdowns, 0);
         assert_eq!(sleeps, vec![delay; 2]);
 
         let mut timeout_inits = 0usize;
+        let mut timeout_shutdowns = 0usize;
         let mut timeout_sleeps = Vec::new();
         let err = retry_dsp_init_with(
             2,
             delay,
+            DEFAULT_DSP_ACQUIRE_BUDGET,
+            1,
             || {
                 timeout_inits += 1;
                 Err(DspInitError::TransientBusy("ebusy".into()))
             },
+            || timeout_shutdowns += 1,
             |d| timeout_sleeps.push(d),
+            || Duration::ZERO,
         )
         .unwrap_err();
         assert!(err.contains("busy"), "unexpected err: {err}");
         assert!(err.contains("retryable"), "unexpected err: {err}");
         assert!(err.contains("unavailable"), "unexpected err: {err}");
         assert_eq!(timeout_inits, 3);
+        assert_eq!(timeout_shutdowns, 0);
         assert_eq!(timeout_sleeps, vec![delay; 2]);
 
         let mut fatal_inits = 0usize;
+        let mut fatal_shutdowns = 0usize;
         let mut fatal_sleeps = Vec::new();
         let fatal_err = retry_dsp_init_with(
             4,
             delay,
+            DEFAULT_DSP_ACQUIRE_BUDGET,
+            1,
             || {
                 fatal_inits += 1;
                 Err(DspInitError::Fatal("fatal init failure".into()))
             },
+            || fatal_shutdowns += 1,
             |d| fatal_sleeps.push(d),
+            || Duration::ZERO,
         )
         .unwrap_err();
         assert_eq!(fatal_err, "fatal init failure");
         assert_eq!(fatal_inits, 1);
+        assert_eq!(fatal_shutdowns, 0);
         assert!(fatal_sleeps.is_empty());
+    }
+
+    #[test]
+    fn retry_dsp_init_with_handles_hmx_acquire_busy_and_non_busy_hmx_off() {
+        let delay = Duration::from_millis(20);
+
+        for hmx_flag in [1u32, 1u32 | 2u32] {
+            let mut inits = 0usize;
+            let mut shutdowns = 0usize;
+            let mut sleeps = Vec::new();
+            let out = retry_dsp_init_with(
+                5,
+                delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
+                hmx_flag,
+                || {
+                    inits += 1;
+                    if inits <= 2 {
+                        Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                        ))
+                    } else {
+                        Ok(init_out_with_vtcm_and_hmx(
+                            8 * 1024 * 1024,
+                            hmx_out5(0, true, 0x5678),
+                        ))
+                    }
+                },
+                || shutdowns += 1,
+                |d| sleeps.push(d),
+                || Duration::ZERO,
+            )
+            .unwrap();
+            assert!(hmx_init_ok(out[5]));
+            assert_eq!(inits, 3);
+            assert_eq!(shutdowns, 2);
+            assert_eq!(sleeps, vec![delay; 2]);
+        }
+
+        let mut exhaust_inits = 0usize;
+        let mut exhaust_shutdowns = 0usize;
+        let mut exhaust_sleeps = Vec::new();
+        let err = retry_dsp_init_with(
+            2,
+            delay,
+            DEFAULT_DSP_ACQUIRE_BUDGET,
+            1,
+            || {
+                exhaust_inits += 1;
+                Ok(init_out_with_vtcm_and_hmx(
+                    8 * 1024 * 1024,
+                    hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                ))
+            },
+            || exhaust_shutdowns += 1,
+            |d| exhaust_sleeps.push(d),
+            || Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.contains("busy"), "unexpected err: {err}");
+        assert!(err.contains("retryable"), "unexpected err: {err}");
+        assert!(err.contains("HMX"), "unexpected err: {err}");
+        assert!(err.contains("unavailable"), "unexpected err: {err}");
+        assert_eq!(exhaust_inits, 3);
+        assert_eq!(exhaust_shutdowns, 3);
+        assert_eq!(exhaust_sleeps, vec![delay; 2]);
+
+        let budget = Duration::from_millis(300);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut budget_inits = 0usize;
+        let mut budget_shutdowns = 0usize;
+        let mut budget_sleeps = Vec::new();
+        let budget_err = retry_dsp_init_with(
+            100,
+            delay,
+            budget,
+            1,
+            || {
+                budget_inits += 1;
+                clock.set(clock.get() + Duration::from_millis(100));
+                Ok(init_out_with_vtcm_and_hmx(
+                    8 * 1024 * 1024,
+                    hmx_out5(HMX_STEP_ACQUIRE, false, 0),
+                ))
+            },
+            || budget_shutdowns += 1,
+            |d| {
+                budget_sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        )
+        .unwrap_err();
+        assert!(budget_err.contains("busy"), "unexpected err: {budget_err}");
+        assert!(budget_err.contains("retryable"), "unexpected err: {budget_err}");
+        assert!(budget_err.contains("HMX"), "unexpected err: {budget_err}");
+        assert!(budget_err.contains("340 ms"), "unexpected err: {budget_err}");
+        assert_eq!(budget_inits, 3);
+        assert_eq!(budget_shutdowns, 3);
+        assert_eq!(budget_sleeps, vec![delay; 2]);
+
+        for (hmx_flag, step) in [(1u32, 4u32), (1, 1), (1, 5), (0, HMX_STEP_ACQUIRE)] {
+            let mut non_busy_inits = 0usize;
+            let mut non_busy_shutdowns = 0usize;
+            let mut non_busy_sleeps = Vec::new();
+            let out = retry_dsp_init_with(
+                5,
+                delay,
+                DEFAULT_DSP_ACQUIRE_BUDGET,
+                hmx_flag,
+                || {
+                    non_busy_inits += 1;
+                    Ok(init_out_with_vtcm_and_hmx(
+                        8 * 1024 * 1024,
+                        hmx_out5(step, false, 0),
+                    ))
+                },
+                || non_busy_shutdowns += 1,
+                |d| non_busy_sleeps.push(d),
+                || Duration::ZERO,
+            )
+            .unwrap();
+            assert!(!hmx_init_ok(out[5]));
+            assert_eq!(non_busy_inits, 1);
+            assert_eq!(non_busy_shutdowns, 0);
+            assert!(non_busy_sleeps.is_empty());
+        }
     }
 
     #[test]
@@ -2375,7 +2859,7 @@ mod tests {
         for rc in transient_rcs {
             CALL_COUNT.store(0, Ordering::SeqCst);
             NEXT_RC.store(rc, Ordering::SeqCst);
-            let err = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+            let err = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024).unwrap_err();
             assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
             let expected = format!("remote_handle64_invoke(method=2) failed: 0x{:08x}", rc as u32);
             assert_eq!(err, DspInitError::TransientBusy(expected));
@@ -2384,7 +2868,7 @@ mod tests {
         for rc in fatal_rcs {
             CALL_COUNT.store(0, Ordering::SeqCst);
             NEXT_RC.store(rc, Ordering::SeqCst);
-            let err = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+            let err = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024).unwrap_err();
             assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
             let expected = format!("remote_handle64_invoke(method=2) failed: 0x{:08x}", rc as u32);
             assert_eq!(err, DspInitError::Fatal(expected));
@@ -2393,7 +2877,7 @@ mod tests {
         CALL_COUNT.store(0, Ordering::SeqCst);
         NEXT_RC.store(0, Ordering::SeqCst);
         NEXT_STATUS.store(1, Ordering::SeqCst);
-        let status_busy = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+        let status_busy = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024).unwrap_err();
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(
             status_busy,
@@ -2402,7 +2886,7 @@ mod tests {
 
         CALL_COUNT.store(0, Ordering::SeqCst);
         NEXT_STATUS.store(2, Ordering::SeqCst);
-        let status_fatal = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap_err();
+        let status_fatal = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024).unwrap_err();
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(
             status_fatal,
@@ -2411,7 +2895,7 @@ mod tests {
 
         CALL_COUNT.store(0, Ordering::SeqCst);
         NEXT_STATUS.store(0, Ordering::SeqCst);
-        let ok = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024, false).unwrap();
+        let ok = rpc.dsp_init_once(1, 4, 8 * 1024 * 1024).unwrap();
         assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(ok[0], 0);
         assert_eq!(ok[1], 8 * 1024 * 1024);
