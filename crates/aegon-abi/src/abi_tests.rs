@@ -318,7 +318,7 @@ fn load_accepts_explicit_options_and_rejects_invalid_enums() {
     assert!(!engine.is_null());
     // SAFETY: `engine` was returned by `aegon_load`.
     unsafe {
-        assert_eq!(aegon_get_route(engine), AegonRoute::Cpu);
+        assert_eq!(aegon_active_route(engine), AegonRoute::Cpu);
         assert_eq!((*engine).num_threads, 2);
         assert_eq!((*engine).npu_wait_ms, 500);
         assert!(!(*engine).speculative_enabled);
@@ -1034,7 +1034,7 @@ fn abi_yield_idle_duplicate_mid_job_and_listener_rules() {
 
     // SAFETY: `engine` is live.
     assert_eq!(unsafe { aegon_yield(engine, 500) }, AegonStatus::Ok);
-    assert_eq!(unsafe { aegon_is_yielded(engine) }, 1);
+    assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 1);
     assert_eq!(unsafe { aegon_yield(engine, 500) }, AegonStatus::Ok);
     assert!(rec.wait_for_type(AegonHardwareEventType::Yielded, Duration::from_secs(2)));
     // SAFETY: wait for any queued duplicate events by setting a listener ack barrier.
@@ -1045,7 +1045,7 @@ fn abi_yield_idle_duplicate_mid_job_and_listener_rules() {
 
     // SAFETY: `engine` is live.
     assert_eq!(unsafe { aegon_resume(engine) }, AegonStatus::Ok);
-    assert_eq!(unsafe { aegon_is_yielded(engine) }, 0);
+    assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 0);
     assert!(rec.wait_for_type(AegonHardwareEventType::Resumed, Duration::from_secs(2)));
     // SAFETY: sync barrier.
     unsafe {
@@ -1128,7 +1128,7 @@ fn abi_yield_idle_duplicate_mid_job_and_listener_rules() {
         AegonStatus::ErrTimeout as i32
     );
     // SAFETY: `engine` is live and paused after token 0.
-    assert_eq!(unsafe { aegon_is_yielded(engine) }, 1);
+    assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 1);
     // SAFETY: resume unblocks the paused job.
     assert_eq!(unsafe { aegon_resume(engine) }, AegonStatus::Ok);
 
@@ -1274,7 +1274,7 @@ fn abi_multi_pause_greedy_parity() {
         assert_eq!(sctx.paused_events.load(Ordering::SeqCst), expected_pauses);
         std::thread::sleep(Duration::from_millis(15));
         // SAFETY: `engine` is live.
-        assert_eq!(unsafe { aegon_is_yielded(engine) }, 1);
+        assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 1);
         // SAFETY: resumes the paused generation.
         assert_eq!(unsafe { aegon_resume(engine) }, AegonStatus::Ok);
     }
@@ -1316,7 +1316,7 @@ fn abi_cancel_while_yielded_preserves_yield_state() {
     for cancel_target in [777i64, 0i64] {
         // SAFETY: `engine` is live.
         assert_eq!(unsafe { aegon_yield(engine, 500) }, AegonStatus::Ok);
-        assert_eq!(unsafe { aegon_is_yielded(engine) }, 1);
+        assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 1);
         let eng_send = EnginePtr(engine);
         let handle = std::thread::spawn(move || {
             let eng_send = eng_send;
@@ -1339,9 +1339,9 @@ fn abi_cancel_while_yielded_preserves_yield_state() {
         unsafe { aegon_cancel(engine, cancel_target) };
         assert_eq!(handle.join().unwrap(), AegonStatus::ErrCancelled);
         // SAFETY: `cancel` must not clear the active yield state.
-        assert_eq!(unsafe { aegon_is_yielded(engine) }, 1);
+        assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 1);
         assert_eq!(unsafe { aegon_resume(engine) }, AegonStatus::Ok);
-        assert_eq!(unsafe { aegon_is_yielded(engine) }, 0);
+        assert_eq!(unsafe { aegon_is_hardware_yielded(engine) }, 0);
     }
 
     // SAFETY: `engine` is live and idle.

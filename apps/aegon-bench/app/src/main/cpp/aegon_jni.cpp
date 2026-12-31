@@ -1260,7 +1260,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetRoute(
     if (engine_ptr == 0) {
         return static_cast<jint>(AEGON_ROUTE_AUTO);
     }
-    return static_cast<jint>(aegon_get_route(from_handle<const aegon_engine>(engine_ptr)));
+    return static_cast<jint>(aegon_active_route(from_handle<const aegon_engine>(engine_ptr)));
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeIsYielded(
@@ -1271,7 +1271,7 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeIsYielde
     if (engine_ptr == 0) {
         return JNI_FALSE;
     }
-    return aegon_is_yielded(from_handle<const aegon_engine>(engine_ptr)) != 0 ? JNI_TRUE : JNI_FALSE;
+    return aegon_is_hardware_yielded(from_handle<const aegon_engine>(engine_ptr)) != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeYield(

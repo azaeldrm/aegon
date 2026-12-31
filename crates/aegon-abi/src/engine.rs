@@ -677,7 +677,7 @@ pub unsafe extern "C" fn aegon_hardware_listener_set(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_get_route(engine: *const AegonEngine) -> AegonRoute {
+pub unsafe extern "C" fn aegon_active_route(engine: *const AegonEngine) -> AegonRoute {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if engine.is_null() {
             AegonRoute::Auto
@@ -690,7 +690,7 @@ pub unsafe extern "C" fn aegon_get_route(engine: *const AegonEngine) -> AegonRou
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_is_yielded(engine: *const AegonEngine) -> i32 {
+pub unsafe extern "C" fn aegon_is_hardware_yielded(engine: *const AegonEngine) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `engine` is null-checked before dereferencing.
         (!engine.is_null() && unsafe { &*engine }.coord.is_yielded()) as i32

@@ -1420,7 +1420,7 @@ JNIEXPORT jint JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeGetRoute(
         throw_invalid_use(env, "enginePtr must be non-null");
         return static_cast<jint>(AEGON_ROUTE_CPU);
     }
-    return static_cast<jint>(aegon_get_route(from_handle<aegon_engine>(engine_ptr)));
+    return static_cast<jint>(aegon_active_route(from_handle<aegon_engine>(engine_ptr)));
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeIsYielded(
@@ -1432,7 +1432,7 @@ JNIEXPORT jboolean JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeIsYielded
         throw_invalid_use(env, "enginePtr must be non-null");
         return JNI_FALSE;
     }
-    return aegon_is_yielded(from_handle<aegon_engine>(engine_ptr)) != 0 ? JNI_TRUE : JNI_FALSE;
+    return aegon_is_hardware_yielded(from_handle<aegon_engine>(engine_ptr)) != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jobject JNICALL Java_dev_aegoninfer_aegon_AegonNative_nativeGenerate(

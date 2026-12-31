@@ -64,6 +64,8 @@ EXPECTED_C_FUNCTIONS: tuple[str, ...] = (
     "aegon_yield",
     "aegon_resume",
     "aegon_hardware_listener_set",
+    "aegon_active_route",
+    "aegon_is_hardware_yielded",
 )
 
 EXPECTED_HARDWARE_EVENT_FIELDS: list[tuple[str, str]] = [

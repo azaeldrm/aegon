@@ -291,10 +291,10 @@ aegon_status aegon_resume(aegon_engine *engine);
 void aegon_hardware_listener_set(aegon_engine *engine, aegon_hardware_fn fn, void *user);
 
 /** Return the route the next job on engine will try first. */
-aegon_route aegon_get_route(const aegon_engine *engine);
+aegon_route aegon_active_route(const aegon_engine *engine);
 
 /** Return 1 if engine currently has an active hardware yield request, else 0. */
-int32_t aegon_is_yielded(const aegon_engine *engine);
+int32_t aegon_is_hardware_yielded(const aegon_engine *engine);
 
 /** Return 1 if the model loaded in engine contains a vision encoder, else 0. */
 int32_t aegon_model_has_vision(const aegon_engine *engine);
