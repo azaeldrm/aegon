@@ -46,6 +46,7 @@ pub struct AegonSession {
     pub(super) decode_ms: f64,
     pub(super) vtcm_bytes: u64,
     pub(super) last_token: Option<u32>,
+    pub(super) last_token_emitted: bool,
     pub(super) last_hidden: Vec<f32>,
     pub(super) speculative_enabled: bool,
     pub(super) spec_max_k: usize,
@@ -252,6 +253,7 @@ unsafe fn aegon_session_create_inner(
         decode_ms: 0.0,
         vtcm_bytes,
         last_token: None,
+        last_token_emitted: false,
         last_hidden: Vec::new(),
         speculative_enabled,
         spec_max_k,
@@ -338,6 +340,7 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
             s.decode_tokens = 0;
             s.decode_ms = 0.0;
             s.last_token = None;
+            s.last_token_emitted = false;
             s.last_hidden.clear();
             s.qwen_pending_tokens.clear();
             s.qwen_pending_hiddens.clear();

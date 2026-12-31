@@ -357,6 +357,8 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
     }
     s.pending_tokens.clear();
     if count > 0 {
+        s.last_token = None;
+        s.last_token_emitted = false;
         for span in spans {
             if let PrefillSpan::Tokens(tokens) = span {
                 s.drafter.extend_tokens(tokens);
@@ -371,6 +373,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
             }
         };
         s.last_token = Some(next);
+        s.last_token_emitted = false;
         s.drafter.push_token(next);
 
         let skip_dspark_sync = s.dspark_paused_for_session
@@ -622,6 +625,7 @@ pub(super) fn decode_step_inner(
 ) -> AegonStatus {
     if let Some(tok) = s.pending_tokens.pop_front() {
         s.decode_tokens += 1;
+        s.last_token_emitted = false;
         *out_next_token = tok as i32;
         return AegonStatus::Ok;
     }
@@ -1154,6 +1158,7 @@ pub(super) fn decode_step_inner(
             s.pending_tokens.push_back(t);
         }
         s.last_token = Some(last_unfed);
+        s.last_token_emitted = false;
         s.decode_tokens += 1;
         *out_next_token = first as i32;
         return AegonStatus::Ok;
@@ -1315,6 +1320,7 @@ pub(super) fn decode_step_inner(
 
     s.decode_tokens += 1;
     s.last_token = Some(next);
+    s.last_token_emitted = false;
     s.drafter.on_normal_step();
     s.drafter.push_token(next);
     *out_next_token = next as i32;

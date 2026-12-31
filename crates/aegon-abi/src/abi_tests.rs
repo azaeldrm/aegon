@@ -153,6 +153,8 @@ struct MockDory2DspBackend {
     yield_calls: std::sync::atomic::AtomicUsize,
     forced_top2_id: std::sync::atomic::AtomicU32,
     write_norm_pattern: std::sync::atomic::AtomicBool,
+    token_sequence: std::sync::Mutex<VecDeque<u32>>,
+    fail_next_ensure_active: std::sync::Mutex<Option<String>>,
 }
 
 impl MockDory2DspBackend {
@@ -166,7 +168,19 @@ impl MockDory2DspBackend {
             yield_calls: std::sync::atomic::AtomicUsize::new(0),
             forced_top2_id: std::sync::atomic::AtomicU32::new(77),
             write_norm_pattern: std::sync::atomic::AtomicBool::new(false),
+            token_sequence: std::sync::Mutex::new(VecDeque::new()),
+            fail_next_ensure_active: std::sync::Mutex::new(None),
         }
+    }
+
+    fn set_token_sequence(&self, tokens: &[u32]) {
+        let mut q = self.token_sequence.lock().unwrap();
+        q.clear();
+        q.extend(tokens.iter().copied());
+    }
+
+    fn set_fail_next_ensure_active(&self, err: Option<String>) {
+        *self.fail_next_ensure_active.lock().unwrap() = err;
     }
 }
 
@@ -229,7 +243,13 @@ impl aegon_hexagon::dory2_dsp::Dory2DspBackend for MockDory2DspBackend {
             self.compute_head_invokes.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `args[3].buf.pv` points to a writable `DspTop2`.
             let top2 = unsafe { &mut *(args[3].buf.pv as *mut DspTop2) };
-            top2.best_id = self.forced_top2_id.load(Ordering::Relaxed);
+            let next_id = self
+                .token_sequence
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| self.forced_top2_id.load(Ordering::Relaxed));
+            top2.best_id = next_id;
             top2.best_bits = 12.5f32.to_bits();
             top2.second_id = 1;
             top2.second_bits = 1.0f32.to_bits();
@@ -239,6 +259,9 @@ impl aegon_hexagon::dory2_dsp::Dory2DspBackend for MockDory2DspBackend {
     }
 
     fn ensure_active(&self) -> Result<(), String> {
+        if let Some(err) = self.fail_next_ensure_active.lock().unwrap().take() {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -723,4 +746,438 @@ Threads:\t8
         assert!(live.vm_hwm_kib.unwrap_or(0) > 0);
         assert!(live.vm_rss_kib.unwrap_or(0) > 0);
     }
+}
+
+struct ResumeTestHarness {
+    path: PathBuf,
+    backend: Arc<MockDory2DspBackend>,
+    model: *mut AegonModel,
+    sess: *mut AegonSession,
+}
+
+impl ResumeTestHarness {
+    fn new(tag: &str) -> Self {
+        use aegon_core::handoff::KvFormat;
+
+        let path = std::env::temp_dir().join(format!(
+            "aegon_resume_test_{tag}_{}.aegon",
+            std::process::id()
+        ));
+        build_mock_hexagon_dory2_pack(&path, 93);
+        let weights = WeightSource::open(&path).unwrap();
+        let backend = Arc::new(MockDory2DspBackend::new());
+        let hex_model = Arc::new(
+            Dory2HexagonModel::load_with_backend(
+                weights,
+                256,
+                KvFormat::Q8G32,
+                Arc::clone(&backend) as Arc<dyn aegon_hexagon::dory2_dsp::Dory2DspBackend>,
+            )
+            .unwrap(),
+        );
+        let model = Box::into_raw(Box::new(AegonModel {
+            inner: ModelInner::Dory2Hexagon(Arc::clone(&hex_model)),
+            model_path: path.clone(),
+            vision: None,
+            num_threads: 1,
+            active_backend: AegonBackend::Hexagon,
+            loaded_max_ctx: Some(256),
+            speculative_enabled: false,
+        }));
+        let sess_opts = AegonSessionOpts {
+            max_context_len: 256,
+            temperature: 0.0,
+            top_p: 0.95,
+            top_k: 64,
+            seed: 42,
+            speculative_mode: AegonSpeculativeMode::Off as u32,
+        };
+        let mut sess: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { aegon_session_create(model, &sess_opts, &mut sess) },
+            AegonStatus::Ok
+        );
+        Self {
+            path,
+            backend,
+            model,
+            sess,
+        }
+    }
+
+    fn stats(&self) -> AegonStats {
+        let mut stats = AegonStats {
+            active_backend: AegonBackend::Auto,
+            prefill_tokens: 0,
+            prefill_ms: 0.0,
+            decode_tokens: 0,
+            decode_ms: 0.0,
+            vtcm_bytes: 0,
+        };
+        assert_eq!(
+            unsafe { aegon_session_get_stats(self.sess, &mut stats) },
+            AegonStatus::Ok
+        );
+        stats
+    }
+
+    fn generate_with_limit_and_text(
+        &self,
+        prompt: &str,
+        max_new_tokens: u32,
+        stop_after: usize,
+    ) -> (AegonStatus, Vec<i32>, String) {
+        struct Collector {
+            tokens: Vec<i32>,
+            text: Vec<u8>,
+            stop_after: usize,
+        }
+        unsafe extern "C" fn collect_cb(
+            tok: i32,
+            piece: *const c_char,
+            len: usize,
+            ud: *mut c_void,
+        ) -> c_int {
+            // SAFETY: `ud` points to a live `Collector` for the duration of `aegon_generate`.
+            let c = unsafe { &mut *(ud as *mut Collector) };
+            c.tokens.push(tok);
+            if !piece.is_null() && len > 0 {
+                // SAFETY: `piece` points to `len` readable UTF-8 bytes for this callback.
+                let bytes = unsafe { std::slice::from_raw_parts(piece.cast::<u8>(), len) };
+                c.text.extend_from_slice(bytes);
+            }
+            if c.stop_after > 0 && c.tokens.len() >= c.stop_after {
+                1
+            } else {
+                0
+            }
+        }
+        let mut collector = Collector {
+            tokens: Vec::new(),
+            text: Vec::new(),
+            stop_after,
+        };
+        let st = unsafe {
+            aegon_generate(
+                self.sess,
+                prompt.as_ptr().cast(),
+                prompt.len(),
+                max_new_tokens,
+                Some(collect_cb),
+                (&mut collector as *mut Collector).cast(),
+            )
+        };
+        (
+            st,
+            collector.tokens,
+            String::from_utf8(collector.text).unwrap(),
+        )
+    }
+
+    fn generate_with_limit(
+        &self,
+        prompt: &str,
+        max_new_tokens: u32,
+        stop_after: usize,
+    ) -> (AegonStatus, Vec<i32>) {
+        let (st, tokens, _text) = self.generate_with_limit_and_text(prompt, max_new_tokens, stop_after);
+        (st, tokens)
+    }
+}
+
+impl Drop for ResumeTestHarness {
+    fn drop(&mut self) {
+        // SAFETY: `self.sess` and `self.model` were allocated by `aegon_session_create` and `Box::into_raw`.
+        unsafe {
+            aegon_session_destroy(self.sess);
+            aegon_model_free(self.model);
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[test]
+fn empty_prompt_resume_stop_and_continue_matches_uninterrupted() {
+    let seq = [10u32, 11, 12, 13, 14, 15, 2];
+    let expected = vec![10i32, 11, 12, 13, 14, 15];
+    let h = ResumeTestHarness::new("stop_continue");
+
+    h.backend.set_token_sequence(&seq);
+    let (st_ref, ref_tokens, ref_text) = h.generate_with_limit_and_text("hi", 16, 0);
+    assert_eq!(st_ref, AegonStatus::Ok);
+    assert_eq!(ref_tokens, expected);
+
+    // SAFETY: `h.sess` is a valid session owned by `h`.
+    unsafe { aegon_session_reset(h.sess) };
+    h.backend.set_token_sequence(&seq);
+    let yields0 = h.backend.yield_calls.load(Ordering::Relaxed);
+
+    let (st1, chunk1, text1) = h.generate_with_limit_and_text("hi", 16, 3);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(chunk1, vec![10, 11, 12]);
+    let prefill_after_1 = h.stats().prefill_tokens;
+    let yields1 = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(yields1 > yields0);
+
+    let (st2, chunk2, text2) = h.generate_with_limit_and_text("", 16, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert_eq!(chunk2, vec![13, 14, 15]);
+    assert_eq!(h.stats().prefill_tokens, prefill_after_1);
+    let yields2 = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(yields2 > yields1);
+
+    let mut combined = chunk1;
+    combined.extend(chunk2);
+    assert_eq!(combined, ref_tokens);
+    assert_eq!(format!("{text1}{text2}"), ref_text);
+}
+
+#[test]
+fn empty_prompt_resume_multiple_chunks_matches_uninterrupted() {
+    let seq = [20u32, 21, 22, 23, 24, 25, 26, 27, 2];
+    let expected = vec![20i32, 21, 22, 23, 24, 25, 26, 27];
+    let h = ResumeTestHarness::new("multi_chunk");
+
+    h.backend.set_token_sequence(&seq);
+    let (st_ref, ref_tokens, ref_text) = h.generate_with_limit_and_text("hi", 20, 0);
+    assert_eq!(st_ref, AegonStatus::Ok);
+    assert_eq!(ref_tokens, expected);
+
+    // SAFETY: `h.sess` is a valid session owned by `h`.
+    unsafe { aegon_session_reset(h.sess) };
+    h.backend.set_token_sequence(&seq);
+
+    let mut yields_prev = h.backend.yield_calls.load(Ordering::Relaxed);
+    let (st1, c1, t1) = h.generate_with_limit_and_text("hi", 10, 2);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(c1, vec![20, 21]);
+    let prefill_toks = h.stats().prefill_tokens;
+    let y1 = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(y1 > yields_prev);
+    yields_prev = y1;
+
+    let (st2, c2, t2) = h.generate_with_limit_and_text("", 2, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert_eq!(c2, vec![22, 23]);
+    assert_eq!(h.stats().prefill_tokens, prefill_toks);
+    let y2 = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(y2 > yields_prev);
+    yields_prev = y2;
+
+    let (st3, c3, t3) = h.generate_with_limit_and_text("", 10, 3);
+    assert_eq!(st3, AegonStatus::Ok);
+    assert_eq!(c3, vec![24, 25, 26]);
+    assert_eq!(h.stats().prefill_tokens, prefill_toks);
+    let y3 = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(y3 > yields_prev);
+    yields_prev = y3;
+
+    let (st4, c4, t4) = h.generate_with_limit_and_text("", 10, 0);
+    assert_eq!(st4, AegonStatus::Ok);
+    assert_eq!(c4, vec![27]);
+    assert_eq!(h.stats().prefill_tokens, prefill_toks);
+    let y4 = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(y4 > yields_prev);
+
+    let mut combined = Vec::new();
+    combined.extend(c1);
+    combined.extend(c2);
+    combined.extend(c3);
+    combined.extend(c4);
+    assert_eq!(combined, ref_tokens);
+    assert_eq!(format!("{t1}{t2}{t3}{t4}"), ref_text);
+}
+
+#[test]
+fn empty_prompt_resume_on_final_non_eos_before_eos_stops_cleanly() {
+    let seq = [70u32, 71, 72, 2];
+    let h = ResumeTestHarness::new("stop_before_eos");
+
+    h.backend.set_token_sequence(&seq);
+    let (st1, c1, t1) = h.generate_with_limit_and_text("hi", 10, 3);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(c1, vec![70, 71, 72]);
+    let invokes_after_pause = h.backend.invoke_calls.load(Ordering::Relaxed);
+
+    let (st2, c2, t2) = h.generate_with_limit_and_text("", 10, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert!(c2.is_empty());
+    assert!(t2.is_empty());
+    let invokes_after_eos = h.backend.invoke_calls.load(Ordering::Relaxed);
+    assert!(invokes_after_eos > invokes_after_pause);
+
+    let (st3, c3, t3) = h.generate_with_limit_and_text("", 10, 0);
+    assert_eq!(st3, AegonStatus::Ok);
+    assert!(c3.is_empty());
+    assert!(t3.is_empty());
+    assert_eq!(
+        h.backend.invoke_calls.load(Ordering::Relaxed),
+        invokes_after_eos
+    );
+
+    // SAFETY: `h.sess` is a valid session owned by `h`.
+    unsafe { aegon_session_reset(h.sess) };
+    h.backend.set_token_sequence(&seq);
+    let (st_ref, ref_tokens, ref_text) = h.generate_with_limit_and_text("hi", 10, 0);
+    assert_eq!(st_ref, AegonStatus::Ok);
+    assert_eq!(c1, ref_tokens);
+    assert_eq!(t1, ref_text);
+
+    // SAFETY: `h.sess` is a valid session owned by `h`.
+    unsafe { aegon_session_reset(h.sess) };
+    h.backend.set_token_sequence(&seq);
+    let (m1, mc1, mt1) = h.generate_with_limit_and_text("hi", 3, 0);
+    assert_eq!(m1, AegonStatus::Ok);
+    assert_eq!(mc1, vec![70, 71, 72]);
+    assert_eq!(mt1, ref_text);
+    let invokes_after_cap = h.backend.invoke_calls.load(Ordering::Relaxed);
+
+    let (m2, mc2, mt2) = h.generate_with_limit_and_text("", 10, 0);
+    assert_eq!(m2, AegonStatus::Ok);
+    assert!(mc2.is_empty());
+    assert!(mt2.is_empty());
+    let invokes_after_cap_eos = h.backend.invoke_calls.load(Ordering::Relaxed);
+    assert!(invokes_after_cap_eos > invokes_after_cap);
+
+    let (m3, mc3, mt3) = h.generate_with_limit_and_text("", 10, 0);
+    assert_eq!(m3, AegonStatus::Ok);
+    assert!(mc3.is_empty());
+    assert!(mt3.is_empty());
+    assert_eq!(
+        h.backend.invoke_calls.load(Ordering::Relaxed),
+        invokes_after_cap_eos
+    );
+}
+
+#[test]
+fn prefill_then_empty_prompt_generate_emits_first_prefilled_token() {
+    let seq = [30u32, 31, 32, 2];
+    let h = ResumeTestHarness::new("prefill_then_empty");
+    h.backend.set_token_sequence(&seq);
+    let prompt = [5i32, 6, 7];
+
+    assert_eq!(
+        unsafe { aegon_prefill(h.sess, prompt.as_ptr(), prompt.len()) },
+        AegonStatus::Ok
+    );
+    let prefill_toks = h.stats().prefill_tokens;
+    assert_eq!(prefill_toks, 3);
+
+    let (st, out) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st, AegonStatus::Ok);
+    assert_eq!(out, vec![30, 31, 32]);
+    assert_eq!(h.stats().prefill_tokens, prefill_toks);
+}
+
+#[test]
+fn empty_prompt_resume_after_eos_is_noop() {
+    let seq = [40u32, 41, 2];
+    let h = ResumeTestHarness::new("after_eos");
+    h.backend.set_token_sequence(&seq);
+
+    let (st1, out1) = h.generate_with_limit("hi", 10, 0);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(out1, vec![40, 41]);
+    let invokes_after_eos = h.backend.invoke_calls.load(Ordering::Relaxed);
+
+    let (st2, out2) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert!(out2.is_empty());
+    assert_eq!(
+        h.backend.invoke_calls.load(Ordering::Relaxed),
+        invokes_after_eos
+    );
+}
+
+#[test]
+fn empty_prompt_resume_max_new_tokens_zero_is_noop() {
+    let seq = [50u32, 51, 52, 53, 2];
+    let h = ResumeTestHarness::new("zero_budget");
+    h.backend.set_token_sequence(&seq);
+
+    let (st1, c1) = h.generate_with_limit("hi", 10, 2);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(c1, vec![50, 51]);
+    let invokes_after_pause = h.backend.invoke_calls.load(Ordering::Relaxed);
+
+    let (st0, c0) = h.generate_with_limit("", 0, 0);
+    assert_eq!(st0, AegonStatus::Ok);
+    assert!(c0.is_empty());
+    assert_eq!(
+        h.backend.invoke_calls.load(Ordering::Relaxed),
+        invokes_after_pause
+    );
+
+    let (st2, c2) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert_eq!(c2, vec![52, 53]);
+}
+
+#[test]
+fn empty_prompt_resume_preserves_pending_tokens_with_trailing_eos_last_token() {
+    let h = ResumeTestHarness::new("pending_eos");
+    h.backend.set_token_sequence(&[10u32]);
+
+    let (st1, c1) = h.generate_with_limit("hi", 1, 0);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(c1, vec![10]);
+
+    // SAFETY: `h.sess` is exclusively owned by this test.
+    unsafe {
+        let s = &mut *h.sess;
+        s.pending_tokens.clear();
+        s.pending_tokens.push_back(20);
+        s.pending_tokens.push_back(2);
+        s.last_token = Some(2);
+        s.last_token_emitted = true;
+    }
+    let invokes_before = h.backend.invoke_calls.load(Ordering::Relaxed);
+
+    let (st2, c2) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert_eq!(c2, vec![20]);
+    assert_eq!(
+        h.backend.invoke_calls.load(Ordering::Relaxed),
+        invokes_before
+    );
+
+    let (st3, c3) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st3, AegonStatus::Ok);
+    assert!(c3.is_empty());
+    assert_eq!(
+        h.backend.invoke_calls.load(Ordering::Relaxed),
+        invokes_before
+    );
+}
+
+#[test]
+fn empty_prompt_resume_transient_busy_error_preserves_last_token_emitted() {
+    let seq = [60u32, 61, 62, 63, 64, 2];
+    let h = ResumeTestHarness::new("transient_busy");
+    h.backend.set_token_sequence(&seq);
+
+    let (st1, c1) = h.generate_with_limit("hi", 10, 2);
+    assert_eq!(st1, AegonStatus::Ok);
+    assert_eq!(c1, vec![60, 61]);
+    let prefill_toks = h.stats().prefill_tokens;
+    let yields_after_c1 = h.backend.yield_calls.load(Ordering::Relaxed);
+
+    h.backend.set_fail_next_ensure_active(Some(
+        "aegon-hexagon: NPU busy (retryable)".to_string(),
+    ));
+    let (st_err, c_err) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st_err, AegonStatus::ErrBackend);
+    assert!(c_err.is_empty());
+    let err = unsafe { CStr::from_ptr(aegon_last_error()) }
+        .to_string_lossy()
+        .into_owned();
+    assert!(err.contains("busy"), "unexpected err: {err}");
+    assert!(err.contains("retryable"), "unexpected err: {err}");
+    let yields_after_err = h.backend.yield_calls.load(Ordering::Relaxed);
+    assert!(yields_after_err > yields_after_c1);
+
+    let (st2, c2) = h.generate_with_limit("", 10, 0);
+    assert_eq!(st2, AegonStatus::Ok);
+    assert_eq!(c2, vec![62, 63, 64]);
+    assert_eq!(h.stats().prefill_tokens, prefill_toks);
 }
