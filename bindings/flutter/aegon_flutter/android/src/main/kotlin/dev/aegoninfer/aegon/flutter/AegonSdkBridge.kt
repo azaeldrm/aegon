@@ -1,16 +1,17 @@
 package dev.aegoninfer.aegon.flutter
 
+import android.app.ActivityManager
 import android.content.Context
+import dev.aegoninfer.aegon.Aegon
+import dev.aegoninfer.aegon.AegonCatalog
 import dev.aegoninfer.aegon.AegonDownloadControl
 import dev.aegoninfer.aegon.AegonDownloadProgressCallback
 import dev.aegoninfer.aegon.AegonDownloadedModel
-import dev.aegoninfer.aegon.AegonEngine
-import dev.aegoninfer.aegon.AegonEngineOptions
 import dev.aegoninfer.aegon.AegonImage
 import dev.aegoninfer.aegon.AegonLoops
-import dev.aegoninfer.aegon.AegonModel
 import dev.aegoninfer.aegon.AegonModelSpec
 import dev.aegoninfer.aegon.AegonModelStore
+import dev.aegoninfer.aegon.AegonOptions
 import dev.aegoninfer.aegon.AegonPackProfile
 import dev.aegoninfer.aegon.AegonPackProgressCallback
 import dev.aegoninfer.aegon.AegonPacker
@@ -18,23 +19,39 @@ import dev.aegoninfer.aegon.AegonSession
 import dev.aegoninfer.aegon.AegonSessionOptions
 import dev.aegoninfer.aegon.AegonSpecStats
 import dev.aegoninfer.aegon.AegonStats
-import dev.aegoninfer.aegon.AegonTokenCallback
 import dev.aegoninfer.aegon.AegonTrimLevel
 import dev.aegoninfer.aegon.AegonVisionStats
+import dev.aegoninfer.aegon.GenerateListener
+import dev.aegoninfer.aegon.GenerateOptions
+import dev.aegoninfer.aegon.GenerateResult
+import dev.aegoninfer.aegon.HardwareListener
+import dev.aegoninfer.aegon.LogListener
+import dev.aegoninfer.aegon.ModelInfo
+import dev.aegoninfer.aegon.Route
 import java.io.File
 
 internal interface EngineHandle {
-    fun modelMaxContext(modelPath: String): Int
+    val model: ModelInfo
 
-    fun setMoeTopK(topK: Int)
+    val route: Route
 
-    fun loadModel(path: String): ModelHandle
+    val isHardwareYielded: Boolean
 
-    fun close()
-}
-
-internal interface ModelHandle {
     val hasVision: Boolean
+
+    var hardwareListener: HardwareListener?
+
+    fun generate(
+        prompt: String,
+        options: GenerateOptions,
+        listener: GenerateListener?,
+    ): GenerateResult
+
+    fun cancel(job: Long)
+
+    fun yieldHardware(timeoutMs: Int): Boolean
+
+    fun resumeHardware()
 
     fun tokenize(text: String, addBos: Boolean): IntArray
 
@@ -62,16 +79,11 @@ internal interface SessionHandle {
 
     fun decodeStep(): Int
 
-    fun generate(prompt: String, maxNewTokens: Int, callback: AegonTokenCallback): Boolean
-
-    fun generateWithImages(
+    fun generate(
         prompt: String,
-        images: List<AegonImage>,
-        maxNewTokens: Int,
-        callback: AegonTokenCallback,
-    ): Boolean
-
-    fun cancel()
+        options: GenerateOptions,
+        listener: GenerateListener?,
+    ): GenerateResult
 
     fun getStats(): AegonStats
 
@@ -83,7 +95,15 @@ internal interface SessionHandle {
 }
 
 internal interface AegonSdk {
-    fun createEngine(options: AegonEngineOptions): EngineHandle
+    fun load(modelPath: String, options: AegonOptions): EngineHandle
+
+    fun verifyModel(modelPath: String)
+
+    fun isSupported(route: Route): Boolean
+
+    fun setLogger(logger: LogListener?)
+
+    fun modelMaxContext(route: Route, modelPath: String): Int
 
     fun trimMemory(level: AegonTrimLevel): Long
 
@@ -129,10 +149,23 @@ internal fun interface EventDispatcher {
 internal class RealAegonSdk(
     private val context: Context,
 ) : AegonSdk {
-    override fun createEngine(options: AegonEngineOptions): EngineHandle =
-        RealEngineHandle(AegonEngine.create(context, options))
+    override fun load(modelPath: String, options: AegonOptions): EngineHandle =
+        RealEngineHandle(Aegon.load(context, File(modelPath), options))
 
-    override fun trimMemory(level: AegonTrimLevel): Long = AegonEngine.trimMemory(level)
+    override fun verifyModel(modelPath: String) {
+        Aegon.verifyModel(File(modelPath))
+    }
+
+    override fun isSupported(route: Route): Boolean = Aegon.isSupported(context, route)
+
+    override fun setLogger(logger: LogListener?) {
+        Aegon.setLogger(logger)
+    }
+
+    override fun modelMaxContext(route: Route, modelPath: String): Int =
+        Aegon.modelMaxContext(route, File(modelPath))
+
+    override fun trimMemory(level: AegonTrimLevel): Long = Aegon.trimMemory(level)
 
     override fun packFile(
         inputPath: String,
@@ -150,7 +183,15 @@ internal class RealAegonSdk(
         )
     }
 
-    override fun recommendedModel(): AegonModelSpec = AegonEngine.recommendedModel(context)
+    override fun recommendedModel(): AegonModelSpec {
+        val appContext = context.applicationContext ?: context
+        val memoryInfo = ActivityManager.MemoryInfo()
+        appContext.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memoryInfo)
+        return AegonCatalog.recommendedModel(
+            totalRamBytes = memoryInfo.totalMem,
+            hasHexagon = Aegon.isSupported(appContext, Route.NPU),
+        )
+    }
 
     override fun downloadModel(
         spec: AegonModelSpec,
@@ -183,23 +224,37 @@ internal class RealAegonSdk(
 }
 
 private class RealEngineHandle(
-    private val delegate: AegonEngine,
+    private val delegate: Aegon,
 ) : EngineHandle {
-    override fun modelMaxContext(modelPath: String): Int = delegate.modelMaxContext(modelPath)
+    override val model: ModelInfo
+        get() = delegate.model
 
-    override fun setMoeTopK(topK: Int) = delegate.setMoeTopK(topK)
+    override val route: Route
+        get() = delegate.route
 
-    override fun loadModel(path: String): ModelHandle =
-        RealModelHandle(delegate.loadModel(path))
+    override val isHardwareYielded: Boolean
+        get() = delegate.isHardwareYielded
 
-    override fun close() = delegate.close()
-}
-
-private class RealModelHandle(
-    private val delegate: AegonModel,
-) : ModelHandle {
     override val hasVision: Boolean
         get() = delegate.hasVision
+
+    override var hardwareListener: HardwareListener?
+        get() = delegate.hardwareListener
+        set(value) {
+            delegate.hardwareListener = value
+        }
+
+    override fun generate(
+        prompt: String,
+        options: GenerateOptions,
+        listener: GenerateListener?,
+    ): GenerateResult = delegate.generate(prompt, options, listener)
+
+    override fun cancel(job: Long) = delegate.cancel(job)
+
+    override fun yieldHardware(timeoutMs: Int): Boolean = delegate.yieldHardware(timeoutMs)
+
+    override fun resumeHardware() = delegate.resumeHardware()
 
     override fun tokenize(text: String, addBos: Boolean): IntArray =
         delegate.tokenize(text, addBos)
@@ -236,18 +291,9 @@ private class RealSessionHandle(
 
     override fun generate(
         prompt: String,
-        maxNewTokens: Int,
-        callback: AegonTokenCallback,
-    ): Boolean = delegate.generate(prompt, maxNewTokens, callback)
-
-    override fun generateWithImages(
-        prompt: String,
-        images: List<AegonImage>,
-        maxNewTokens: Int,
-        callback: AegonTokenCallback,
-    ): Boolean = delegate.generateWithImages(prompt, images, maxNewTokens, callback)
-
-    override fun cancel() = delegate.cancel()
+        options: GenerateOptions,
+        listener: GenerateListener?,
+    ): GenerateResult = delegate.generate(prompt, options, listener)
 
     override fun getStats(): AegonStats = delegate.getStats()
 

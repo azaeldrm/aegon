@@ -261,7 +261,7 @@ fn attach_dflash_draft_model(
     let st_path = dir.join("model.safetensors");
     if !st_path.is_file() {
         return Err((
-            AegonStatus::ErrIo,
+            AegonStatus::ErrModelInvalid,
             format!(
                 "DFlash draft model '{}' is missing model.safetensors",
                 dir.display()
@@ -269,12 +269,12 @@ fn attach_dflash_draft_model(
         ));
     }
     if !s.speculative_enabled {
-        detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+        detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
         return Ok(());
     }
     if !s.inner.supports_aux_hidden() {
         return Err((
-            AegonStatus::ErrBackend,
+            AegonStatus::ErrHardwareFailed,
             format!(
                 "DFlash draft model '{}' requires a target backend with aux-hidden tap support",
                 dir.display()
@@ -283,7 +283,7 @@ fn attach_dflash_draft_model(
     }
     let loader = DFlashLoader::open(dir).map_err(|e| {
         (
-            AegonStatus::ErrFormat,
+            AegonStatus::ErrModelInvalid,
             format!("DFlash draft model '{}': {e}", dir.display()),
         )
     })?;
@@ -308,7 +308,7 @@ fn attach_dflash_draft_model(
             _ => None,
         };
         if let Some(target_gpu) = gpu_target {
-            detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+            detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
             let mut eff_max_k = max_wanted;
             while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
                 eff_max_k -= 1;
@@ -330,7 +330,7 @@ fn attach_dflash_draft_model(
                     s.inner.set_aux_host_readback(false);
                     s.inner.set_aux_hidden_layers(&tap_layers).map_err(|e| {
                         (
-                            AegonStatus::ErrBackend,
+                            AegonStatus::ErrHardwareFailed,
                             format!("DFlash draft model '{}': {e}", dir.display()),
                         )
                     })?;
@@ -348,7 +348,7 @@ fn attach_dflash_draft_model(
                 Err(e) => {
                     if dev_pref == MtpDevicePref::Gpu {
                         return Err((
-                            AegonStatus::ErrBackend,
+                            AegonStatus::ErrHardwareFailed,
                             format!(
                                 "GPU DFlash draft load failed for '{}': {e}",
                                 dir.display()
@@ -379,7 +379,7 @@ fn attach_dflash_draft_model(
             _ => None,
         };
         if let Some(target_kind) = hex_target {
-            detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+            detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
             let npu_res: Result<DFlashHexagonDrafter, String> = (|| {
                 let dsp_cfg = DFlashHexagonConfig::default();
                 let has_own_lm_head = loader.has_draft_lm_head();
@@ -416,7 +416,7 @@ fn attach_dflash_draft_model(
                         drop(npu_d);
                         s.inner.restore_drafter_va();
                         return Err((
-                            AegonStatus::ErrBackend,
+                            AegonStatus::ErrHardwareFailed,
                             format!(
                                 "DFlash draft model '{}' step-link pause failed: {e}",
                                 dir.display()
@@ -440,7 +440,7 @@ fn attach_dflash_draft_model(
                             ),
                             None => format!("DFlash draft model '{}': {e}", dir.display()),
                         };
-                        return Err((AegonStatus::ErrBackend, msg));
+                        return Err((AegonStatus::ErrHardwareFailed, msg));
                     }
 
                     let mut npu_eff_max_k = max_wanted;
@@ -461,7 +461,7 @@ fn attach_dflash_draft_model(
                 Err(e) => {
                     if dev_pref == MtpDevicePref::Npu {
                         return Err((
-                            AegonStatus::ErrBackend,
+                            AegonStatus::ErrHardwareFailed,
                             format!(
                                 "NPU DFlash draft load failed for '{}': {e}",
                                 dir.display()
@@ -479,7 +479,7 @@ fn attach_dflash_draft_model(
 
     let ws = WeightSource::open(&s.model_path).map_err(|e| {
         (
-            AegonStatus::ErrIo,
+            AegonStatus::ErrModelInvalid,
             format!("DFlash draft model '{}': {e}", dir.display()),
         )
     })?;
@@ -488,7 +488,7 @@ fn attach_dflash_draft_model(
     let mut drafter = DFlashCpuDrafter::from_loader(&loader, target_head, fmt, max_ctx, mtp_threads)
         .map_err(|e| {
             (
-                AegonStatus::ErrFormat,
+                AegonStatus::ErrModelInvalid,
                 format!("DFlash draft model '{}': {e}", dir.display()),
             )
         })?;
@@ -512,7 +512,7 @@ fn attach_dflash_draft_model(
     s.inner.set_aux_host_readback(true);
     s.inner.set_aux_hidden_layers(&tap_layers).map_err(|e| {
         (
-            AegonStatus::ErrBackend,
+            AegonStatus::ErrHardwareFailed,
             format!("DFlash draft model '{}': {e}", dir.display()),
         )
     })?;
@@ -533,7 +533,7 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
     session: *mut AegonSession,
     draft_model_dir: *const c_char,
 ) -> AegonStatus {
-    ffi_status_guard("aegon_session_set_draft_model", AegonStatus::ErrFormat, || {
+    ffi_status_guard("aegon_session_set_draft_model", AegonStatus::ErrModelInvalid, || {
         unsafe { aegon_session_set_draft_model_inner(session, draft_model_dir) }
     })
 }
@@ -544,13 +544,13 @@ unsafe fn aegon_session_set_draft_model_inner(
 ) -> AegonStatus {
     if session.is_null() {
         set_last_error("null session argument to aegon_session_set_draft_model");
-        return AegonStatus::ErrInvalidArg;
+        return AegonStatus::ErrInvalidUse;
     }
     let s = unsafe { &mut *session };
     if draft_model_dir.is_null() {
         if let Err(e) = detach_draft_model(s) {
             set_last_error(e);
-            return AegonStatus::ErrBackend;
+            return AegonStatus::ErrHardwareFailed;
         }
         return AegonStatus::Ok;
     }
@@ -559,7 +559,7 @@ unsafe fn aegon_session_set_draft_model_inner(
     if dir_str.is_empty() {
         if let Err(e) = detach_draft_model(s) {
             set_last_error(e);
-            return AegonStatus::ErrBackend;
+            return AegonStatus::ErrHardwareFailed;
         }
         return AegonStatus::Ok;
     }
@@ -567,7 +567,7 @@ unsafe fn aegon_session_set_draft_model_inner(
         set_last_error(
             "aegon_session_set_draft_model must be called before prefill or after aegon_session_reset",
         );
-        return AegonStatus::ErrInvalidArg;
+        return AegonStatus::ErrInvalidUse;
     }
     let dir = Path::new(dir_str.as_ref());
     if !dir.is_dir() {
@@ -575,7 +575,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             "draft model directory does not exist: '{}'",
             dir.display()
         ));
-        return AegonStatus::ErrIo;
+        return AegonStatus::ErrModelInvalid;
     }
 
     let cfg_path = dir.join("config.json");
@@ -584,7 +584,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             "draft model directory '{}' is missing config.json",
             dir.display()
         ));
-        return AegonStatus::ErrIo;
+        return AegonStatus::ErrModelInvalid;
     }
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), (AegonStatus, String)> {
@@ -596,7 +596,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             let st_path = dir.join("model.safetensors");
             let dcfg = Gemma4MtpConfig::from_file(&cfg_path).map_err(|e| {
                 (
-                    AegonStatus::ErrFormat,
+                    AegonStatus::ErrModelInvalid,
                     format!(
                         "draft model '{}' is not a valid Gemma 4 Assistant drafter: {e}",
                         dir.display()
@@ -604,10 +604,10 @@ unsafe fn aegon_session_set_draft_model_inner(
                 )
             })?;
             FastGemma4MtpDrafter::validate_against_target(&dcfg, &target_cfg)
-                .map_err(|e| (AegonStatus::ErrFormat, e))?;
+                .map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
             if !st_path.is_file() {
                 return Err((
-                    AegonStatus::ErrIo,
+                    AegonStatus::ErrModelInvalid,
                     format!(
                         "Gemma 4 draft model '{}' is missing model.safetensors",
                         dir.display()
@@ -615,7 +615,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 ));
             }
             if !s.speculative_enabled {
-                detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                 return Ok(());
             }
             let dev_pref = mtp_device_pref();
@@ -623,7 +623,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 && mtp_prefer_gpu()
             {
                 let vk_model = Arc::clone(&vk_sess.model);
-                detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                 let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
                     Gemma4MtpVulkanDrafter::load_for_target(
                         dir,
@@ -658,7 +658,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             };
             if let Some((hex_model, kv_va)) = hex_target {
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
-                    detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                     let npu_res = kv_va
                         .ok_or_else(|| {
                             "target Gemma 4 session has no statically mapped kv_dsp_va".to_string()
@@ -690,7 +690,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                     "aegon: AEGON_MTP_DEVICE=npu requested on non-Hexagon session; falling back to CPU drafter"
                 );
             }
-            let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+            let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
             let mut drafter = FastGemma4MtpDrafter::load_for_target(
                 dir,
                 &target_cfg,
@@ -699,7 +699,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 max_ctx,
                 mtp_threads,
             )
-            .map_err(|e| (AegonStatus::ErrFormat, e))?;
+            .map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
             let h = drafter.cfg.backbone_hidden_size;
             warm_up_drafter(&mut drafter, h);
             s.mtp_drafter = None;
@@ -713,7 +713,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 let st_path = dir.join("model.safetensors");
                 let dcfg = DSparkConfig::from_file(&cfg_path).map_err(|e| {
                     (
-                        AegonStatus::ErrFormat,
+                        AegonStatus::ErrModelInvalid,
                         format!(
                             "draft model '{}' is not a valid DSpark drafter: {e}",
                             dir.display()
@@ -721,10 +721,10 @@ unsafe fn aegon_session_set_draft_model_inner(
                     )
                 })?;
                 dcfg.validate_against_target(&target_cfg)
-                    .map_err(|e| (AegonStatus::ErrFormat, e))?;
+                    .map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
                 if !st_path.is_file() {
                     return Err((
-                        AegonStatus::ErrIo,
+                        AegonStatus::ErrModelInvalid,
                         format!(
                             "DSpark draft model '{}' is missing model.safetensors",
                             dir.display()
@@ -732,12 +732,12 @@ unsafe fn aegon_session_set_draft_model_inner(
                     ));
                 }
                 if !s.speculative_enabled {
-                    detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                     return Ok(());
                 }
                 if !s.inner.supports_aux_hidden() {
                     return Err((
-                        AegonStatus::ErrBackend,
+                        AegonStatus::ErrHardwareFailed,
                         "DSpark draft model requires a target backend with aux-hidden tap support"
                             .to_string(),
                     ));
@@ -755,7 +755,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                     && let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner
                 {
                     let vk_model = Arc::clone(&vk_sess.model);
-                    detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                     let mut eff_max_k = max_wanted;
                     while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
                         eff_max_k -= 1;
@@ -778,7 +778,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                             s.inner.set_aux_host_readback(false);
                             s.inner
                                 .set_aux_hidden_layers(&dcfg.target_layer_ids)
-                                .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                                .map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
 
                             s.spec_max_k = eff_max_k;
                             s.drafter = NgramDrafter::new(eff_max_k);
@@ -793,7 +793,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                         Err(e) => {
                             if dev_pref == MtpDevicePref::Gpu {
                                 return Err((
-                                    AegonStatus::ErrBackend,
+                                    AegonStatus::ErrHardwareFailed,
                                     format!("GPU DSpark draft load failed: {e}"),
                                 ));
                             }
@@ -812,7 +812,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                         _ => None,
                     };
                     if let Some(hex_model) = hex_model {
-                        detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                        detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                         let npu_res: Result<DSparkHexagonDrafter, String> = (|| {
                             let dsp_cfg = DSparkHexagonConfig::from_env()?;
                             let mem = estimate_dspark_dsp_memory(
@@ -846,7 +846,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                                 {
                                     drop(npu_d);
                                     s.inner.restore_drafter_va();
-                                    return Err((AegonStatus::ErrBackend, e));
+                                    return Err((AegonStatus::ErrHardwareFailed, e));
                                 }
 
                                 let mut npu_eff_max_k = max_wanted;
@@ -869,7 +869,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                             Err(e) => {
                                 if dev_pref == MtpDevicePref::Npu {
                                     return Err((
-                                        AegonStatus::ErrBackend,
+                                        AegonStatus::ErrHardwareFailed,
                                         format!("NPU DSpark draft load failed: {e}"),
                                     ));
                                 }
@@ -881,11 +881,11 @@ unsafe fn aegon_session_set_draft_model_inner(
                     }
                 }
 
-                let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+                let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
                 let target_head = DSparkTargetHead::from_weight_source(ws);
                 let fmt = DSparkQuantFormat::from_env_or(DSparkCpuDrafter::RECOMMENDED_QUANT);
                 let mut drafter = DSparkCpuDrafter::load(dir, target_head, fmt, max_ctx, mtp_threads)
-                    .map_err(|e| (AegonStatus::ErrFormat, e))?;
+                    .map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
 
                 let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
                 let _ = drafter.draft(0, 1, &mut warm_t, &mut warm_c);
@@ -901,7 +901,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 s.inner.set_aux_host_readback(true);
                 s.inner
                     .set_aux_hidden_layers(&dcfg.target_layer_ids)
-                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    .map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
 
                 s.spec_max_k = eff_max_k;
                 s.drafter = NgramDrafter::new(eff_max_k);
@@ -916,7 +916,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             if DFlashConfig::is_dflash_dir(dir) {
                 let dcfg = DFlashConfig::from_file(&cfg_path).map_err(|e| {
                     (
-                        AegonStatus::ErrFormat,
+                        AegonStatus::ErrModelInvalid,
                         format!(
                             "draft model '{}' is not a valid DFlash drafter: {e}",
                             dir.display()
@@ -925,7 +925,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 })?;
                 dcfg.validate_against_target(&target_cfg).map_err(|e| {
                     (
-                        AegonStatus::ErrFormat,
+                        AegonStatus::ErrModelInvalid,
                         format!(
                             "draft model '{}' incompatible with target: {e}",
                             dir.display()
@@ -934,7 +934,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 })?;
                 let tap_layers = dcfg.tap_after_layers().map_err(|e| {
                     (
-                        AegonStatus::ErrFormat,
+                        AegonStatus::ErrModelInvalid,
                         format!("draft model '{}': {e}", dir.display()),
                     )
                 })?;
@@ -944,7 +944,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             let st_path = dir.join("mtp.safetensors");
             let dcfg = Qwen35MtpConfig::from_file(&cfg_path).map_err(|e| {
                 (
-                    AegonStatus::ErrFormat,
+                    AegonStatus::ErrModelInvalid,
                     format!(
                         "draft model '{}' is not a valid Qwen3.5 MTP drafter: {e}",
                         dir.display()
@@ -952,10 +952,10 @@ unsafe fn aegon_session_set_draft_model_inner(
                 )
             })?;
             FastQwen35MtpDrafter::validate_against_target(&dcfg, &target_cfg)
-                .map_err(|e| (AegonStatus::ErrFormat, e))?;
+                .map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
             if !st_path.is_file() {
                 return Err((
-                    AegonStatus::ErrIo,
+                    AegonStatus::ErrModelInvalid,
                     format!(
                         "Qwen3.5 draft model '{}' is missing mtp.safetensors",
                         dir.display()
@@ -963,7 +963,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 ));
             }
             if !s.speculative_enabled {
-                detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                 return Ok(());
             }
             let dev_pref = mtp_device_pref();
@@ -972,7 +972,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             {
                 let vk_model = Arc::clone(&vk_sess.model);
                 let hidden_size = vk_model.cfg.hidden_size;
-                detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                 let gpu_res = Qwen35MtpGpuConfig::from_env_for_hidden(hidden_size).and_then(
                     |gpu_cfg| {
                         Qwen35MtpVulkanDrafter::load_for_target(
@@ -1015,7 +1015,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                             MtpDevicePref::Cpu | MtpDevicePref::Gpu => false,
                         };
                         if try_npu {
-                            detach_draft_model(s).map_err(|e| (AegonStatus::ErrBackend, e))?;
+                            detach_draft_model(s).map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                             match Qwen35MtpDspDrafter::load_for_target(
                                 dir,
                                 hex_model,
@@ -1055,7 +1055,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                     "aegon: AEGON_MTP_DEVICE=npu requested on non-Hexagon session; falling back to CPU drafter"
                 );
             }
-            let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+            let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
             let mut drafter = FastQwen35MtpDrafter::load_for_target(
                 dir,
                 &target_cfg,
@@ -1065,7 +1065,7 @@ unsafe fn aegon_session_set_draft_model_inner(
                 max_ctx,
                 mtp_threads,
             )
-            .map_err(|e| (AegonStatus::ErrFormat, e))?;
+            .map_err(|e| (AegonStatus::ErrModelInvalid, e))?;
             let h = drafter.cfg.hidden_size;
             warm_up_drafter(&mut drafter, h);
             s.mtp_drafter = None;
@@ -1079,7 +1079,7 @@ unsafe fn aegon_session_set_draft_model_inner(
         if let Some(target_cfg) = s.inner.qwen4_moe_cfg().cloned() {
             let dcfg = DFlashConfig::from_file(&cfg_path).map_err(|e| {
                 (
-                    AegonStatus::ErrFormat,
+                    AegonStatus::ErrModelInvalid,
                     format!(
                         "draft model '{}' is not a valid DFlash drafter for Qwen4 MoE: {e}",
                         dir.display()
@@ -1088,7 +1088,7 @@ unsafe fn aegon_session_set_draft_model_inner(
             })?;
             dcfg.validate_against_qwen4_moe(&target_cfg).map_err(|e| {
                 (
-                    AegonStatus::ErrFormat,
+                    AegonStatus::ErrModelInvalid,
                     format!(
                         "draft model '{}' incompatible with Qwen4 MoE target: {e}",
                         dir.display()
@@ -1100,7 +1100,7 @@ unsafe fn aegon_session_set_draft_model_inner(
         }
 
         Err((
-            AegonStatus::ErrFormat,
+            AegonStatus::ErrModelInvalid,
             format!(
                 "draft model '{}': draft models are not supported for this target architecture",
                 dir.display()
@@ -1119,7 +1119,7 @@ unsafe fn aegon_session_set_draft_model_inner(
         }
         Err(_) => {
             set_last_error("internal panic while loading draft model");
-            AegonStatus::ErrFormat
+            AegonStatus::ErrModelInvalid
         }
     }
 }

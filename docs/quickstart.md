@@ -39,27 +39,30 @@ import dev.aegoninfer.aegon.*
 
 // Off the main thread. The Hexagon DSP skeleton is extracted automatically.
 // 1. Pick the model for this phone, download it (resumes if interrupted) and check its SHA-256.
-val spec = AegonEngine.recommendedModel(context)
+val spec = AegonCatalog.recommendedModel(totalRamBytes, hasHexagon)
 val files = AegonModelStore(context).download(spec) { Log.i("aegon", "${it.fileName} ${(it.fraction * 100).toInt()}%") }
 
 // 2. Load it.
-AegonEngine.create(context, AegonEngineOptions(backend = Backend.AUTO)).use { engine ->
-  engine.loadModel(files.modelFile).use { model ->
-    model.createSession(AegonSessionOptions(maxContextLen = spec.defaultMaxCtx)).use { session ->
-      files.drafterDir?.let { session.setDraftModel(it.path) } // optional: speculative decoding
+Aegon.load(context, files.modelFile, AegonOptions(route = Route.AUTO)).use { aegon ->
+  // Standalone one-shot generation:
+  val prompt = formatChatMessages(listOf(AegonChatMessage.user("Hello!")), spec)
+  aegon.generate(prompt, GenerateOptions(maxNewTokens = 256)) { _, piece ->
+    print(piece)
+    true // true = continue, false = stop
+  }
 
-      // 3. Format the chat for this model and generate.
-      val prompt = formatChatMessages(listOf(AegonChatMessage.user("Hello!")), spec)
-      session.generate(prompt, maxNewTokens = 256) { _, piece -> print(piece); false } // true = stop
-    }
+  // Or multi-turn stateful session:
+  aegon.createSession(AegonSessionOptions(maxContextLen = spec.defaultMaxCtx)).use { session ->
+    files.drafterDir?.let { session.setDraftModel(it.path) }
+    session.generate(prompt, GenerateOptions(maxNewTokens = 256)) { _, piece -> print(piece); true }
   }
 }
 ```
 
 - `AegonModelStore` keeps models in `<filesDir>/aegon-models` (or a folder you pass). Interrupted downloads continue from their `.part` file; `isDownloaded(spec)` and `delete(spec)` manage the files. Pass an `AegonDownloadControl` and call its `cancel()` to stop. The app needs the `INTERNET` permission, and `wifiOnly = true` also needs `ACCESS_NETWORK_STATE`.
 - The engine takes a finished prompt. `formatChatMessages` writes it the way each model's official chat template does; pass `enableThinking = true` for reasoning. For your own model file, pass `modelPath` instead of the spec. To continue a conversation in the same session, use `AegonChatTemplate.formatIncrementalTurn`.
-- Call `session.cancel()` from any thread to stop generating. Errors are thrown as `AegonException`; its `status` holds the engine's status code and its message the engine's own error text.
-- For images, write `AEGON_IMAGE_MARKER` in the prompt where each image goes, then call `session.generateWithImages(prompt, listOf(AegonImage.fromBitmap(bitmap)), 256) { _, p -> ... }`. Check `model.hasVision` first.
+- Call `aegon.cancel()` from any thread to stop generating (`AegonException` with `ErrorKind.CANCELLED`). Cooperative hardware pausing uses `aegon.yieldHardware(timeoutMs)` and `aegon.resumeHardware()`. Errors are thrown as `AegonException(kind, retryable, detail)`.
+- For images, write `AEGON_IMAGE_MARKER` in the prompt where each image goes, then pass `images = listOf(AegonImage.fromBitmap(bitmap))` in `GenerateOptions`. Check `aegon.model.hasVision` first.
 - For speculative decoding, call `session.setDraftModel(dir)` and read the results with `session.getSpecStats()`. `AegonPacker.packFile(input, output, AegonPackProfile.Q3_M)` packs a model on the device.
 - For looped models (Dory2), call `session.getLoops()` (returns `1` and `1` for non-looped models) and `session.setLoops(loops, shareAttentionCache = false)` before prefill or after `session.reset()`.
 - The library already declares `<uses-native-library android:name="libcdsprpc.so" android:required="false"/>` and ships its R8/ProGuard keep rules, so apps without a Qualcomm NPU still install.
@@ -77,27 +80,36 @@ $ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-androi
 #include <string.h>
 #include "aegon.h"
 
-static int on_token(int32_t id, const char *s, size_t n, void *u) { fwrite(s, 1, n, stdout); return 0; }
+static int32_t on_token(int32_t id, const char *s, size_t n, void *u) { fwrite(s, 1, n, stdout); return 1; }
 
 int main(int argc, char **argv) {
-    aegon_engine_opts_t eo = { AEGON_BACKEND_AUTO, 0, "/data/local/tmp/aegon" }; /* dir holding libaegon_dsp_skel.so */
-    aegon_engine_t *e; aegon_model_t *m; aegon_session_t *s;
-    if (aegon_engine_create(&eo, &e) || aegon_model_load(e, argv[1], &m)) { fprintf(stderr, "%s\n", aegon_last_error()); return 1; }
-    aegon_session_opts_t so = { 4096, 0.0f, 0.95f, 64, 0 };
-    aegon_session_create(m, &so, &s);
-    aegon_status_t st = aegon_generate(s, argv[2], strlen(argv[2]), 128, on_token, NULL);
-    if (st != AEGON_OK) fprintf(stderr, "error %d: %s\n", st, aegon_last_error());
-    aegon_session_destroy(s); aegon_model_free(m); aegon_engine_destroy(e);
+    aegon_options opts;
+    aegon_options_init(&opts, sizeof(opts));
+    opts.model_path = argv[1];
+    opts.route = AEGON_ROUTE_AUTO;
+    opts.dsp_lib_dir = "/data/local/tmp/aegon"; /* dir holding libaegon_dsp_skel.so */
+    aegon_engine *e = NULL;
+    if (aegon_load(&opts, &e) != AEGON_OK) { fprintf(stderr, "%s\n", aegon_last_error()); return 1; }
+    aegon_generate_params gp;
+    aegon_generate_params_init(&gp, sizeof(gp));
+    gp.prompt = argv[2];
+    gp.prompt_len = strlen(argv[2]);
+    gp.max_new_tokens = 128;
+    gp.listener = on_token;
+    aegon_result res = { sizeof(res) };
+    aegon_status st = aegon_generate(e, &gp, &res);
+    if (st != AEGON_OK) fprintf(stderr, "error %s: %s\n", aegon_status_name(st), aegon_last_error());
+    aegon_unload(e);
     return st != AEGON_OK;
 }
 ```
 
 - `dsp/libaegon_dsp_skel.so` is a Hexagon ELF32 file. Never put it in `jniLibs/arm64-v8a/`: copy it to a readable directory and pass that directory as `dsp_lib_dir`. In an app, ship it under `assets/` and extract it at runtime.
 - Never bundle `libcdsprpc.so`, because it comes from the device. `README-native.txt` in the tarball has the full packaging rules.
-- `aegon_model_max_context(engine, path, &max_ctx)` inspects model metadata without loading weights or starting the DSP/GPU. On `HEXAGON`, it writes the DSP limit (`> 0`) or returns `AEGON_ERR_BACKEND` with `0` if the model does not fit; on `VULKAN`/`CPU`/`AUTO`, `AEGON_OK` with `0` unambiguously means no known limit (`AUTO` may run contexts above the Hexagon limit on Vulkan).
+- `aegon_model_max_context(route, path, &max_ctx)` inspects model metadata without loading weights or starting the DSP/GPU. On `AEGON_ROUTE_NPU`, it writes the DSP limit (`> 0`) or returns `AEGON_ERR_HARDWARE_FAILED` with `0` if the model does not fit; on `GPU`/`CPU`/`AUTO`, `AEGON_OK` with `0` means no known limit.
 - `aegon_trim_memory(level)` is thread-safe (callable from Android's UI thread during inference) and matches `ComponentCallbacks2.TRIM_MEMORY_*`: `MODERATE` (`10`) and `UI_HIDDEN` (`20`) shrink reclaimable RAM if below reserve, while `BACKGROUND` (`40`) and `COMPLETE` (`80`) immediately release all reclaimable chunks across active sessions.
-- `aegon_engine_set_moe_top_k(engine, top_k)` sets active experts per token for Qwen3.5-family and MiniCPM5 MoE models loaded after the call (`0` uses read-only `AEGON_MOE_TOP_K`, else the model default, e.g. 12 of 16 for MiniCPM5-15B-A2.5B; values above the trained count make `aegon_model_load()` return `AEGON_ERR_INVALID_ARG`; Qwen4 and dense models ignore it).
-- `aegon_session_set_loops(session, loops, share_attention_cache)` and `aegon_session_get_loops(session, &loops, &max_loops)` configure loop depth (`1..max`, default `2` on Dory2) and per-loop (`0`) vs shared (`1`) attention caches on looped models (Hexagon, Vulkan and CPU; `AUTO` tries Hexagon, then Vulkan, then CPU). Call before prefill or after `aegon_session_reset()` (the setting survives reset); if the larger state does not fit in memory or CDSP VA, `set_loops` returns `AEGON_ERR_OOM` with a hint and leaves the previous setting active. Non-looped models report `1` and `1` and reject `set_loops` with `AEGON_ERR_INVALID_ARG`.
+- `aegon_options.moe_top_k` sets active experts per token for Qwen3.5-family and MiniCPM5 MoE models (`0` uses read-only `AEGON_MOE_TOP_K`, else the model default; values above the trained count make `aegon_load()` return `AEGON_ERR_INVALID_USE`; Qwen4 and dense models ignore it).
+- `aegon_session_set_loops(session, loops, share_attention_cache)` and `aegon_session_get_loops(session, &loops, &max_loops)` configure loop depth (`1..max`, default `2` on Dory2) and per-loop (`0`) vs shared (`1`) attention caches on looped models (`NPU`, `GPU`, and `CPU`). Call before prefill or after `aegon_session_reset()` (the setting survives reset); if the larger state does not fit in memory or CDSP VA, `set_loops` returns `AEGON_ERR_OUT_OF_MEMORY` with a hint and leaves the previous setting active. Non-looped models report `1` and `1` and reject `set_loops` with `AEGON_ERR_INVALID_USE`.
 
 ## Expo / React Native (`expo-aegon`)
 
@@ -121,23 +133,22 @@ const files = await Aegon.downloadModel(spec, {                    // resumes, t
   onProgress: ({ fraction }) => setProgress(fraction),
 });
 
-const engine = await Aegon.createEngine({ backend: 'auto' });     // or 'vulkan' | 'hexagon' | 'cpu'
-const model = await Aegon.loadModel(engine, files.modelPath);
-const session = await Aegon.createSession(model, { maxContextLen: spec.defaultMaxCtx });
+const aegon = await Aegon.load(files.modelPath, { route: 'auto' }); // or 'npu' | 'gpu' | 'cpu'
+const session = await aegon.createSession({ maxContextLen: spec.defaultMaxCtx });
 try {
-  if (files.drafterDir) await Aegon.setDraftModel(session, files.drafterDir);
+  if (files.drafterDir) await session.setDraftModel(files.drafterDir);
   const prompt = Aegon.formatChatMessages([{ role: 'user', content: 'Hello!' }], { model: spec });
-  const res = await Aegon.generate(session, prompt, {
+  const res = await session.generate(prompt, {
     maxNewTokens: 256,
     onToken: (e) => append(e.piece),
-    signal: abortController.signal,                                // cancels generation
-    images: (await Aegon.modelHasVision(model)) ? [photoUri] : [], // put Aegon.IMAGE_MARKER in the prompt for each image
+    signal: abortController.signal,                             // cancels generation
+    images: aegon.model.hasVision ? [photoUri] : [],            // put Aegon.IMAGE_MARKER in the prompt for each image
   });
-  console.log(res.text, res.stats);
+  console.log(res.text, res.route, res.totalMs);
 } catch (e) {
-  if (Aegon.getAegonErrorCode(e) === 'ERR_CONTEXT_FULL') await Aegon.resetSession(session);
+  if (Aegon.getErrorKind(e) === 'inputTooLong') await session.reset();
 }
-await Aegon.destroySession(session); await Aegon.freeModel(model); await Aegon.destroyEngine(engine);
+await session.close(); await aegon.close();
 ```
 
 `isModelDownloaded`, `deleteDownloadedModel`, `setLoops`, `getLoops`, `getSpecStats`, `getVisionStats`, `packFile` and `cancelGeneration` are also available. See [`bindings/expo-aegon/README.md`](../bindings/expo-aegon/README.md).

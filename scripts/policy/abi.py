@@ -81,6 +81,7 @@ C_TO_RUST = {
     "void": "()",
     "int": "c_int",
     "int32_t": "i32",
+    "int64_t": "i64",
     "uint32_t": "u32",
     "uint64_t": "u64",
     "size_t": "usize",
@@ -89,7 +90,11 @@ C_TO_RUST = {
     "char": "c_char",
     "uint8_t": "u8",
 }
-RAW_ENUM = {"aegon_pack_profile_t": "c_int"}
+RAW_ENUM = {
+    "aegon_status": "c_int",
+    "aegon_route": "c_int",
+    "aegon_pack_profile": "c_int",
+}
 
 
 def rust_type(c_type: str) -> str:
@@ -110,7 +115,7 @@ def split_declarator(declaration: str) -> tuple[str, str]:
 
 def normal_rust(text: str) -> str:
     text = re.sub(r"\b(?:std::ffi::|std::os::raw::|core::ffi::|crate::|super::)", "", " ".join(text.split()))
-    return re.sub(r"Option<(AegonTokenCb|AegonPackProgressCb)>", r"\1", text)
+    return re.sub(r"Option<(AegonLogFn|AegonHardwareFn|AegonTokenFn|AegonPackProgressFn)>", r"\1", text)
 
 
 C_ENUM = re.compile(r"typedef\s+enum\s+(\w+)\s*\{([^}]*)\}\s*(\w+)\s*;")
@@ -155,7 +160,10 @@ def check_c_abi_types(repo: Source) -> list[str]:
             rust_enums[m[1]] = [int(v.replace("_", ""), 0) for v in values if re.fullmatch(r"\s*-?\w+\s*", v)]
         for m in RUST_STRUCT.finditer(code):
             fields = [re.sub(r"#\[[^\]]*\]|\bpub(?:\([^)]*\))?\s", "", f).strip() for f in split_top(m[2])]
-            rust_structs[m[1]] = [(n.strip(), normal_rust(t)) for n, t in (f.split(":", 1) for f in fields if ":" in f)]
+            rust_structs[m[1]] = [
+                (n.strip().removeprefix("r#"), normal_rust(t))
+                for n, t in (f.split(":", 1) for f in fields if ":" in f)
+            ]
         for m in RUST_EXPORT.finditer(code):
             exports[m[1]] = rust_signature(code, m.end())
 

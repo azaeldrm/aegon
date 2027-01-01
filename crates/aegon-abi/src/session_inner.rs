@@ -75,6 +75,15 @@ impl SessionInner {
             _ => {}
         }
     }
+    pub(super) fn force_yield_npu(&mut self) {
+        match self {
+            SessionInner::Gemma4Hexagon(s) => s.force_yield_dsp(),
+            SessionInner::Qwen35Hexagon(s) => s.force_yield_dsp(),
+            SessionInner::Qwen4MoeHexagon(s) => s.force_yield_dsp(),
+            SessionInner::Dory2Hexagon(s) => s.model.force_yield_dsp(),
+            _ => {}
+        }
+    }
     pub(super) fn pause_dsp_step_link(&mut self) -> Result<(), String> {
         if let SessionInner::Qwen4MoeHexagon(s) = self {
             s.pause_step_link()?;
@@ -586,23 +595,23 @@ impl SessionInner {
                 let max_loops = s.model.cfg.max_loops;
                 if loops < 1 || loops > max_loops {
                     return Err((
-                        AegonStatus::ErrInvalidArg,
+                        AegonStatus::ErrInvalidUse,
                         format!("loops {loops} out of range 1..={max_loops}"),
                     ));
                 }
                 if s.pos > 0 {
                     return Err((
-                        AegonStatus::ErrInvalidArg,
+                        AegonStatus::ErrInvalidUse,
                         "cannot change loops with non-empty history; call aegon_session_reset first"
                             .into(),
                     ));
                 }
                 let prev_loops = s.loops();
                 s.set_loops(loops)
-                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                    .map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                 if let Err(e) = s.set_kv_mode(kv_mode) {
                     let _ = s.set_loops(prev_loops);
-                    return Err((AegonStatus::ErrBackend, e));
+                    return Err((AegonStatus::ErrHardwareFailed, e));
                 }
                 Ok(())
             }
@@ -610,13 +619,13 @@ impl SessionInner {
                 let max_loops = s.model.cfg.max_loops;
                 if loops < 1 || loops > max_loops {
                     return Err((
-                        AegonStatus::ErrInvalidArg,
+                        AegonStatus::ErrInvalidUse,
                         format!("loops {loops} out of range 1..={max_loops}"),
                     ));
                 }
                 if s.pos > 0 {
                     return Err((
-                        AegonStatus::ErrInvalidArg,
+                        AegonStatus::ErrInvalidUse,
                         "cannot change loops with non-empty history; call aegon_session_reset first"
                             .into(),
                     ));
@@ -642,7 +651,7 @@ impl SessionInner {
                     .saturating_sub(old_layout.total_bytes) as u64;
                 if extra_bytes > 0 {
                     aegon_core::mem_guard::check_pinned_memory(extra_bytes, Some(hint))
-                        .map_err(|e| (AegonStatus::ErrOom, e))?;
+                        .map_err(|e| (AegonStatus::ErrOutOfMemory, e))?;
                 }
                 let map_err = |e: String| -> (AegonStatus, String) {
                     let is_oom = e.contains("exceeds 3084 MiB")
@@ -651,9 +660,9 @@ impl SessionInner {
                         || e.contains("out-of-range 32-bit DSP VA")
                         || e.contains("mapped memory");
                     if is_oom {
-                        (AegonStatus::ErrOom, format!("{e}; {hint}"))
+                        (AegonStatus::ErrOutOfMemory, format!("{e}; {hint}"))
                     } else {
-                        (AegonStatus::ErrBackend, e)
+                        (AegonStatus::ErrHardwareFailed, e)
                     }
                 };
                 if loops == prev_loops {
@@ -689,13 +698,13 @@ impl SessionInner {
                 let max_loops = s.model.cfg.max_loops;
                 if loops < 1 || loops > max_loops {
                     return Err((
-                        AegonStatus::ErrInvalidArg,
+                        AegonStatus::ErrInvalidUse,
                         format!("loops {loops} out of range 1..={max_loops}"),
                     ));
                 }
                 if s.pos > 0 {
                     return Err((
-                        AegonStatus::ErrInvalidArg,
+                        AegonStatus::ErrInvalidUse,
                         "cannot change loops with non-empty history; call aegon_session_reset first"
                             .into(),
                     ));
@@ -752,27 +761,27 @@ impl SessionInner {
                         Some("try fewer loops")
                     };
                     aegon_core::mem_guard::check_pinned_memory(peak_bytes, hint)
-                        .map_err(|e| (AegonStatus::ErrOom, e))?;
+                        .map_err(|e| (AegonStatus::ErrOutOfMemory, e))?;
                 }
                 if shrink_kv_first {
                     s.set_kv_mode(kv_mode)
-                        .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                        .map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                     if let Err(e) = s.set_loops(loops) {
                         let _ = s.set_kv_mode(prev_kv);
-                        return Err((AegonStatus::ErrBackend, e));
+                        return Err((AegonStatus::ErrHardwareFailed, e));
                     }
                 } else {
                     s.set_loops(loops)
-                        .map_err(|e| (AegonStatus::ErrBackend, e))?;
+                        .map_err(|e| (AegonStatus::ErrHardwareFailed, e))?;
                     if let Err(e) = s.set_kv_mode(kv_mode) {
                         let _ = s.set_loops(prev_loops);
-                        return Err((AegonStatus::ErrBackend, e));
+                        return Err((AegonStatus::ErrHardwareFailed, e));
                     }
                 }
                 Ok(())
             }
             _ => Err((
-                AegonStatus::ErrInvalidArg,
+                AegonStatus::ErrInvalidUse,
                 "this model does not support loops".into(),
             )),
         }

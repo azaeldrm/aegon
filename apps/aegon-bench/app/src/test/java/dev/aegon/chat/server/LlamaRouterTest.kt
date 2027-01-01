@@ -848,7 +848,7 @@ class LlamaRouterTest {
     ).apply {
       loadException = { attempt ->
         if (attempt.backend != Backend.CPU) {
-          AegonNativeException(AegonNative.STATUS_ERR_BACKEND, pinnedErr)
+          AegonNativeException(AegonNative.STATUS_ERR_HARDWARE_FAILED, pinnedErr)
         } else {
           null
         }
@@ -925,7 +925,7 @@ class LlamaRouterTest {
     session.unloadModel(standardModel.id)
     engine.loadException = { attempt ->
       if (attempt.backend != Backend.CPU) {
-        AegonNativeException(AegonNative.STATUS_ERR_OOM, "out of memory")
+        AegonNativeException(AegonNative.STATUS_ERR_OUT_OF_MEMORY, "out of memory")
       } else {
         null
       }
@@ -947,7 +947,7 @@ class LlamaRouterTest {
 
     for (forced in listOf(Backend.HEXAGON, Backend.VULKAN)) {
       val engine = RouterFakeEngine().apply {
-        loadException = { AegonNativeException(AegonNative.STATUS_ERR_BACKEND, pinnedErr) }
+        loadException = { AegonNativeException(AegonNative.STATUS_ERR_HARDWARE_FAILED, pinnedErr) }
       }
       val session = ServerSession(
         engine = engine,
@@ -981,7 +981,7 @@ class LlamaRouterTest {
     }
 
     val nonOomEngine = RouterFakeEngine().apply {
-      loadException = { AegonNativeException(AegonNative.STATUS_ERR_FORMAT, "invalid magic bytes") }
+      loadException = { AegonNativeException(AegonNative.STATUS_ERR_MODEL_INVALID, "invalid magic bytes") }
     }
     val autoSession = ServerSession(
       engine = nonOomEngine,

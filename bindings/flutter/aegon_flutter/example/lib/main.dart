@@ -42,24 +42,20 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
   final TextEditingController _promptController = TextEditingController();
   final FocusNode _promptFocus = FocusNode();
 
-  AegonEngine? _engine;
-  AegonModel? _model;
+  Aegon? _engine;
   AegonSession? _session;
   AegonModelSpec? _spec;
   AegonDownloadTask? _downloadTask;
   StreamSubscription<AegonDownloadProgressEvent>? _downloadSub;
-  StreamSubscription<AegonTokenEvent>? _generationSub;
 
   bool _loading = false;
   bool _generating = false;
+  int _activeJob = Aegon.currentJob;
   String _status = 'Idle';
   String _output = '';
 
   bool get _isLoaded =>
-      _session != null &&
-      _model != null &&
-      _engine != null &&
-      !_session!.isClosed;
+      _session != null && _engine != null && !_session!.isClosed;
 
   @override
   void dispose() {
@@ -70,10 +66,6 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
   }
 
   Future<void> _closeAll() async {
-    final StreamSubscription<AegonTokenEvent>? sub = _generationSub;
-    _generationSub = null;
-    await sub?.cancel();
-
     final StreamSubscription<AegonDownloadProgressEvent>? dlSub = _downloadSub;
     _downloadSub = null;
     await dlSub?.cancel();
@@ -83,18 +75,14 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
     await dlTask?.cancel();
 
     final AegonSession? session = _session;
-    final AegonModel? model = _model;
-    final AegonEngine? engine = _engine;
+    final Aegon? engine = _engine;
     _session = null;
-    _model = null;
     _engine = null;
     _spec = null;
+    _activeJob = Aegon.currentJob;
 
     try {
       await session?.close();
-    } on Object catch (_) {}
-    try {
-      await model?.close();
     } on Object catch (_) {}
     try {
       await engine?.close();
@@ -113,8 +101,7 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
 
     await _closeAll();
 
-    AegonEngine? engine;
-    AegonModel? model;
+    Aegon? engine;
     AegonSession? session;
     try {
       final AegonModelSpec spec = await AegonFlutter.recommendedModel();
@@ -146,9 +133,8 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
       setState(() {
         _status = 'Loading ${spec.name}...';
       });
-      engine = await AegonFlutter.createEngine(AegonEngineOptions());
-      model = await engine.loadModel(downloaded.modelPath);
-      session = await model.createSession(
+      engine = await Aegon.load(downloaded.modelPath, AegonOptions());
+      session = await engine.createSession(
         AegonSessionOptions(maxContextLen: spec.defaultMaxCtx),
       );
       if (downloaded.drafterDir != null) {
@@ -156,13 +142,11 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
       }
       if (!mounted) {
         await session.close();
-        await model.close();
         await engine.close();
         return;
       }
       setState(() {
         _engine = engine;
-        _model = model;
         _session = session;
         _spec = spec;
         _loading = false;
@@ -173,7 +157,6 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
       _downloadSub = null;
       _downloadTask = null;
       await session?.close();
-      await model?.close();
       await engine?.close();
       if (!mounted) {
         return;
@@ -209,9 +192,11 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
     final String prompt = formatChatMessages(<AegonChatMessage>[
       AegonChatMessage.user(userText),
     ], model: _spec);
+    final int job = nextJob();
 
     setState(() {
       _generating = true;
+      _activeJob = job;
       _status = 'Generating...';
       _output = '';
     });
@@ -221,52 +206,65 @@ class _AegonDemoPageState extends State<AegonDemoPage> {
       return;
     }
 
-    final StreamSubscription<AegonTokenEvent> sub = session
-        .generate(prompt, maxNewTokens: 256)
-        .listen(
-          (AegonTokenEvent event) {
-            if (!mounted) {
-              return;
-            }
-            setState(() {
-              _output += event.piece;
-            });
-          },
-          onError: (Object error) {
-            if (!mounted) {
-              return;
-            }
-            setState(() {
-              _generating = false;
-              _generationSub = null;
-              _status = 'Error: $error';
-            });
-          },
-          onDone: () {
-            if (!mounted) {
-              return;
-            }
-            setState(() {
-              _generating = false;
-              _generationSub = null;
-              if (_status == 'Generating...') {
-                _status = 'Done';
-              }
-            });
-          },
-        );
-    _generationSub = sub;
+    try {
+      final GenerateResult result = await session.generate(
+        prompt,
+        options: GenerateOptions(job: job, maxNewTokens: 256),
+        listener: (int tokenId, String text) {
+          if (!mounted || !_generating) {
+            return false;
+          }
+          setState(() {
+            _output += text;
+          });
+          return true;
+        },
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generating = false;
+        _activeJob = Aegon.currentJob;
+        if (_status == 'Generating...') {
+          _status = result.stopped ? 'Cancelled' : 'Done';
+        }
+      });
+    } on AegonException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generating = false;
+        _activeJob = Aegon.currentJob;
+        _status = error.kind == ErrorKind.cancelled
+            ? 'Cancelled'
+            : 'Error: $error';
+      });
+    } on Object catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generating = false;
+        _activeJob = Aegon.currentJob;
+        _status = 'Error: $error';
+      });
+    }
   }
 
   Future<void> _cancelGeneration() async {
-    final StreamSubscription<AegonTokenEvent>? sub = _generationSub;
-    _generationSub = null;
-    await sub?.cancel();
+    final Aegon? engine = _engine;
+    final int job = _activeJob;
+    if (engine != null) {
+      await engine.cancel(job: job);
+    }
     if (!mounted) {
       return;
     }
     setState(() {
       _generating = false;
+      _activeJob = Aegon.currentJob;
       _status = 'Cancelled';
     });
   }

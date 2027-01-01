@@ -9,21 +9,31 @@ import 'package:flutter_test/flutter_test.dart';
 final class _FakeExamplePlatform extends AegonPlatform {
   final StreamController<AegonTokenEvent> tokenController =
       StreamController<AegonTokenEvent>.broadcast(sync: true);
+  final StreamController<AegonHardwareEventPayload> hardwareController =
+      StreamController<AegonHardwareEventPayload>.broadcast(sync: true);
+  final StreamController<AegonLogEvent> logController =
+      StreamController<AegonLogEvent>.broadcast(sync: true);
   final StreamController<AegonPackProgressEvent> packController =
       StreamController<AegonPackProgressEvent>.broadcast(sync: true);
   final StreamController<AegonDownloadProgressEvent> downloadController =
       StreamController<AegonDownloadProgressEvent>.broadcast(sync: true);
 
   final List<String> closedHandles = <String>[];
-  final List<String> cancelledRequests = <String>[];
+  final List<int> cancelledJobs = <int>[];
   String? lastDraftModelDir;
   String? lastPrompt;
-  Completer<AegonGenerationResult>? pendingGeneration;
-  String? pendingRequestId;
+  Completer<GenerateResult>? pendingGeneration;
   bool holdGeneration = false;
 
   @override
   Stream<AegonTokenEvent> get tokenEvents => tokenController.stream;
+
+  @override
+  Stream<AegonHardwareEventPayload> get hardwareEvents =>
+      hardwareController.stream;
+
+  @override
+  Stream<AegonLogEvent> get logEvents => logController.stream;
 
   @override
   Stream<AegonPackProgressEvent> get packProgressEvents =>
@@ -34,43 +44,87 @@ final class _FakeExamplePlatform extends AegonPlatform {
       downloadController.stream;
 
   @override
-  Future<String> createEngine(AegonEngineOptions options) async => 'eng_1';
+  Future<AegonLoadResult> load(String modelPath, AegonOptions options) async =>
+      const AegonLoadResult(
+        engineId: 'eng_1',
+        route: Route.npu,
+        model: ModelInfo(
+          id: 'gemma-4-e2b',
+          name: 'Gemma 4 E2B',
+          family: 'gemma4',
+          license: 'Apache-2.0',
+        ),
+      );
 
   @override
-  Future<void> closeEngine(String engineId) async {
+  Future<void> close(String engineId) async {
     closedHandles.add('engine:$engineId');
   }
 
   @override
-  Future<int> modelMaxContext(String engineId, String modelPath) async => 8192;
+  Future<void> verifyModel(String modelPath) async {}
 
   @override
-  Future<void> setMoeTopK(String engineId, int topK) async {}
+  Future<bool> isSupported(Route route) async => true;
+
+  @override
+  Future<void> setLogger(bool enabled) async {}
+
+  @override
+  Future<GenerateResult> generate(
+    String engineId,
+    String requestId,
+    String prompt,
+    GenerateOptions options,
+  ) => sessionGenerate(engineId, requestId, prompt, options);
+
+  @override
+  Future<void> cancel(String engineId, {int job = aegonCurrentJob}) async {
+    cancelledJobs.add(job);
+    final Completer<GenerateResult>? pending = pendingGeneration;
+    pendingGeneration = null;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(
+        const AegonException(ErrorKind.cancelled, false, 'cancelled'),
+      );
+    }
+  }
+
+  @override
+  Future<bool> stopGeneration(String requestId) async => true;
+
+  @override
+  Future<bool> yieldHardware(String engineId, {int timeoutMs = 1000}) async =>
+      true;
+
+  @override
+  Future<void> resumeHardware(String engineId) async {}
+
+  @override
+  Future<bool> isHardwareYielded(String engineId) async => false;
+
+  @override
+  Future<Route> getRoute(String engineId) async => Route.npu;
+
+  @override
+  Future<bool> modelHasVision(String engineId) async => false;
+
+  @override
+  Future<int> modelMaxContext(Route route, String modelPath) async => 8192;
 
   @override
   Future<int> trimMemory(AegonTrimLevel level) async => 0;
 
   @override
-  Future<String> loadModel(String engineId, String path) async => 'mod_1';
-
-  @override
-  Future<void> closeModel(String modelId) async {
-    closedHandles.add('model:$modelId');
-  }
-
-  @override
-  Future<bool> modelHasVision(String modelId) async => false;
-
-  @override
   Future<Int32List> tokenize(
-    String modelId,
+    String engineId,
     String text, {
     bool addBos = true,
   }) async => Int32List(0);
 
   @override
   Future<String> createSession(
-    String modelId,
+    String engineId,
     AegonSessionOptions options,
   ) async => 'ses_1';
 
@@ -90,7 +144,7 @@ final class _FakeExamplePlatform extends AegonPlatform {
     String sessionId, {
     required double temperature,
     double topP = 0.95,
-    int topK = 40,
+    int topK = 64,
     int seed = 0,
   }) async {}
 
@@ -124,78 +178,46 @@ final class _FakeExamplePlatform extends AegonPlatform {
   Future<int> decodeStep(String sessionId) async => 0;
 
   @override
-  Future<AegonGenerationResult> generate(
+  Future<GenerateResult> sessionGenerate(
     String sessionId,
     String requestId,
-    String prompt, {
-    int maxNewTokens = 256,
-  }) async {
+    String prompt,
+    GenerateOptions options,
+  ) async {
     lastPrompt = prompt;
     if (holdGeneration) {
-      pendingRequestId = requestId;
-      final Completer<AegonGenerationResult> completer =
-          Completer<AegonGenerationResult>();
+      final Completer<GenerateResult> completer = Completer<GenerateResult>();
       pendingGeneration = completer;
       tokenController.add(
-        AegonTokenEvent(
-          requestId: requestId,
-          sessionId: sessionId,
-          tokenId: 1,
-          piece: 'Partial ',
-          index: 0,
-        ),
+        AegonTokenEvent(requestId: requestId, tokenId: 1, text: 'Partial '),
       );
       return completer.future;
     }
     tokenController.add(
-      AegonTokenEvent(
-        requestId: requestId,
-        sessionId: sessionId,
-        tokenId: 1,
-        piece: 'Hello ',
-        index: 0,
-      ),
+      AegonTokenEvent(requestId: requestId, tokenId: 1, text: 'Hello '),
     );
     tokenController.add(
-      AegonTokenEvent(
-        requestId: requestId,
-        sessionId: sessionId,
-        tokenId: 2,
-        piece: 'from Aegon',
-        index: 1,
-      ),
+      AegonTokenEvent(requestId: requestId, tokenId: 2, text: 'from Aegon'),
     );
-    return const AegonGenerationResult(tokenCount: 2, cancelled: false);
-  }
-
-  @override
-  Future<AegonGenerationResult> generateMultimodal(
-    String sessionId,
-    String requestId,
-    String prompt,
-    List<AegonImage> images, {
-    int maxNewTokens = 256,
-  }) => generate(sessionId, requestId, prompt, maxNewTokens: maxNewTokens);
-
-  @override
-  Future<bool> cancelGeneration(String sessionId, {String? requestId}) async {
-    if (requestId != null) {
-      cancelledRequests.add(requestId);
-    }
-    final Completer<AegonGenerationResult>? pending = pendingGeneration;
-    pendingGeneration = null;
-    if (pending != null && !pending.isCompleted) {
-      pending.complete(
-        const AegonGenerationResult(tokenCount: 1, cancelled: true),
-      );
-      return true;
-    }
-    return false;
+    return GenerateResult(
+      job: options.job,
+      route: Route.npu,
+      fellBack: false,
+      fallbackReason: null,
+      hardwareWaitMs: 0.0,
+      firstOutputMs: 1.0,
+      totalMs: 2.0,
+      stopped: false,
+      prefillTokens: 1,
+      prefillMs: 1.0,
+      decodeTokens: 2,
+      decodeMs: 1.0,
+    );
   }
 
   @override
   Future<AegonStats> getStats(String sessionId) async => const AegonStats(
-    activeBackend: AegonBackend.cpu,
+    route: Route.cpu,
     prefillTokens: 1,
     prefillMs: 1.0,
     decodeTokens: 2,
@@ -225,7 +247,7 @@ final class _FakeExamplePlatform extends AegonPlatform {
         imageTokens: 0,
         encodeMs: 0.0,
         loadMs: 0.0,
-        encoderBackend: AegonBackend.cpu,
+        encoderRoute: Route.cpu,
       );
 
   @override
@@ -273,6 +295,8 @@ final class _FakeExamplePlatform extends AegonPlatform {
 
   Future<void> dispose() async {
     await tokenController.close();
+    await hardwareController.close();
+    await logController.close();
     await packController.close();
     await downloadController.close();
   }
@@ -325,17 +349,13 @@ void main() {
     await tester.tap(find.byKey(const Key('cancelButton')));
     await tester.pumpAndSettle();
 
-    expect(fake.cancelledRequests, <String>[fake.pendingRequestId!]);
+    expect(fake.cancelledJobs, isNotEmpty);
     expect(find.text('Cancelled'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('unloadButton')));
     await tester.pumpAndSettle();
 
-    expect(fake.closedHandles, <String>[
-      'session:ses_1',
-      'model:mod_1',
-      'engine:eng_1',
-    ]);
+    expect(fake.closedHandles, <String>['session:ses_1', 'engine:eng_1']);
     expect(find.text('Closed'), findsOneWidget);
   });
 }

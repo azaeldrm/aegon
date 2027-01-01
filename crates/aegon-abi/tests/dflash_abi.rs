@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aegon::{
-    AegonBackend, AegonEngine, AegonEngineOpts, AegonModel, AegonSession, AegonSessionOpts,
-    AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus, SpecTestHooks,
-    aegon_decode_step, aegon_engine_create, aegon_engine_destroy, aegon_generate,
-    aegon_last_error, aegon_model_free, aegon_model_load, aegon_prefill, aegon_session_create,
-    aegon_session_destroy, aegon_session_get_spec_stats, aegon_session_get_stats,
-    aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize, read_proc_self_memory_kib,
-    session_pos, session_set_spec_test_hooks,
+    AegonEngine, AegonGenerateParams, AegonOptions, AegonResult, AegonRoute, AegonSession,
+    AegonSessionOpts, AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus, SpecTestHooks,
+    aegon_generate_params_init, aegon_last_error, aegon_load, aegon_options_init,
+    aegon_session_create, aegon_session_decode_step, aegon_session_destroy, aegon_session_generate,
+    aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_prefill,
+    aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize, aegon_unload,
+    read_proc_self_memory_kib, session_pos, session_set_spec_test_hooks,
 };
 use aegon_core::chat::ChatTemplate;
 use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen4MoeConfig, Qwen35Config};
@@ -842,14 +842,14 @@ fn run_steps_with_prefill(
     prompt: &[i32],
     steps: usize,
 ) -> (Vec<i32>, AegonStatus) {
-    let st = unsafe { aegon_prefill(sess, prompt.as_ptr(), prompt.len()) };
+    let st = unsafe { aegon_session_prefill(sess, prompt.as_ptr(), prompt.len()) };
     if st != AegonStatus::Ok {
         return (Vec::new(), st);
     }
     let mut out = Vec::with_capacity(steps);
     for _ in 0..steps {
         let mut tok = -1i32;
-        let rc = unsafe { aegon_decode_step(sess, &mut tok) };
+        let rc = unsafe { aegon_session_decode_step(sess, &mut tok) };
         if rc != AegonStatus::Ok {
             return (out, rc);
         }
@@ -866,32 +866,24 @@ fn get_spec_stats(sess: *const AegonSession) -> AegonSpecStats {
 
 fn run_synthetic_battery(
     label: &str,
-    backend: AegonBackend,
+    backend: AegonRoute,
     model_path: &Path,
     dflash_a: &Path,
     dflash_b: &Path,
     expect_spec_rounds: bool,
     eos_id: i32,
 ) {
-    let mut engine: *mut AegonEngine = std::ptr::null_mut();
-    let e_opts = AegonEngineOpts {
-        backend,
-        num_threads: 2,
-        dsp_lib_dir: std::ptr::null(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: 128,
-        speculative_mode: AegonSpeculativeMode::Default as u32,
-    };
-    assert_eq!(
-        unsafe { aegon_engine_create(&e_opts, &mut engine) },
-        AegonStatus::Ok,
-        "[{label}] engine create failed: {}",
-        last_err()
-    );
     let c_model = CString::new(model_path.to_string_lossy().as_ref()).unwrap();
-    let mut model: *mut AegonModel = std::ptr::null_mut();
+    let mut e_opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut e_opts, std::mem::size_of::<AegonOptions>()) };
+    e_opts.model_path = c_model.as_ptr();
+    e_opts.route = backend;
+    e_opts.threads = 2;
+    e_opts.max_context_len = 128;
+    e_opts.speculative_mode = AegonSpeculativeMode::Default as u32;
+    let mut model: *mut AegonEngine = std::ptr::null_mut();
     assert_eq!(
-        unsafe { aegon_model_load(engine, c_model.as_ptr(), &mut model) },
+        unsafe { aegon_load(&e_opts, &mut model) },
         AegonStatus::Ok,
         "[{label}] model load failed: {}",
         last_err()
@@ -899,6 +891,7 @@ fn run_synthetic_battery(
 
     let make_pair = |max_ctx: u32, temp: f32, seed: u64, draft: Option<&Path>| {
         let base_opts = AegonSessionOpts {
+            struct_size: std::mem::size_of::<AegonSessionOpts>(),
             max_context_len: max_ctx,
             temperature: temp,
             top_p: 0.95,
@@ -986,7 +979,7 @@ fn run_synthetic_battery(
     let c_b = CString::new(dflash_b.to_string_lossy().as_ref()).unwrap();
     assert_eq!(
         unsafe { aegon_session_set_draft_model(spec_g, c_b.as_ptr()) },
-        AegonStatus::ErrInvalidArg,
+        AegonStatus::ErrInvalidUse,
         "[{label}] attaching new drafter at pos>0 must return ErrInvalidArg"
     );
     assert_eq!(
@@ -1064,22 +1057,22 @@ fn run_synthetic_battery(
     }
     let too_long = [2i32; 20];
     assert_eq!(
-        unsafe { aegon_prefill(spec_cf, too_long.as_ptr(), too_long.len()) },
-        AegonStatus::ErrContextFull,
+        unsafe { aegon_session_prefill(spec_cf, too_long.as_ptr(), too_long.len()) },
+        AegonStatus::ErrInputTooLong,
         "[{label}] oversized prefill should return ErrContextFull"
     );
     assert_eq!(unsafe { session_pos(spec_cf) }, 0);
     let p_cf = [2i32, 3, 4, 5, 6, 7, 8, 9];
-    assert_eq!(unsafe { aegon_prefill(base_cf, p_cf.as_ptr(), p_cf.len()) }, AegonStatus::Ok);
-    assert_eq!(unsafe { aegon_prefill(spec_cf, p_cf.as_ptr(), p_cf.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_prefill(base_cf, p_cf.as_ptr(), p_cf.len()) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_prefill(spec_cf, p_cf.as_ptr(), p_cf.len()) }, AegonStatus::Ok);
     let mut b_cf_toks = Vec::new();
     let mut s_cf_toks = Vec::new();
     let mut s_st = AegonStatus::Ok;
     for _ in 0..16 {
         let mut tb = -1i32;
         let mut ts = -1i32;
-        let b_st = unsafe { aegon_decode_step(base_cf, &mut tb) };
-        s_st = unsafe { aegon_decode_step(spec_cf, &mut ts) };
+        let b_st = unsafe { aegon_session_decode_step(base_cf, &mut tb) };
+        s_st = unsafe { aegon_session_decode_step(spec_cf, &mut ts) };
         assert_eq!(s_st, b_st, "[{label}] context-full status mismatch");
         if b_st != AegonStatus::Ok {
             break;
@@ -1087,7 +1080,7 @@ fn run_synthetic_battery(
         b_cf_toks.push(tb);
         s_cf_toks.push(ts);
     }
-    assert_eq!(s_st, AegonStatus::ErrContextFull, "[{label}] expected ErrContextFull at max_ctx");
+    assert_eq!(s_st, AegonStatus::ErrInputTooLong, "[{label}] expected ErrContextFull at max_ctx");
     assert_eq!(s_cf_toks, b_cf_toks, "[{label}] tokens before context-full mismatch");
     unsafe {
         aegon_session_destroy(base_cf);
@@ -1103,8 +1096,7 @@ fn run_synthetic_battery(
     unsafe {
         aegon_session_destroy(base_eos);
         aegon_session_destroy(spec_eos);
-        aegon_model_free(model);
-        aegon_engine_destroy(engine);
+        aegon_unload(model);
     }
 }
 
@@ -1121,7 +1113,7 @@ fn synthetic_dflash_abi_dense_cpu() {
 
     run_synthetic_battery(
         "dense-cpu",
-        AegonBackend::Cpu,
+        AegonRoute::Cpu,
         &model_path,
         &dflash_a,
         &dflash_b,
@@ -1129,20 +1121,18 @@ fn synthetic_dflash_abi_dense_cpu() {
         0,
     );
 
-    let mut engine: *mut AegonEngine = std::ptr::null_mut();
-    let e_opts = AegonEngineOpts {
-        backend: AegonBackend::Cpu,
-        num_threads: 2,
-        dsp_lib_dir: std::ptr::null(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: 64,
-        speculative_mode: AegonSpeculativeMode::Default as u32,
-    };
-    assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
     let c_m = CString::new(eos_model_path.to_string_lossy().as_ref()).unwrap();
-    let mut model: *mut AegonModel = std::ptr::null_mut();
-    assert_eq!(unsafe { aegon_model_load(engine, c_m.as_ptr(), &mut model) }, AegonStatus::Ok);
+    let mut e_opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut e_opts, std::mem::size_of::<AegonOptions>()) };
+    e_opts.model_path = c_m.as_ptr();
+    e_opts.route = AegonRoute::Cpu;
+    e_opts.threads = 2;
+    e_opts.max_context_len = 64;
+    e_opts.speculative_mode = AegonSpeculativeMode::Default as u32;
+    let mut model: *mut AegonEngine = std::ptr::null_mut();
+    assert_eq!(unsafe { aegon_load(&e_opts, &mut model) }, AegonStatus::Ok);
     let base_opts = AegonSessionOpts {
+        struct_size: std::mem::size_of::<AegonSessionOpts>(),
         max_context_len: 64,
         temperature: 0.0,
         top_p: 1.0,
@@ -1173,42 +1163,27 @@ fn synthetic_dflash_abi_dense_cpu() {
     let prompt = "t2t3t4t5";
     let mut base_toks: Vec<i32> = Vec::new();
     let mut spec_toks: Vec<i32> = Vec::new();
-    unsafe extern "C" fn cap(tok: i32, _: *const c_char, _: usize, ud: *mut c_void) -> c_int {
+    unsafe extern "C" fn cap(tok: i32, _: *const c_char, _: usize, ud: *mut c_void) -> i32 {
         unsafe { (&mut *(ud as *mut Vec<i32>)).push(tok) };
-        0
+        1
     }
-    assert_eq!(
-        unsafe {
-            aegon_generate(
-                base_s,
-                prompt.as_ptr().cast(),
-                prompt.len(),
-                16,
-                Some(cap),
-                (&mut base_toks as *mut Vec<i32>).cast(),
-            )
-        },
-        AegonStatus::Ok
-    );
-    assert_eq!(
-        unsafe {
-            aegon_generate(
-                spec_s,
-                prompt.as_ptr().cast(),
-                prompt.len(),
-                16,
-                Some(cap),
-                (&mut spec_toks as *mut Vec<i32>).cast(),
-            )
-        },
-        AegonStatus::Ok
-    );
+    let mut gp_base = AegonGenerateParams::default();
+    unsafe { aegon_generate_params_init(&mut gp_base, std::mem::size_of::<AegonGenerateParams>()) };
+    gp_base.prompt = prompt.as_ptr().cast();
+    gp_base.prompt_len = prompt.len();
+    gp_base.max_new_tokens = 16;
+    gp_base.listener = Some(cap);
+    gp_base.listener_user = (&mut base_toks as *mut Vec<i32>).cast();
+    let mut res = AegonResult::default();
+    assert_eq!(unsafe { aegon_session_generate(base_s, &gp_base, &mut res) }, AegonStatus::Ok);
+    let mut gp_spec = gp_base;
+    gp_spec.listener_user = (&mut spec_toks as *mut Vec<i32>).cast();
+    assert_eq!(unsafe { aegon_session_generate(spec_s, &gp_spec, &mut res) }, AegonStatus::Ok);
     assert_eq!(spec_toks, base_toks, "EOS-inside-draft generate mismatch");
     unsafe {
         aegon_session_destroy(base_s);
         aegon_session_destroy(spec_s);
-        aegon_model_free(model);
-        aegon_engine_destroy(engine);
+        aegon_unload(model);
     }
 
     let _ = std::fs::remove_file(&model_path);
@@ -1228,7 +1203,7 @@ fn synthetic_dflash_abi_dense_vulkan() {
 
     run_synthetic_battery(
         "dense-vulkan",
-        AegonBackend::Vulkan,
+        AegonRoute::Gpu,
         &model_path,
         &dflash_a,
         &dflash_b,
@@ -1252,7 +1227,7 @@ fn synthetic_dflash_abi_qwen4_moe_cpu() {
 
     run_synthetic_battery(
         "qwen4-moe-cpu",
-        AegonBackend::Cpu,
+        AegonRoute::Cpu,
         &model_path,
         &dflash_a,
         &dflash_b,
@@ -1276,7 +1251,7 @@ fn synthetic_dflash_abi_qwen4_moe_vulkan() {
 
     run_synthetic_battery(
         "qwen4-moe-vulkan",
-        AegonBackend::Vulkan,
+        AegonRoute::Gpu,
         &model_path,
         &dflash_a,
         &dflash_b,
@@ -1389,7 +1364,7 @@ fn adaptive_policy_measured_lfm3_and_qwen4_timings() {
     );
 }
 
-fn tokenize_prompt(model: *const AegonModel, prompt: &str) -> Vec<i32> {
+fn tokenize_prompt(model: *const AegonEngine, prompt: &str) -> Vec<i32> {
     let mut count = 0usize;
     assert_eq!(
         unsafe {
@@ -1784,32 +1759,32 @@ fn emit_jsonl(jsonl_path: Option<&Path>, line: &str) {
     }
 }
 
-fn backend_name(b: AegonBackend) -> &'static str {
+fn backend_name(b: AegonRoute) -> &'static str {
     match b {
-        AegonBackend::Cpu => "cpu",
-        AegonBackend::Vulkan => "vulkan",
-        AegonBackend::Hexagon => "hexagon",
-        AegonBackend::Auto => "auto",
+        AegonRoute::Cpu => "cpu",
+        AegonRoute::Gpu => "vulkan",
+        AegonRoute::Npu => "hexagon",
+        AegonRoute::Auto => "auto",
     }
 }
 
-fn expected_mtp_device_for_backend(b: AegonBackend) -> &'static str {
+fn expected_mtp_device_for_backend(b: AegonRoute) -> &'static str {
     match b {
-        AegonBackend::Hexagon => "npu",
-        AegonBackend::Vulkan => "gpu",
-        AegonBackend::Cpu | AegonBackend::Auto => "cpu",
+        AegonRoute::Npu => "npu",
+        AegonRoute::Gpu => "gpu",
+        AegonRoute::Cpu | AegonRoute::Auto => "cpu",
     }
 }
 
-fn parse_backend_env(default_backend: AegonBackend) -> AegonBackend {
+fn parse_backend_env(default_backend: AegonRoute) -> AegonRoute {
     match std::env::var("AEGON_DFLASH_BACKEND")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("cpu") => AegonBackend::Cpu,
-        Some("vulkan") | Some("gpu") => AegonBackend::Vulkan,
-        Some("hexagon") | Some("dsp") | Some("npu") => AegonBackend::Hexagon,
+        Some("cpu") => AegonRoute::Cpu,
+        Some("vulkan") | Some("gpu") => AegonRoute::Gpu,
+        Some("hexagon") | Some("dsp") | Some("npu") => AegonRoute::Npu,
         None | Some("") => default_backend,
         Some(other) => panic!("unsupported AEGON_DFLASH_BACKEND='{other}' (expected cpu, vulkan, or hexagon)"),
     }
@@ -1846,7 +1821,7 @@ fn parse_drafter_kind_env() -> DrafterKindMode {
 }
 
 fn compute_dsp_mem_estimate(
-    backend: AegonBackend,
+    backend: AegonRoute,
     model_path: &str,
     draft_dir: &str,
     max_ctx: u32,
@@ -1856,7 +1831,7 @@ fn compute_dsp_mem_estimate(
     if let Some(ref loader) = loader_opt {
         est.drafter_file_mib = Some((loader.disk_bytes() as f64) / (1024.0 * 1024.0));
     }
-    if backend == AegonBackend::Hexagon {
+    if backend == AegonRoute::Npu {
         if let Ok(ws) = WeightSource::open(Path::new(model_path))
             && let Ok(rep) = planned_qwen35_hexagon_budget_report(&ws, max_ctx as usize)
         {
@@ -1879,7 +1854,7 @@ fn compute_dsp_mem_estimate(
                 est.drafter_host_sel_mib = Some((mem.host_selector_bytes as f64) / (1024.0 * 1024.0));
             }
         }
-    } else if backend == AegonBackend::Vulkan {
+    } else if backend == AegonRoute::Gpu {
         if let Ok(ws) = WeightSource::open(Path::new(model_path))
             && let Ok(bytes) = planned_qwen35_vulkan_bytes(&ws, max_ctx as usize)
         {
@@ -1978,7 +1953,8 @@ struct DraftRunOutcome {
 
 fn empty_stats() -> AegonStats {
     AegonStats {
-        active_backend: AegonBackend::Auto,
+        struct_size: std::mem::size_of::<AegonStats>(),
+        route: AegonRoute::Auto,
         prefill_tokens: 0,
         prefill_ms: 0.0,
         decode_tokens: 0,
@@ -2004,7 +1980,7 @@ fn run_plain_category(
     s: *mut AegonSession,
     prompt_ids: &[i32],
     max_new: usize,
-    expected_backend: AegonBackend,
+    expected_backend: AegonRoute,
     thermal_root: &Path,
     gpu_clk_file: Option<&Path>,
     label: &str,
@@ -2012,10 +1988,10 @@ fn run_plain_category(
 ) -> PlainRunOutcome {
     let th_pre = read_thermal_snap(thermal_root);
     let gpu_pre_mhz = read_gpu_clock_mhz(gpu_clk_file);
-    let cap = (expected_backend == AegonBackend::Hexagon).then(StderrCapture::start);
+    let cap = (expected_backend == AegonRoute::Npu).then(StderrCapture::start);
     unsafe { aegon_session_reset(s) };
     assert_eq!(
-        unsafe { aegon_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
+        unsafe { aegon_session_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
         AegonStatus::Ok,
         "[{label}/{cat}] plain prefill failed: {}",
         last_err()
@@ -2024,7 +2000,7 @@ fn run_plain_category(
     let mut toks = Vec::with_capacity(max_new);
     for _ in 0..max_new {
         let mut tok = -1i32;
-        let rc = unsafe { aegon_decode_step(s, &mut tok) };
+        let rc = unsafe { aegon_session_decode_step(s, &mut tok) };
         assert_eq!(rc, AegonStatus::Ok, "[{label}/{cat}] plain decode failed: {}", last_err());
         toks.push(tok);
     }
@@ -2037,11 +2013,11 @@ fn run_plain_category(
     let gpu_post_mhz = read_gpu_clock_mhz(gpu_clk_file);
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
     assert_eq!(
-        stats.active_backend, expected_backend,
+        stats.route, expected_backend,
         "[{label}/{cat}] plain backend mismatch: got {:?}, expected {:?}",
-        stats.active_backend, expected_backend
+        stats.route, expected_backend
     );
-    if expected_backend == AegonBackend::Hexagon {
+    if expected_backend == AegonRoute::Npu {
         assert_eq!(
             prof.prefill_hmx_fb, 0,
             "[{label}/{cat}] plain Hexagon prefill HMX fallback={} > 0\n{captured}",
@@ -2069,7 +2045,7 @@ fn run_ngram_category(
     s: *mut AegonSession,
     prompt_ids: &[i32],
     max_new: usize,
-    expected_backend: AegonBackend,
+    expected_backend: AegonRoute,
     thermal_root: &Path,
     gpu_clk_file: Option<&Path>,
     label: &str,
@@ -2077,10 +2053,10 @@ fn run_ngram_category(
 ) -> DraftRunOutcome {
     let th_pre = read_thermal_snap(thermal_root);
     let gpu_pre_mhz = read_gpu_clock_mhz(gpu_clk_file);
-    let cap = (expected_backend == AegonBackend::Hexagon).then(StderrCapture::start);
+    let cap = (expected_backend == AegonRoute::Npu).then(StderrCapture::start);
     unsafe { aegon_session_reset(s) };
     assert_eq!(
-        unsafe { aegon_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
+        unsafe { aegon_session_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
         AegonStatus::Ok,
         "[{label}/{cat}] ngram prefill failed: {}",
         last_err()
@@ -2092,7 +2068,7 @@ fn run_ngram_category(
     let mut toks = Vec::with_capacity(max_new);
     for _ in 0..max_new {
         let mut tok = -1i32;
-        let rc = unsafe { aegon_decode_step(s, &mut tok) };
+        let rc = unsafe { aegon_session_decode_step(s, &mut tok) };
         assert_eq!(rc, AegonStatus::Ok, "[{label}/{cat}] ngram decode failed: {}", last_err());
         toks.push(tok);
         let cur_sp = get_spec_stats(s);
@@ -2114,16 +2090,16 @@ fn run_ngram_category(
     let gpu_post_mhz = read_gpu_clock_mhz(gpu_clk_file);
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
     assert_eq!(
-        stats.active_backend, expected_backend,
+        stats.route, expected_backend,
         "[{label}/{cat}] ngram backend mismatch: got {:?}, expected {:?}",
-        stats.active_backend, expected_backend
+        stats.route, expected_backend
     );
     assert_eq!(
         spec.mtp_rounds, 0,
         "[{label}/{cat}] ngram-only arm must have mtp_rounds == 0 (got {})",
         spec.mtp_rounds
     );
-    if expected_backend == AegonBackend::Hexagon {
+    if expected_backend == AegonRoute::Npu {
         assert_eq!(
             prof.prefill_hmx_fb, 0,
             "[{label}/{cat}] ngram Hexagon prefill HMX fallback={} > 0\n{captured}",
@@ -2154,7 +2130,7 @@ fn run_draft_category(
     s: *mut AegonSession,
     prompt_ids: &[i32],
     max_new: usize,
-    expected_backend: AegonBackend,
+    expected_backend: AegonRoute,
     drafter_kind: DrafterKindMode,
     thermal_root: &Path,
     gpu_clk_file: Option<&Path>,
@@ -2166,7 +2142,7 @@ fn run_draft_category(
     let cap = StderrCapture::start();
     unsafe { aegon_session_reset(s) };
     assert_eq!(
-        unsafe { aegon_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
+        unsafe { aegon_session_prefill(s, prompt_ids.as_ptr(), prompt_ids.len()) },
         AegonStatus::Ok,
         "[{label}/{cat}] draft prefill failed: {}",
         last_err()
@@ -2178,7 +2154,7 @@ fn run_draft_category(
     let mut toks = Vec::with_capacity(max_new);
     for _ in 0..max_new {
         let mut tok = -1i32;
-        let rc = unsafe { aegon_decode_step(s, &mut tok) };
+        let rc = unsafe { aegon_session_decode_step(s, &mut tok) };
         assert_eq!(rc, AegonStatus::Ok, "[{label}/{cat}] draft decode failed: {}", last_err());
         toks.push(tok);
         let cur_sp = get_spec_stats(s);
@@ -2204,16 +2180,16 @@ fn run_draft_category(
     let (hwm_mib, rss_mib) = current_rss_hwm_mib();
 
     assert_eq!(
-        stats.active_backend, expected_backend,
+        stats.route, expected_backend,
         "[{label}/{cat}] draft backend mismatch: got {:?}, expected {:?}",
-        stats.active_backend, expected_backend
+        stats.route, expected_backend
     );
     assert!(
         !prof.cpu_fallback,
         "[{label}/{cat}] drafter fell back to CPU instead of {:?}\n{captured}",
         expected_backend
     );
-    if expected_backend == AegonBackend::Hexagon {
+    if expected_backend == AegonRoute::Npu {
         assert_eq!(
             prof.hmx_fb, 0,
             "[{label}/{cat}] Hexagon drafter HMX fallback={} > 0\n{captured}",
@@ -2271,10 +2247,10 @@ fn run_draft_category(
 }
 
 fn create_draft_session(
-    model: *mut AegonModel,
+    model: *mut AegonEngine,
     spec_opts: &AegonSessionOpts,
     draft_dir: &str,
-    expected_backend: AegonBackend,
+    expected_backend: AegonRoute,
     label: &str,
 ) -> *mut AegonSession {
     let cap = StderrCapture::start();
@@ -2300,7 +2276,7 @@ fn create_draft_session(
         "[{label}] set_draft_model fell back to CPU instead of {:?}\n{captured}",
         expected_backend
     );
-    if expected_backend == AegonBackend::Hexagon {
+    if expected_backend == AegonRoute::Npu {
         assert_eq!(
             prof.hmx_fb, 0,
             "[{label}] set_draft_model warmup HMX fallback={} > 0\n{captured}",
@@ -2313,7 +2289,7 @@ fn create_draft_session(
 fn format_pair_jsonl(
     tag: &str,
     kind: &str,
-    backend: AegonBackend,
+    backend: AegonRoute,
     cat: &str,
     repeat: usize,
     order: &str,
@@ -2541,7 +2517,7 @@ fn format_pair_jsonl(
     )
 }
 
-fn build_exact_len_prompt(model: *const AegonModel, chat: ChatTemplate, target_len: usize) -> Vec<i32> {
+fn build_exact_len_prompt(model: *const AegonEngine, chat: ChatTemplate, target_len: usize) -> Vec<i32> {
     let empty_turn = chat.format_user_turn("", false);
     let marker = "__AEGON_TAIL_SPLIT_MARK__";
     let marked = chat.format_user_turn(marker, false);
@@ -2579,12 +2555,12 @@ fn build_exact_len_prompt(model: *const AegonModel, chat: ChatTemplate, target_l
 }
 
 fn run_tail_lengths_check(
-    model: *mut AegonModel,
+    model: *mut AegonEngine,
     base_opts: &AegonSessionOpts,
     spec_opts: &AegonSessionOpts,
     draft_dir: &str,
     chat: ChatTemplate,
-    backend: AegonBackend,
+    backend: AegonRoute,
     drafter_kind: DrafterKindMode,
     max_new: usize,
     thermal_root: &Path,
@@ -2668,12 +2644,12 @@ fn run_tail_lengths_check(
 }
 
 fn run_multiturn_check(
-    model: *mut AegonModel,
+    model: *mut AegonEngine,
     base_opts: &AegonSessionOpts,
     spec_opts: &AegonSessionOpts,
     draft_dir: &str,
     chat: ChatTemplate,
-    backend: AegonBackend,
+    backend: AegonRoute,
     max_new: usize,
     thermal_root: &Path,
     dsp_mem: &DspMemEstimate,
@@ -2687,10 +2663,22 @@ fn run_multiturn_check(
         _: *const c_char,
         _: usize,
         ud: *mut c_void,
-    ) -> c_int {
+    ) -> i32 {
         unsafe { (&mut *(ud as *mut Vec<i32>)).push(tok) };
-        0
+        1
     }
+
+    let run_gen = |sess: *mut AegonSession, p: &str, out_toks: &mut Vec<i32>| -> AegonStatus {
+        let mut gp = AegonGenerateParams::default();
+        unsafe { aegon_generate_params_init(&mut gp, std::mem::size_of::<AegonGenerateParams>()) };
+        gp.prompt = p.as_ptr().cast();
+        gp.prompt_len = p.len();
+        gp.max_new_tokens = max_new as u32;
+        gp.listener = Some(capture_tok_cb);
+        gp.listener_user = (out_toks as *mut Vec<i32>).cast();
+        let mut res = AegonResult::default();
+        unsafe { aegon_session_generate(sess, &gp, &mut res) }
+    };
 
     let p1 = chat.format_user_turn(PROMPT_PROSE_1, false);
     let p2 = chat.format_followup_turn(PROMPT_FOLLOWUP_1, false);
@@ -2700,31 +2688,13 @@ fn run_multiturn_check(
     let mut base_t1: Vec<i32> = Vec::with_capacity(max_new);
     let mut base_t2: Vec<i32> = Vec::with_capacity(max_new);
     assert_eq!(
-        unsafe {
-            aegon_generate(
-                base_s,
-                p1.as_ptr().cast(),
-                p1.len(),
-                max_new as u32,
-                Some(capture_tok_cb),
-                (&mut base_t1 as *mut Vec<i32>).cast(),
-            )
-        },
+        run_gen(base_s, &p1, &mut base_t1),
         AegonStatus::Ok,
         "[{label}/multiturn] base Turn 1 failed: {}",
         last_err()
     );
     assert_eq!(
-        unsafe {
-            aegon_generate(
-                base_s,
-                p2.as_ptr().cast(),
-                p2.len(),
-                max_new as u32,
-                Some(capture_tok_cb),
-                (&mut base_t2 as *mut Vec<i32>).cast(),
-            )
-        },
+        run_gen(base_s, &p2, &mut base_t2),
         AegonStatus::Ok,
         "[{label}/multiturn] base Turn 2 failed: {}",
         last_err()
@@ -2739,31 +2709,13 @@ fn run_multiturn_check(
     let mut spec_t1: Vec<i32> = Vec::with_capacity(max_new);
     let mut spec_t2: Vec<i32> = Vec::with_capacity(max_new);
     assert_eq!(
-        unsafe {
-            aegon_generate(
-                spec_s,
-                p1.as_ptr().cast(),
-                p1.len(),
-                max_new as u32,
-                Some(capture_tok_cb),
-                (&mut spec_t1 as *mut Vec<i32>).cast(),
-            )
-        },
+        run_gen(spec_s, &p1, &mut spec_t1),
         AegonStatus::Ok,
         "[{label}/multiturn] spec Turn 1 failed: {}",
         last_err()
     );
     assert_eq!(
-        unsafe {
-            aegon_generate(
-                spec_s,
-                p2.as_ptr().cast(),
-                p2.len(),
-                max_new as u32,
-                Some(capture_tok_cb),
-                (&mut spec_t2 as *mut Vec<i32>).cast(),
-            )
-        },
+        run_gen(spec_s, &p2, &mut spec_t2),
         AegonStatus::Ok,
         "[{label}/multiturn] spec Turn 2 failed: {}",
         last_err()
@@ -2776,9 +2728,9 @@ fn run_multiturn_check(
     let prof = parse_hexagon_profile(&captured);
     let th_post = read_thermal_snap(thermal_root);
 
-    assert_eq!(s_stats.active_backend, backend);
+    assert_eq!(s_stats.route, backend);
     assert!(!prof.cpu_fallback, "[{label}/multiturn] CPU fallback detected\n{captured}");
-    if backend == AegonBackend::Hexagon {
+    if backend == AegonRoute::Npu {
         assert_eq!(prof.hmx_fb, 0, "[{label}/multiturn] HMX fallback={} > 0\n{captured}", prof.hmx_fb);
         assert_eq!(prof.prefill_hmx_fb, 0, "[{label}/multiturn] prefill HMX fallback={} > 0\n{captured}", prof.prefill_hmx_fb);
     }
@@ -2821,12 +2773,12 @@ fn run_multiturn_check(
 }
 
 fn run_reset_repeated_prompt_check(
-    model: *mut AegonModel,
+    model: *mut AegonEngine,
     base_opts: &AegonSessionOpts,
     spec_opts: &AegonSessionOpts,
     draft_dir: &str,
     chat: ChatTemplate,
-    backend: AegonBackend,
+    backend: AegonRoute,
     drafter_kind: DrafterKindMode,
     max_new: usize,
     thermal_root: &Path,
@@ -2927,7 +2879,7 @@ fn run_real_4cat_abi_bench(
     default_max_ctx: u32,
     default_max_new: usize,
 ) {
-    let backend = parse_backend_env(AegonBackend::Vulkan);
+    let backend = parse_backend_env(AegonRoute::Gpu);
     let arm_mode = parse_arm_mode_env();
     let drafter_kind = parse_drafter_kind_env();
     let include_ngram = std::env::var("AEGON_DFLASH_INCLUDE_NGRAM").ok().as_deref() == Some("1");
@@ -3017,7 +2969,7 @@ fn run_real_4cat_abi_bench(
         // SAFETY: real-weights ignored tests run with --test-threads=1 before sessions spawn.
         unsafe { std::env::set_var("AEGON_MTP_DEVICE", expected_dev) };
     }
-    if backend == AegonBackend::Hexagon && std::env::var_os("AEGON_PROFILE").is_none() {
+    if backend == AegonRoute::Npu && std::env::var_os("AEGON_PROFILE").is_none() {
         // SAFETY: real-weights ignored tests run with --test-threads=1 before sessions spawn.
         unsafe { std::env::set_var("AEGON_PROFILE", "1") };
     }
@@ -3025,26 +2977,18 @@ fn run_real_4cat_abi_bench(
     let dsp_mem = compute_dsp_mem_estimate(backend, &model_path, &draft_dir, max_ctx);
     let c_dsp = dsp_dir.as_ref().map(|d| CString::new(d.as_str()).unwrap());
 
-    let mut engine: *mut AegonEngine = std::ptr::null_mut();
-    let e_opts = AegonEngineOpts {
-        backend,
-        num_threads,
-        dsp_lib_dir: c_dsp.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: max_ctx,
-        speculative_mode: AegonSpeculativeMode::Default as u32,
-    };
-    assert_eq!(
-        unsafe { aegon_engine_create(&e_opts, &mut engine) },
-        AegonStatus::Ok,
-        "engine create failed: {}",
-        last_err()
-    );
-
     let c_model = CString::new(model_path.as_str()).unwrap();
-    let mut model: *mut AegonModel = std::ptr::null_mut();
+    let mut e_opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut e_opts, std::mem::size_of::<AegonOptions>()) };
+    e_opts.model_path = c_model.as_ptr();
+    e_opts.route = backend;
+    e_opts.threads = num_threads as i32;
+    e_opts.dsp_lib_dir = c_dsp.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    e_opts.max_context_len = max_ctx;
+    e_opts.speculative_mode = AegonSpeculativeMode::Default as u32;
+    let mut model: *mut AegonEngine = std::ptr::null_mut();
     assert_eq!(
-        unsafe { aegon_model_load(engine, c_model.as_ptr(), &mut model) },
+        unsafe { aegon_load(&e_opts, &mut model) },
         AegonStatus::Ok,
         "model load failed: {}",
         last_err()
@@ -3073,6 +3017,7 @@ fn run_real_4cat_abi_bench(
     assert!(!cases.is_empty(), "no valid categories selected in AEGON_DFLASH_CATEGORIES");
 
     let base_opts = AegonSessionOpts {
+        struct_size: std::mem::size_of::<AegonSessionOpts>(),
         max_context_len: max_ctx,
         temperature: 0.0,
         top_p: 0.95,
@@ -3542,8 +3487,7 @@ fn run_real_4cat_abi_bench(
     }
 
     unsafe {
-        aegon_model_free(model);
-        aegon_engine_destroy(engine);
+        aegon_unload(model);
     }
     assert!(
         mismatches.is_empty(),

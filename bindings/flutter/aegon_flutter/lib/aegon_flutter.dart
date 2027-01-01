@@ -2,13 +2,7 @@
 library;
 
 export 'src/aegon.dart'
-    show
-        AegonDownloadTask,
-        AegonEngine,
-        AegonFlutter,
-        AegonModel,
-        AegonPackTask,
-        AegonSession;
+    show Aegon, AegonDownloadTask, AegonFlutter, AegonPackTask, AegonSession;
 export 'src/catalog.dart'
     show
         AegonDrafterFile,
@@ -32,17 +26,17 @@ export 'src/method_channel_platform.dart' show MethodChannelAegonPlatform;
 export 'src/platform.dart' show AegonPlatform;
 export 'src/types.dart'
     show
-        AegonBackend,
         AegonDownloadPhase,
         AegonDownloadProgressEvent,
         AegonDownloadedModel,
-        AegonEngineOptions,
-        AegonErrorCode,
         AegonException,
         AegonFileImage,
-        AegonGenerationResult,
+        AegonHardwareEventPayload,
         AegonImage,
+        AegonLoadResult,
+        AegonLogEvent,
         AegonLoopConfig,
+        AegonOptions,
         AegonPackProfile,
         AegonPackProgressEvent,
         AegonRgbImage,
@@ -53,4 +47,18 @@ export 'src/types.dart'
         AegonTokenEvent,
         AegonTrimLevel,
         AegonVisionStats,
-        aegonImageMarker;
+        ErrorKind,
+        GenerateListener,
+        GenerateOptions,
+        GenerateResult,
+        HardwareEvent,
+        HardwareEventType,
+        HardwareListener,
+        HardwareReason,
+        LogLevel,
+        LogListener,
+        ModelInfo,
+        Route,
+        aegonCurrentJob,
+        aegonImageMarker,
+        nextJob;

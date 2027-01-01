@@ -19,6 +19,10 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   bool _handlerRegistered = false;
   final StreamController<AegonTokenEvent> _tokenController =
       StreamController<AegonTokenEvent>.broadcast(sync: true);
+  final StreamController<AegonHardwareEventPayload> _hardwareController =
+      StreamController<AegonHardwareEventPayload>.broadcast(sync: true);
+  final StreamController<AegonLogEvent> _logController =
+      StreamController<AegonLogEvent>.broadcast(sync: true);
   final StreamController<AegonPackProgressEvent> _packProgressController =
       StreamController<AegonPackProgressEvent>.broadcast(sync: true);
   final StreamController<AegonDownloadProgressEvent>
@@ -40,6 +44,18 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   }
 
   @override
+  Stream<AegonHardwareEventPayload> get hardwareEvents {
+    _ensureHandlerRegistered();
+    return _hardwareController.stream;
+  }
+
+  @override
+  Stream<AegonLogEvent> get logEvents {
+    _ensureHandlerRegistered();
+    return _logController.stream;
+  }
+
+  @override
   Stream<AegonPackProgressEvent> get packProgressEvents {
     _ensureHandlerRegistered();
     return _packProgressController.stream;
@@ -58,10 +74,32 @@ class MethodChannelAegonPlatform extends AegonPlatform {
         _tokenController.add(
           AegonTokenEvent(
             requestId: _readString(map, 'requestId'),
-            sessionId: _readString(map, 'sessionId'),
             tokenId: _readInt(map, 'tokenId'),
-            piece: _readString(map, 'piece'),
-            index: _readInt(map, 'index'),
+            text: _readString(map, 'text'),
+          ),
+        );
+      case AegonChannelContract.eventHardware:
+        final Map<Object?, Object?> map = _asMap(call.arguments, call.method);
+        _hardwareController.add(
+          AegonHardwareEventPayload(
+            engineId: _readString(map, 'engineId'),
+            event: HardwareEvent(
+              type: HardwareEventType.fromWireName(_readString(map, 'type')),
+              route: Route.fromWireName(_readString(map, 'route')),
+              reason: HardwareReason.fromWireNameOrNull(
+                _readOptionalString(map, 'reason'),
+              ),
+              waitedMs: _readDouble(map, 'waitedMs'),
+              job: _readInt(map, 'job'),
+            ),
+          ),
+        );
+      case AegonChannelContract.eventLog:
+        final Map<Object?, Object?> map = _asMap(call.arguments, call.method);
+        _logController.add(
+          AegonLogEvent(
+            level: LogLevel.fromWireName(_readString(map, 'level')),
+            message: _readString(map, 'message'),
           ),
         );
       case AegonChannelContract.eventPackProgress:
@@ -97,13 +135,17 @@ class MethodChannelAegonPlatform extends AegonPlatform {
     try {
       return await _channel.invokeMethod<T>(method, arguments);
     } on PlatformException catch (error) {
-      throw AegonException(
-        AegonErrorCode.fromWireName(error.code),
-        error.message ?? error.code,
-      );
+      final ErrorKind kind = ErrorKind.fromWireName(error.code);
+      bool retryable = kind.isRetryable;
+      final Object? details = error.details;
+      if (details is Map<Object?, Object?> && details['retryable'] is bool) {
+        retryable = details['retryable']! as bool;
+      }
+      throw AegonException(kind, retryable, error.message ?? error.code);
     } on MissingPluginException catch (error) {
       throw AegonException(
-        AegonErrorCode.backend,
+        ErrorKind.hardwareFailed,
+        false,
         error.message ?? 'Aegon plugin is unavailable on this platform',
       );
     }
@@ -116,7 +158,8 @@ class MethodChannelAegonPlatform extends AegonPlatform {
     final T? value = await _invoke<T>(method, arguments);
     if (value == null) {
       throw AegonException(
-        AegonErrorCode.internal,
+        ErrorKind.internal,
+        false,
         'Unexpected null result from $method',
       );
     }
@@ -124,41 +167,151 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   }
 
   @override
-  Future<String> createEngine(AegonEngineOptions options) =>
-      _invokeRequired<String>(
-        AegonChannelContract.methodCreateEngine,
+  Future<AegonLoadResult> load(String modelPath, AegonOptions options) async {
+    final Map<Object?, Object?> map = _asMap(
+      await _invokeRequired<Object>(
+        AegonChannelContract.methodLoad,
         <String, Object?>{
-          'backend': options.backend.wireName,
-          'numThreads': options.numThreads,
+          'modelPath': modelPath,
+          'route': options.route.wireName,
+          'threads': options.threads,
+          'lowPriority': options.lowPriority,
+          'npuWaitMs': options.npuWaitMs,
+          'skipRoutes': options.skipRoutes
+              .map((Route r) => r.wireName)
+              .toList(growable: false),
+          'dspLibDir': options.dspLibDir,
+          'vkCachePath': options.vkCachePath,
           'maxContextLen': options.maxContextLen,
           'speculativeMode': options.speculativeMode.wireName,
-          'vkCachePath': options.vkCachePath,
+          'moeTopK': options.moeTopK,
         },
+      ),
+      AegonChannelContract.methodLoad,
+    );
+    return AegonLoadResult(
+      engineId: _readString(map, 'engineId'),
+      route: Route.fromWireName(_readString(map, 'route')),
+      model: _modelInfoFromMap(_asMap(map['model'], 'model')),
+    );
+  }
+
+  @override
+  Future<void> close(String engineId) async {
+    await _invoke<void>(AegonChannelContract.methodClose, <String, Object?>{
+      'engineId': engineId,
+    });
+  }
+
+  @override
+  Future<void> verifyModel(String modelPath) async {
+    await _invoke<void>(
+      AegonChannelContract.methodVerifyModel,
+      <String, Object?>{'modelPath': modelPath},
+    );
+  }
+
+  @override
+  Future<bool> isSupported(Route route) => _invokeRequired<bool>(
+    AegonChannelContract.methodIsSupported,
+    <String, Object?>{'route': route.wireName},
+  );
+
+  @override
+  Future<void> setLogger(bool enabled) async {
+    await _invoke<void>(AegonChannelContract.methodSetLogger, <String, Object?>{
+      'enabled': enabled,
+    });
+  }
+
+  @override
+  Future<GenerateResult> generate(
+    String engineId,
+    String requestId,
+    String prompt,
+    GenerateOptions options,
+  ) async {
+    final Map<Object?, Object?> map = _asMap(
+      await _invokeRequired<Object>(
+        AegonChannelContract.methodGenerate,
+        <String, Object?>{
+          'engineId': engineId,
+          'requestId': requestId,
+          'prompt': prompt,
+          'job': options.job,
+          'maxNewTokens': options.maxNewTokens,
+          'maxContextLen': options.maxContextLen,
+          'temperature': options.temperature,
+          'topP': options.topP,
+          'topK': options.topK,
+          'seed': options.seed,
+          'speculativeMode': options.speculativeMode.wireName,
+          'images': <Map<String, Object?>>[
+            for (final AegonImage image in options.images) image.toMap(),
+          ],
+        },
+      ),
+      AegonChannelContract.methodGenerate,
+    );
+    return _generateResultFromMap(map);
+  }
+
+  @override
+  Future<void> cancel(String engineId, {int job = aegonCurrentJob}) async {
+    await _invoke<void>(AegonChannelContract.methodCancel, <String, Object?>{
+      'engineId': engineId,
+      'job': job,
+    });
+  }
+
+  @override
+  Future<bool> stopGeneration(String requestId) => _invokeRequired<bool>(
+    AegonChannelContract.methodStopGeneration,
+    <String, Object?>{'requestId': requestId},
+  );
+
+  @override
+  Future<bool> yieldHardware(String engineId, {int timeoutMs = 1000}) =>
+      _invokeRequired<bool>(
+        AegonChannelContract.methodYieldHardware,
+        <String, Object?>{'engineId': engineId, 'timeoutMs': timeoutMs},
       );
 
   @override
-  Future<void> closeEngine(String engineId) async {
+  Future<void> resumeHardware(String engineId) async {
     await _invoke<void>(
-      AegonChannelContract.methodCloseEngine,
+      AegonChannelContract.methodResumeHardware,
       <String, Object?>{'engineId': engineId},
     );
   }
 
   @override
-  Future<int> modelMaxContext(String engineId, String modelPath) async {
-    final num value = await _invokeRequired<num>(
-      AegonChannelContract.methodModelMaxContext,
-      <String, Object?>{'engineId': engineId, 'modelPath': modelPath},
-    );
-    return value.toInt();
-  }
+  Future<bool> isHardwareYielded(String engineId) => _invokeRequired<bool>(
+    AegonChannelContract.methodIsHardwareYielded,
+    <String, Object?>{'engineId': engineId},
+  );
 
   @override
-  Future<void> setMoeTopK(String engineId, int topK) async {
-    await _invoke<void>(
-      AegonChannelContract.methodSetMoeTopK,
-      <String, Object?>{'engineId': engineId, 'topK': topK},
+  Future<Route> getRoute(String engineId) async => Route.fromWireName(
+    await _invokeRequired<String>(
+      AegonChannelContract.methodGetRoute,
+      <String, Object?>{'engineId': engineId},
+    ),
+  );
+
+  @override
+  Future<bool> modelHasVision(String engineId) => _invokeRequired<bool>(
+    AegonChannelContract.methodModelHasVision,
+    <String, Object?>{'engineId': engineId},
+  );
+
+  @override
+  Future<int> modelMaxContext(Route route, String modelPath) async {
+    final num value = await _invokeRequired<num>(
+      AegonChannelContract.methodModelMaxContext,
+      <String, Object?>{'route': route.wireName, 'modelPath': modelPath},
     );
+    return value.toInt();
   }
 
   @override
@@ -171,35 +324,14 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   }
 
   @override
-  Future<String> loadModel(String engineId, String path) =>
-      _invokeRequired<String>(
-        AegonChannelContract.methodLoadModel,
-        <String, Object?>{'engineId': engineId, 'path': path},
-      );
-
-  @override
-  Future<void> closeModel(String modelId) async {
-    await _invoke<void>(
-      AegonChannelContract.methodCloseModel,
-      <String, Object?>{'modelId': modelId},
-    );
-  }
-
-  @override
-  Future<bool> modelHasVision(String modelId) => _invokeRequired<bool>(
-    AegonChannelContract.methodModelHasVision,
-    <String, Object?>{'modelId': modelId},
-  );
-
-  @override
   Future<Int32List> tokenize(
-    String modelId,
+    String engineId,
     String text, {
     bool addBos = true,
   }) async {
     final Object? raw = await _invoke<Object?>(
       AegonChannelContract.methodTokenize,
-      <String, Object?>{'modelId': modelId, 'text': text, 'addBos': addBos},
+      <String, Object?>{'engineId': engineId, 'text': text, 'addBos': addBos},
     );
     if (raw is Int32List) {
       return raw;
@@ -210,17 +342,18 @@ class MethodChannelAegonPlatform extends AegonPlatform {
       ]);
     }
     throw const AegonException(
-      AegonErrorCode.internal,
+      ErrorKind.internal,
+      false,
       'Unexpected tokenize response type',
     );
   }
 
   @override
-  Future<String> createSession(String modelId, AegonSessionOptions options) =>
+  Future<String> createSession(String engineId, AegonSessionOptions options) =>
       _invokeRequired<String>(
         AegonChannelContract.methodCreateSession,
         <String, Object?>{
-          'modelId': modelId,
+          'engineId': engineId,
           'maxContextLen': options.maxContextLen,
           'temperature': options.temperature,
           'topP': options.topP,
@@ -260,7 +393,7 @@ class MethodChannelAegonPlatform extends AegonPlatform {
     String sessionId, {
     required double temperature,
     double topP = 0.95,
-    int topK = 40,
+    int topK = 64,
     int seed = 0,
   }) async {
     await _invoke<void>(
@@ -347,65 +480,36 @@ class MethodChannelAegonPlatform extends AegonPlatform {
   }
 
   @override
-  Future<AegonGenerationResult> generate(
-    String sessionId,
-    String requestId,
-    String prompt, {
-    int maxNewTokens = 256,
-  }) async {
-    final Map<Object?, Object?> map = _asMap(
-      await _invokeRequired<Object>(
-        AegonChannelContract.methodGenerate,
-        <String, Object?>{
-          'sessionId': sessionId,
-          'requestId': requestId,
-          'prompt': prompt,
-          'maxNewTokens': maxNewTokens,
-        },
-      ),
-      AegonChannelContract.methodGenerate,
-    );
-    return AegonGenerationResult(
-      tokenCount: _readInt(map, 'tokenCount'),
-      cancelled: _readBool(map, 'cancelled'),
-    );
-  }
-
-  @override
-  Future<AegonGenerationResult> generateMultimodal(
+  Future<GenerateResult> sessionGenerate(
     String sessionId,
     String requestId,
     String prompt,
-    List<AegonImage> images, {
-    int maxNewTokens = 256,
-  }) async {
+    GenerateOptions options,
+  ) async {
     final Map<Object?, Object?> map = _asMap(
       await _invokeRequired<Object>(
-        AegonChannelContract.methodGenerateMultimodal,
+        AegonChannelContract.methodSessionGenerate,
         <String, Object?>{
           'sessionId': sessionId,
           'requestId': requestId,
           'prompt': prompt,
+          'job': options.job,
+          'maxNewTokens': options.maxNewTokens,
+          'maxContextLen': options.maxContextLen,
+          'temperature': options.temperature,
+          'topP': options.topP,
+          'topK': options.topK,
+          'seed': options.seed,
+          'speculativeMode': options.speculativeMode.wireName,
           'images': <Map<String, Object?>>[
-            for (final AegonImage image in images) image.toMap(),
+            for (final AegonImage image in options.images) image.toMap(),
           ],
-          'maxNewTokens': maxNewTokens,
         },
       ),
-      AegonChannelContract.methodGenerateMultimodal,
+      AegonChannelContract.methodSessionGenerate,
     );
-    return AegonGenerationResult(
-      tokenCount: _readInt(map, 'tokenCount'),
-      cancelled: _readBool(map, 'cancelled'),
-    );
+    return _generateResultFromMap(map);
   }
-
-  @override
-  Future<bool> cancelGeneration(String sessionId, {String? requestId}) =>
-      _invokeRequired<bool>(
-        AegonChannelContract.methodCancelGeneration,
-        <String, Object?>{'sessionId': sessionId, 'requestId': requestId},
-      );
 
   @override
   Future<AegonStats> getStats(String sessionId) async {
@@ -417,9 +521,7 @@ class MethodChannelAegonPlatform extends AegonPlatform {
       AegonChannelContract.methodGetStats,
     );
     return AegonStats(
-      activeBackend: AegonBackend.fromWireName(
-        _readString(map, 'activeBackend'),
-      ),
+      route: Route.fromWireName(_readString(map, 'route')),
       prefillTokens: _readInt(map, 'prefillTokens'),
       prefillMs: _readDouble(map, 'prefillMs'),
       decodeTokens: _readInt(map, 'decodeTokens'),
@@ -465,9 +567,7 @@ class MethodChannelAegonPlatform extends AegonPlatform {
       imageTokens: _readInt(map, 'imageTokens'),
       encodeMs: _readDouble(map, 'encodeMs'),
       loadMs: _readDouble(map, 'loadMs'),
-      encoderBackend: AegonBackend.fromWireName(
-        _readString(map, 'encoderBackend'),
-      ),
+      encoderRoute: Route.fromWireName(_readString(map, 'encoderRoute')),
     );
   }
 
@@ -560,12 +660,46 @@ class MethodChannelAegonPlatform extends AegonPlatform {
       );
 }
 
+ModelInfo _modelInfoFromMap(Map<Object?, Object?> map) => ModelInfo(
+  id: _readString(map, 'id'),
+  name: _readString(map, 'name'),
+  family: _readString(map, 'family'),
+  license: _readString(map, 'license'),
+  memoryBytes: _readInt(map, 'memoryBytes'),
+  maxContextLen: _readInt(map, 'maxContextLen'),
+  vocabSize: _readInt(map, 'vocabSize'),
+  hasVision: _readBool(map, 'hasVision'),
+  isMoE: _readBool(map, 'isMoE'),
+  maxLoops: _readInt(map, 'maxLoops'),
+  vtcmBytes: _readInt(map, 'vtcmBytes'),
+);
+
+GenerateResult _generateResultFromMap(Map<Object?, Object?> map) =>
+    GenerateResult(
+      job: _readInt(map, 'job'),
+      route: Route.fromWireName(_readString(map, 'route')),
+      fellBack: _readBool(map, 'fellBack'),
+      fallbackReason: HardwareReason.fromWireNameOrNull(
+        _readOptionalString(map, 'fallbackReason'),
+      ),
+      hardwareWaitMs: _readDouble(map, 'hardwareWaitMs'),
+      firstOutputMs: _readDouble(map, 'firstOutputMs'),
+      totalMs: _readDouble(map, 'totalMs'),
+      stopped: _readBool(map, 'stopped'),
+      prefillTokens: _readInt(map, 'prefillTokens'),
+      prefillMs: _readDouble(map, 'prefillMs'),
+      decodeTokens: _readInt(map, 'decodeTokens'),
+      decodeMs: _readDouble(map, 'decodeMs'),
+      vtcmBytes: _readInt(map, 'vtcmBytes'),
+    );
+
 Map<Object?, Object?> _asMap(Object? value, String source) {
   if (value is Map<Object?, Object?>) {
     return value;
   }
   throw AegonException(
-    AegonErrorCode.internal,
+    ErrorKind.internal,
+    false,
     'Expected map payload from $source',
   );
 }
@@ -575,7 +709,7 @@ String _readString(Map<Object?, Object?> map, String key) {
   if (value is String) {
     return value;
   }
-  throw AegonException(AegonErrorCode.internal, 'Expected String for $key');
+  throw AegonException(ErrorKind.internal, false, 'Expected String for $key');
 }
 
 String? _readOptionalString(Map<Object?, Object?> map, String key) {
@@ -587,7 +721,8 @@ String? _readOptionalString(Map<Object?, Object?> map, String key) {
     return value;
   }
   throw AegonException(
-    AegonErrorCode.internal,
+    ErrorKind.internal,
+    false,
     'Expected String or null for $key',
   );
 }
@@ -597,7 +732,7 @@ AegonDownloadPhase _readDownloadPhase(Map<Object?, Object?> map, String key) {
   try {
     return AegonDownloadPhase.fromWireName(raw);
   } on FormatException catch (error) {
-    throw AegonException(AegonErrorCode.internal, error.message);
+    throw AegonException(ErrorKind.internal, false, error.message);
   }
 }
 
@@ -648,7 +783,8 @@ AegonModelSpec _modelSpecFromMap(Map<Object?, Object?> map) {
     final Object? rawFiles = drafterMap['files'];
     if (rawFiles is! List<Object?>) {
       throw const AegonException(
-        AegonErrorCode.internal,
+        ErrorKind.internal,
+        false,
         'Expected List for drafter.files',
       );
     }
@@ -698,7 +834,7 @@ int _readInt(Map<Object?, Object?> map, String key) {
   if (value is num) {
     return value.toInt();
   }
-  throw AegonException(AegonErrorCode.internal, 'Expected int for $key');
+  throw AegonException(ErrorKind.internal, false, 'Expected int for $key');
 }
 
 double _readDouble(Map<Object?, Object?> map, String key) {
@@ -706,7 +842,7 @@ double _readDouble(Map<Object?, Object?> map, String key) {
   if (value is num) {
     return value.toDouble();
   }
-  throw AegonException(AegonErrorCode.internal, 'Expected double for $key');
+  throw AegonException(ErrorKind.internal, false, 'Expected double for $key');
 }
 
 bool _readBool(Map<Object?, Object?> map, String key) {
@@ -714,5 +850,5 @@ bool _readBool(Map<Object?, Object?> map, String key) {
   if (value is bool) {
     return value;
   }
-  throw AegonException(AegonErrorCode.internal, 'Expected bool for $key');
+  throw AegonException(ErrorKind.internal, false, 'Expected bool for $key');
 }

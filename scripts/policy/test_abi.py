@@ -42,13 +42,13 @@ class CAbi(PolicyTest):
 class Contracts(ContractsTest):
     def test_c_abi_types(self):
         self.tampered("c-abi-types", (
-            (policy.HEADER, "AEGON_ERR_CANCELLED     = -7", "AEGON_ERR_CANCELLED     = -8", "enum aegon_status_t"),
-            (policy.HEADER, "double prefill_ms;", "float prefill_ms;", "struct aegon_stats_t field prefill_ms"),
-            (policy.HEADER, "    uint64_t vtcm_bytes;\n", "", "struct aegon_stats_t"),
+            (policy.HEADER, "AEGON_ERR_CANCELLED       = 7", "AEGON_ERR_CANCELLED       = 8", "enum aegon_status"),
+            (policy.HEADER, "double      prefill_ms;", "float       prefill_ms;", "struct aegon_stats field prefill_ms"),
+            (policy.HEADER, "    uint64_t    vtcm_bytes;\n", "", "struct aegon_model_info"),
             (policy.HEADER, "uint32_t *out_max_context", "uint64_t *out_max_context", "aegon_model_max_context takes"),
             (policy.HEADER, "uint64_t aegon_trim_memory", "uint32_t aegon_trim_memory", "aegon_trim_memory returns"),
             (policy.HEADER, "AEGON_TRIM_LEVEL_BACKGROUND  40", "AEGON_TRIM_LEVEL_BACKGROUND  50", "TRIM_LEVEL_BACKGROUND"),
-            ("crates/aegon-abi/src/types.rs", "pub prefill_ms: f64", "pub prefill_ms: f32", "struct aegon_stats_t"),
+            ("crates/aegon-abi/src/types.rs", "pub prefill_ms: f64", "pub prefill_ms: f32", "struct aegon_result"),
         ))
 
     def test_aegon_format(self):

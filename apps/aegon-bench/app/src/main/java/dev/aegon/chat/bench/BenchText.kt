@@ -51,8 +51,8 @@ object BenchText {
     val said = error.message.orEmpty()
     val status = (error as? AegonNativeException)?.statusCode
     val message = when {
-      error is FileNotFoundException || status == AegonNative.STATUS_ERR_IO -> "The model could not be read"
-      error is OutOfMemoryError || status == AegonNative.STATUS_ERR_OOM ||
+      error is FileNotFoundException || status == AegonNative.STATUS_ERR_MODEL_INVALID -> "The model could not be read"
+      error is OutOfMemoryError || status == AegonNative.STATUS_ERR_OUT_OF_MEMORY ||
         said.contains("out of memory", ignoreCase = true) -> "Not enough memory for this model"
       said.contains("context full") || said.contains("context length exceeded") ->
         "This model has no room for the ${BenchPlan.NEEDED_TOKENS} tokens of the test"

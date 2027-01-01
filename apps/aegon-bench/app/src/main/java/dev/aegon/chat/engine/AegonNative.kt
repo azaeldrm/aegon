@@ -5,6 +5,21 @@ class AegonNativeException(
   message: String,
 ) : RuntimeException(message)
 
+data class NativeModelInfo(
+  val id: String,
+  val name: String,
+  val family: String,
+  val license: String,
+  val memoryBytes: Long,
+  val route: Int,
+  val maxContextLen: Int,
+  val vocabSize: Int,
+  val hasVision: Boolean,
+  val isMoe: Boolean,
+  val maxLoops: Int,
+  val vtcmBytes: Long,
+)
+
 data class NativeStats(
   val activeBackend: Int,
   val prefillTokens: Int,
@@ -12,6 +27,19 @@ data class NativeStats(
   val decodeTokens: Int,
   val decodeMs: Double,
   val vtcmBytes: Long,
+)
+
+data class NativeSpecStats(
+  val ngramRounds: Long,
+  val ngramDrafted: Long,
+  val ngramAccepted: Long,
+  val mtpRounds: Long,
+  val mtpDrafted: Long,
+  val mtpAccepted: Long,
+  val plainSteps: Long,
+  val draftMs: Double,
+  val verifyMs: Double,
+  val plainMs: Double,
 )
 
 data class NativeVisionStats(
@@ -41,19 +69,24 @@ object AegonNativeLoadState {
 }
 
 object AegonNative {
-  const val BACKEND_AUTO = 0
-  const val BACKEND_CPU = 1
-  const val BACKEND_HEXAGON = 2
-  const val BACKEND_VULKAN = 3
+  const val ROUTE_AUTO = 0
+  const val ROUTE_NPU = 1
+  const val ROUTE_GPU = 2
+  const val ROUTE_CPU = 3
 
   const val STATUS_OK = 0
-  const val STATUS_ERR_INVALID_ARG = -1
-  const val STATUS_ERR_IO = -2
-  const val STATUS_ERR_FORMAT = -3
-  const val STATUS_ERR_BACKEND = -4
-  const val STATUS_ERR_OOM = -5
-  const val STATUS_ERR_CONTEXT_FULL = -6
-  const val STATUS_ERR_CANCELLED = -7
+  const val STATUS_ERR_INVALID_USE = 1
+  const val STATUS_ERR_OUT_OF_MEMORY = 2
+  const val STATUS_ERR_MODEL_INVALID = 3
+  const val STATUS_ERR_HARDWARE_FAILED = 4
+  const val STATUS_ERR_NPU_BUSY = 5
+  const val STATUS_ERR_ENGINE_BUSY = 6
+  const val STATUS_ERR_CANCELLED = 7
+  const val STATUS_ERR_TIMEOUT = 8
+  const val STATUS_ERR_INPUT = 9
+  const val STATUS_ERR_INPUT_TOO_LONG = 10
+  const val STATUS_ERR_PERMISSION = 11
+  const val STATUS_ERR_INTERNAL = 12
 
   const val PACK_PROFILE_Q4 = 0
   const val PACK_PROFILE_Q3_M = 1
@@ -77,14 +110,24 @@ object AegonNative {
   }
 
   @JvmStatic
+  external fun nativeAbiVersion(): Int
+
+  @JvmStatic
+  external fun nativeStatusName(status: Int): String
+
+  @JvmStatic
   external fun nativeTrimMemory(level: Int): Long
 
   @JvmStatic
   external fun nativeGetLastError(): String
 
   @JvmStatic
-  external fun nativeCreateEngine(
-    backend: Int,
+  external fun nativeVerifyModel(modelPath: String): Int
+
+  @JvmStatic
+  external fun nativeLoad(
+    modelPath: String,
+    route: Int,
     numThreads: Int,
     dspLibDir: String?,
     vkCachePath: String?,
@@ -93,29 +136,44 @@ object AegonNative {
   ): Long
 
   @JvmStatic
-  external fun nativeDestroyEngine(enginePtr: Long)
+  external fun nativeUnload(enginePtr: Long)
 
   @JvmStatic
-  external fun nativeLoadModel(
+  external fun nativeGetModelInfo(enginePtr: Long): NativeModelInfo
+
+  @JvmStatic
+  external fun nativeGetRoute(enginePtr: Long): Int
+
+  @JvmStatic
+  external fun nativeIsYielded(enginePtr: Long): Boolean
+
+  @JvmStatic
+  external fun nativeYield(
     enginePtr: Long,
-    modelPath: String,
-  ): Long
+    timeoutMs: Int,
+  ): Int
 
   @JvmStatic
-  external fun nativeFreeModel(modelPtr: Long)
+  external fun nativeResume(enginePtr: Long): Int
 
   @JvmStatic
-  external fun nativeModelHasVision(modelPtr: Long): Boolean
+  external fun nativeCancel(
+    enginePtr: Long,
+    job: Long,
+  )
+
+  @JvmStatic
+  external fun nativeModelHasVision(enginePtr: Long): Boolean
 
   @JvmStatic
   external fun nativeModelMaxContext(
-    enginePtr: Long,
+    route: Int,
     modelPath: String,
   ): Int
 
   @JvmStatic
   external fun nativeCreateSession(
-    modelPtr: Long,
+    enginePtr: Long,
     maxContextLen: Int,
     temperature: Float,
     topP: Float,
@@ -160,7 +218,7 @@ object AegonNative {
 
   @JvmStatic
   external fun nativeTokenize(
-    modelPtr: Long,
+    enginePtr: Long,
     textUtf8: ByteArray,
     addBos: Boolean,
   ): IntArray
@@ -172,10 +230,21 @@ object AegonNative {
   )
 
   @JvmStatic
+  external fun nativePrefillMultimodal(
+    sessionPtr: Long,
+    promptUtf8: ByteArray,
+    imagesRgb: Array<ByteArray>,
+    widths: IntArray,
+    heights: IntArray,
+    maxTokensPerImage: IntArray,
+  )
+
+  @JvmStatic
   external fun nativeDecodeStep(sessionPtr: Long): Int
 
   @JvmStatic
   external fun nativeGenerate(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     maxNewTokens: Int,
@@ -184,6 +253,7 @@ object AegonNative {
 
   @JvmStatic
   external fun nativeGenerateMultimodal(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     imagesRgb: Array<ByteArray>,
@@ -195,10 +265,10 @@ object AegonNative {
   ): Boolean
 
   @JvmStatic
-  external fun nativeCancelGeneration(sessionPtr: Long)
+  external fun nativeGetStats(sessionPtr: Long): NativeStats
 
   @JvmStatic
-  external fun nativeGetStats(sessionPtr: Long): NativeStats
+  external fun nativeGetSpecStats(sessionPtr: Long): NativeSpecStats
 
   @JvmStatic
   external fun nativeGetVisionStats(sessionPtr: Long): NativeVisionStats

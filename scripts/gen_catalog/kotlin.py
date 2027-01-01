@@ -68,7 +68,7 @@ public data class AegonModelSpec(
     public val hasVision: Boolean,
     /** Whether the model is a mixture of experts streamed from storage. */
     public val isMoE: Boolean,
-    /** Whether the model is too large for the Hexagon NPU and needs [Backend.VULKAN]. */
+    /** Whether the model is too large for the Hexagon NPU and needs [Route.GPU]. */
     public val vulkanOnly: Boolean,
     /** Whether the model supports a configurable loop count. */
     public val supportsLoops: Boolean,

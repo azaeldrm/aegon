@@ -112,7 +112,7 @@ class DraftModelAttachmentTest {
       sessionPtr = 202L,
       modelFile = aegonFile,
       speculative = true,
-      attacher = { _, _ -> AegonNative.STATUS_ERR_FORMAT },
+      attacher = { _, _ -> AegonNative.STATUS_ERR_MODEL_INVALID },
       lastErrorProvider = { "dimension mismatch" },
       warnLog = { warnings += it },
     )

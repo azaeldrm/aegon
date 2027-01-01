@@ -7,7 +7,7 @@ public object AegonPacker {
     /**
      * Synchronously packs [inputPath] into [outputPath] (run off the main thread).
      * @param visionGgufPath Optional vision encoder `.gguf` to embed, or `null` for text-only.
-     * @throws AegonCancelledException if cancelled via [onProgress], or [AegonException] on errors.
+     * @throws AegonException with [ErrorKind.CANCELLED] if cancelled via [onProgress], or on other errors.
      */
     @JvmStatic
     @JvmOverloads

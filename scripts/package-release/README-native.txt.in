@@ -56,7 +56,7 @@ Hexagon DSP Skeletons (dsp/libaegon_dsp_skel.so, dsp/libaegon_dsp_skel_v68.so)
     readable app directory (such as context.filesDir/dsp), or push them via adb
     to a readable directory on the device for CLI binaries.
   - Pass that directory path in aegon_engine_opts_t.dsp_lib_dir when calling
-    aegon_engine_create().
+    aegon_load().
 
 Device FastRPC Runtime (libcdsprpc.so) — Never Bundled
 ------------------------------------------------------

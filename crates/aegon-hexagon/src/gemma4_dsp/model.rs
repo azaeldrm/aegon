@@ -494,7 +494,7 @@ impl Gemma4HexagonModel {
 
         let mut load_guard = crate::fastrpc::LoadGuard::new(Arc::clone(&rpc), dsp_handle);
 
-        let init_out = rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024)?;
+        let init_out = rpc.dsp_init_with_udma_watched(dsp_handle, 4, 8 * 1024 * 1024)?;
         let stripe_on = hvx_stripe_enabled(init_out[1]);
         let hmx_on = hmx_init_ok(init_out[5]);
         let dsp_lease = DspResourceLease::new(4, 8 * 1024 * 1024, stripe_on, hmx_on, true);
@@ -1299,12 +1299,22 @@ impl Gemma4HexagonModel {
 
     #[inline]
     pub fn ensure_dsp_active(&self) -> Result<(), String> {
-        self.dsp_lease.ensure_active(&self.rpc, self.dsp_handle)
+        self.dsp_lease.ensure_active_watched(&self.rpc, self.dsp_handle)
     }
 
     #[inline]
     pub fn yield_dsp(&self) {
         self.dsp_lease.yield_resources(&self.rpc, self.dsp_handle);
+    }
+
+    #[inline]
+    pub fn force_yield_dsp(&self) {
+        self.dsp_lease.force_yield_resources(&self.rpc, self.dsp_handle);
+    }
+
+    #[inline]
+    pub fn is_dsp_dropped(&self) -> bool {
+        self.dsp_lease.is_dropped()
     }
 }
 

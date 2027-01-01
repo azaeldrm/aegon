@@ -10,6 +10,7 @@ from pathlib import Path
 from policy.abi import check_c_abi, check_c_abi_types, check_format
 from policy.bindings import check_binding_mirrors, check_jni, check_native_build, check_packaging
 from policy.comments import check_comments
+from policy.contract import check_shared_contract
 from policy.dsp import check_dsp_abi, check_dsp_packaging, check_engine_rules
 from policy.hygiene import (
     check_agent_files,
@@ -61,6 +62,7 @@ DESCRIPTIONS: dict[str, str] = {
 
 CONTRACTS: tuple[tuple[str, Callable[[Source], list[str]], str], ...] = (
     ("c-abi-types", check_c_abi_types, "Enums, structs, signatures and trim levels in aegon.h equal those in Rust."),
+    ("shared-contract", check_shared_contract, "C header and Kotlin SDK match the Shared Engine Contract (Draft 6) verbatim."),
     ("binding-mirrors", check_binding_mirrors, "Kotlin, Expo, TypeScript and Flutter repeat the enum values and contracts of aegon.h exactly."),
     ("jni", check_jni, "JNI lookups match Kotlin and the R8 keep rules, and use no Modified UTF-8 or critical calls."),
     ("dsp-abi", check_dsp_abi, "Constants, struct sizes and method numbers shared by Rust and dsp/ are equal."),

@@ -16,7 +16,263 @@ String _nextRequestId(String prefix) {
   return '${prefix}_${_isolateTag}_$_requestSeq';
 }
 
-/// Entry point for creating engines, downloading models, and packing `.aegon` archives.
+StreamSubscription<AegonLogEvent>? _logSub;
+
+/// Loaded Aegon inference engine implementing the shared engine contract.
+final class Aegon {
+  Aegon._(this._platform, this._id, this._route, this.model) {
+    _hardwareSub = _platform.hardwareEvents.listen((
+      AegonHardwareEventPayload payload,
+    ) {
+      if (payload.engineId != _id || _closed) {
+        return;
+      }
+      final HardwareEvent event = payload.event;
+      if (event.type == HardwareEventType.npuDropped ||
+          event.type == HardwareEventType.resumed) {
+        _route = event.route;
+      }
+      final HardwareListener? listener = hardwareListener;
+      if (listener != null) {
+        try {
+          listener(event);
+        } on Object catch (_) {}
+      }
+    });
+  }
+
+  /// Sentinel job ID referring to the currently running job.
+  static const int currentJob = aegonCurrentJob;
+
+  final AegonPlatform _platform;
+  final String _id;
+  final Set<AegonSession> _sessions = <AegonSession>{};
+  late final StreamSubscription<AegonHardwareEventPayload> _hardwareSub;
+  Route _route;
+  bool _closed = false;
+  Future<void>? _closeFuture;
+
+  /// Metadata describing the loaded model.
+  final ModelInfo model;
+
+  /// Optional listener notified of ordered hardware state transitions.
+  HardwareListener? hardwareListener;
+
+  /// Route the next job will try first.
+  Route get route => _route;
+
+  /// Returns `true` once [close] has been called.
+  bool get isClosed => _closed;
+
+  /// Loads a model from [modelPath] using [options].
+  static Future<Aegon> load(String modelPath, [AegonOptions? options]) async {
+    if (modelPath.trim().isEmpty) {
+      throw ArgumentError.value(modelPath, 'modelPath', 'must not be blank');
+    }
+    final AegonPlatform platform = AegonPlatform.instance;
+    final AegonOptions resolved = options ?? AegonOptions();
+    final AegonLoadResult result = await platform.load(modelPath, resolved);
+    return Aegon._(platform, result.engineId, result.route, result.model);
+  }
+
+  /// Validates [modelPath] without loading weights.
+  static Future<void> verifyModel(String modelPath) {
+    if (modelPath.trim().isEmpty) {
+      throw ArgumentError.value(modelPath, 'modelPath', 'must not be blank');
+    }
+    return AegonPlatform.instance.verifyModel(modelPath);
+  }
+
+  /// Returns whether [route] is supported on this device.
+  static Future<bool> isSupported(Route route) =>
+      AegonPlatform.instance.isSupported(route);
+
+  /// Sets the process-wide diagnostic logger, or `null` to restore logcat output.
+  static Future<void> setLogger(LogListener? listener) async {
+    await _logSub?.cancel();
+    _logSub = null;
+    final AegonPlatform platform = AegonPlatform.instance;
+    if (listener == null) {
+      await platform.setLogger(false);
+      return;
+    }
+    _logSub = platform.logEvents.listen((AegonLogEvent event) {
+      try {
+        listener(event.level, event.message);
+      } on Object catch (_) {}
+    });
+    await platform.setLogger(true);
+  }
+
+  /// Reclaims memory across active sessions according to [level].
+  static Future<int> trimMemory(AegonTrimLevel level) =>
+      AegonPlatform.instance.trimMemory(level);
+
+  /// Queries the maximum loadable context length in tokens for [modelPath] on [route].
+  static Future<int> modelMaxContext(Route route, String modelPath) {
+    if (modelPath.trim().isEmpty) {
+      throw ArgumentError.value(modelPath, 'modelPath', 'must not be blank');
+    }
+    return AegonPlatform.instance.modelMaxContext(route, modelPath);
+  }
+
+  void _requireOpen() {
+    if (_closed) {
+      throw const AegonException(ErrorKind.invalidUse, false, 'Aegon is closed');
+    }
+  }
+
+  /// Queries the live next-job route from the native engine.
+  Future<Route> refreshRoute() async {
+    _requireOpen();
+    final Route current = await _platform.getRoute(_id);
+    _route = current;
+    return current;
+  }
+
+  /// Runs a standalone generation job; overlapping calls fail with [ErrorKind.engineBusy].
+  Future<GenerateResult> generate(
+    String prompt, {
+    GenerateOptions? options,
+    GenerateListener? listener,
+  }) async {
+    _requireOpen();
+    final GenerateOptions resolved = options ?? GenerateOptions();
+    final String requestId = _nextRequestId('req');
+    bool stoppedByListener = false;
+    StreamSubscription<AegonTokenEvent>? tokenSub;
+    if (listener != null) {
+      tokenSub = _platform.tokenEvents.listen((AegonTokenEvent event) {
+        if (event.requestId != requestId || stoppedByListener) {
+          return;
+        }
+        bool keepGoing;
+        try {
+          keepGoing = listener(event.tokenId, event.text);
+        } on Object catch (_) {
+          keepGoing = false;
+        }
+        if (!keepGoing) {
+          stoppedByListener = true;
+          unawaited(_platform.stopGeneration(requestId));
+        }
+      });
+    }
+    try {
+      final GenerateResult result = await _platform.generate(
+        _id,
+        requestId,
+        prompt,
+        resolved,
+      );
+      _route = result.route;
+      if (stoppedByListener && !result.stopped) {
+        return GenerateResult(
+          job: result.job,
+          route: result.route,
+          fellBack: result.fellBack,
+          fallbackReason: result.fallbackReason,
+          hardwareWaitMs: result.hardwareWaitMs,
+          firstOutputMs: result.firstOutputMs,
+          totalMs: result.totalMs,
+          stopped: true,
+          prefillTokens: result.prefillTokens,
+          prefillMs: result.prefillMs,
+          decodeTokens: result.decodeTokens,
+          decodeMs: result.decodeMs,
+          vtcmBytes: result.vtcmBytes,
+          text: result.text,
+        );
+      }
+      return result;
+    } finally {
+      await tokenSub?.cancel();
+    }
+  }
+
+  /// Cancels the running job matching [job], or the current job when [job] is 0.
+  Future<void> cancel({int job = currentJob}) {
+    if (_closed) {
+      return Future<void>.value();
+    }
+    return _platform.cancel(_id, job: job);
+  }
+
+  /// Pauses at the next safe point and releases NPU/GPU.
+  Future<bool> yieldHardware({int timeoutMs = 1000}) {
+    _requireOpen();
+    if (timeoutMs < 0) {
+      throw ArgumentError.value(timeoutMs, 'timeoutMs', 'must be >= 0');
+    }
+    return _platform.yieldHardware(_id, timeoutMs: timeoutMs);
+  }
+
+  /// Clears any active hardware yield request and resumes paused work.
+  Future<void> resumeHardware() {
+    _requireOpen();
+    return _platform.resumeHardware(_id);
+  }
+
+  /// Returns whether a hardware yield request is currently active.
+  Future<bool> get isHardwareYielded {
+    if (_closed) {
+      return Future<bool>.value(false);
+    }
+    return _platform.isHardwareYielded(_id);
+  }
+
+  /// Returns `true` if the loaded model embeds a vision encoder.
+  Future<bool> hasVision() {
+    _requireOpen();
+    return _platform.modelHasVision(_id);
+  }
+
+  /// Tokenizes [text] into vocabulary token IDs.
+  Future<Int32List> tokenize(String text, {bool addBos = true}) {
+    _requireOpen();
+    return _platform.tokenize(_id, text, addBos: addBos);
+  }
+
+  /// Creates a multi-turn stateful session attached to this engine.
+  Future<AegonSession> createSession([AegonSessionOptions? options]) async {
+    _requireOpen();
+    final AegonSessionOptions resolved = options ?? AegonSessionOptions();
+    final String sessionId = await _platform.createSession(_id, resolved);
+    if (_closed) {
+      await _platform.closeSession(sessionId);
+      throw const AegonException(ErrorKind.invalidUse, false, 'Aegon is closed');
+    }
+    final AegonSession session = AegonSession._(
+      _platform,
+      sessionId,
+      resolved,
+      this,
+    );
+    _sessions.add(session);
+    return session;
+  }
+
+  /// Cancels active work, frees sessions, and releases native resources; idempotent.
+  Future<void> close() {
+    final Future<void>? existing = _closeFuture;
+    if (existing != null) {
+      return existing;
+    }
+    _closed = true;
+    hardwareListener = null;
+    for (final AegonSession session in _sessions.toList()) {
+      session._markClosedByParent();
+    }
+    _sessions.clear();
+    final Future<void> future = _hardwareSub.cancel().then(
+      (void _) => _platform.close(_id),
+    );
+    _closeFuture = future;
+    return future;
+  }
+}
+
+/// Helper entry points for model recommendations, downloads, and packing.
 abstract final class AegonFlutter {
   /// Returns the strongest published model recommended for this device.
   static Future<AegonModelSpec> recommendedModel() =>
@@ -72,14 +328,6 @@ abstract final class AegonFlutter {
       spec,
       modelDir: modelDir,
     );
-  }
-
-  /// Creates an [AegonEngine] configured with [options].
-  static Future<AegonEngine> createEngine([AegonEngineOptions? options]) async {
-    final AegonPlatform platform = AegonPlatform.instance;
-    final AegonEngineOptions resolved = options ?? AegonEngineOptions();
-    final String engineId = await platform.createEngine(resolved);
-    return AegonEngine._(platform, engineId, resolved);
   }
 
   /// Packs a `.gguf` file or safetensors directory into an `.aegon` archive.
@@ -286,187 +534,29 @@ final class AegonDownloadTask {
   }
 }
 
-/// Handle to a native Aegon inference engine.
-final class AegonEngine {
-  AegonEngine._(this._platform, this._id, this.options);
-
-  final AegonPlatform _platform;
-  final String _id;
-  final Set<AegonModel> _models = <AegonModel>{};
-  bool _closed = false;
-  Future<void>? _closeFuture;
-
-  /// Immutable options used to create this engine.
-  final AegonEngineOptions options;
-
-  /// Returns `true` once [close] has been called.
-  bool get isClosed => _closed;
-
-  void _requireOpen() {
-    if (_closed) {
-      throw StateError('AegonEngine is closed');
-    }
-  }
-
-  /// Reclaims memory across active sessions according to [level]; returns bytes released.
-  static Future<int> trimMemory(AegonTrimLevel level) =>
-      AegonPlatform.instance.trimMemory(level);
-
-  /// Queries the max loadable context length in tokens for [modelPath].
-  Future<int> modelMaxContext(String modelPath) {
-    _requireOpen();
-    if (modelPath.trim().isEmpty) {
-      throw ArgumentError.value(modelPath, 'modelPath', 'must not be blank');
-    }
-    return _platform.modelMaxContext(_id, modelPath);
-  }
-
-  /// Sets active MoE experts per token for subsequently loaded models (`0` = default).
-  Future<void> setMoeTopK(int topK) {
-    _requireOpen();
-    if (topK < 0) {
-      throw ArgumentError.value(topK, 'topK', 'must be >= 0');
-    }
-    return _platform.setMoeTopK(_id, topK);
-  }
-
-  /// Loads a `.aegon` or `.gguf` model from [path].
-  Future<AegonModel> loadModel(String path) async {
-    _requireOpen();
-    if (path.trim().isEmpty) {
-      throw ArgumentError.value(path, 'path', 'must not be blank');
-    }
-    final String modelId = await _platform.loadModel(_id, path);
-    if (_closed) {
-      await _platform.closeModel(modelId);
-      throw StateError('AegonEngine is closed');
-    }
-    final AegonModel model = AegonModel._(_platform, modelId, path, this);
-    _models.add(model);
-    return model;
-  }
-
-  /// Closes this engine and any child models and sessions; idempotent.
-  Future<void> close() {
-    final Future<void>? existing = _closeFuture;
-    if (existing != null) {
-      return existing;
-    }
-    _closed = true;
-    for (final AegonModel model in _models.toList()) {
-      model._markClosedByParent();
-    }
-    _models.clear();
-    final Future<void> future = _platform.closeEngine(_id);
-    _closeFuture = future;
-    return future;
-  }
-}
-
-/// Handle to a loaded model owned by an [AegonEngine].
-final class AegonModel {
-  AegonModel._(this._platform, this._id, this.path, this._engine);
-
-  final AegonPlatform _platform;
-  final String _id;
-  final AegonEngine _engine;
-  final Set<AegonSession> _sessions = <AegonSession>{};
-  bool _closed = false;
-  Future<void>? _closeFuture;
-
-  /// Filesystem path from which this model was loaded.
-  final String path;
-
-  /// Returns `true` if this model or its parent engine has been closed.
-  bool get isClosed => _closed || _engine.isClosed;
-
-  void _requireOpen() {
-    if (isClosed) {
-      throw StateError('AegonModel is closed');
-    }
-  }
-
-  void _markClosedByParent() {
-    _closed = true;
-    for (final AegonSession session in _sessions.toList()) {
-      session._markClosedByParent();
-    }
-    _sessions.clear();
-  }
-
-  /// Returns `true` if this model embeds a vision encoder.
-  Future<bool> hasVision() {
-    _requireOpen();
-    return _platform.modelHasVision(_id);
-  }
-
-  /// Tokenizes [text] into vocabulary token IDs.
-  Future<Int32List> tokenize(String text, {bool addBos = true}) {
-    _requireOpen();
-    return _platform.tokenize(_id, text, addBos: addBos);
-  }
-
-  /// Creates an [AegonSession] with its own KV cache and sampler.
-  Future<AegonSession> createSession([AegonSessionOptions? options]) async {
-    _requireOpen();
-    final AegonSessionOptions resolved = options ?? AegonSessionOptions();
-    final String sessionId = await _platform.createSession(_id, resolved);
-    if (isClosed) {
-      await _platform.closeSession(sessionId);
-      throw StateError('AegonModel is closed');
-    }
-    final AegonSession session = AegonSession._(
-      _platform,
-      sessionId,
-      resolved,
-      this,
-    );
-    _sessions.add(session);
-    return session;
-  }
-
-  /// Closes this model and its sessions; idempotent.
-  Future<void> close() {
-    final Future<void>? existing = _closeFuture;
-    if (existing != null) {
-      return existing;
-    }
-    if (isClosed) {
-      final Future<void> done = Future<void>.value();
-      _closeFuture = done;
-      return done;
-    }
-    _closed = true;
-    _engine._models.remove(this);
-    for (final AegonSession session in _sessions.toList()) {
-      session._markClosedByParent();
-    }
-    _sessions.clear();
-    final Future<void> future = _platform.closeModel(_id);
-    _closeFuture = future;
-    return future;
-  }
-}
-
-/// Handle to a stateful inference session owned by an [AegonModel].
+/// Multi-turn stateful inference session attached to an [Aegon] instance.
 final class AegonSession {
-  AegonSession._(this._platform, this._id, this.options, this._model);
+  AegonSession._(this._platform, this._id, this.options, this.engine);
 
   final AegonPlatform _platform;
   final String _id;
-  final AegonModel _model;
+  final Aegon engine;
   bool _closed = false;
   Future<void>? _closeFuture;
 
   /// Immutable options used to create this session.
   final AegonSessionOptions options;
 
-  /// Returns `true` if this session or a parent handle has been closed.
-  bool get isClosed => _closed || _model.isClosed;
+  /// Returns `true` if this session or its parent engine has been closed.
+  bool get isClosed => _closed || engine.isClosed;
 
   void _requireOpen() {
     if (isClosed) {
-      throw StateError('AegonSession is closed');
+      throw const AegonException(
+        ErrorKind.invalidUse,
+        false,
+        'AegonSession is closed',
+      );
     }
   }
 
@@ -486,31 +576,14 @@ final class AegonSession {
     return _platform.sessionMaxContext(_id);
   }
 
-  /// Replaces the session sampler without resetting the KV cache or position.
+  /// Replaces the session sampler without resetting the KV cache.
   Future<void> setSampling({
     required double temperature,
     double topP = 0.95,
-    int topK = 40,
+    int topK = 64,
     int seed = 0,
   }) {
     _requireOpen();
-    if (!temperature.isFinite || temperature < 0.0) {
-      throw ArgumentError.value(
-        temperature,
-        'temperature',
-        'must be finite and >= 0.0',
-      );
-    }
-    if (!topP.isFinite || topP < 0.0 || topP > 1.0) {
-      throw ArgumentError.value(
-        topP,
-        'topP',
-        'must be finite and in [0.0, 1.0]',
-      );
-    }
-    if (topK < 0) {
-      throw ArgumentError.value(topK, 'topK', 'must be >= 0');
-    }
     return _platform.setSampling(
       _id,
       temperature: temperature,
@@ -560,124 +633,66 @@ final class AegonSession {
     return _platform.decodeStep(_id);
   }
 
-  /// Streams generated tokens for [prompt]; native work starts when listened.
-  Stream<AegonTokenEvent> generate(String prompt, {int maxNewTokens = 256}) {
+  /// Runs a generation turn on this session.
+  Future<GenerateResult> generate(
+    String prompt, {
+    GenerateOptions? options,
+    GenerateListener? listener,
+  }) async {
     _requireOpen();
-    if (maxNewTokens < 0) {
-      throw ArgumentError.value(maxNewTokens, 'maxNewTokens', 'must be >= 0');
-    }
-    return _streamGeneration(
-      (String requestId) => _platform.generate(
-        _id,
-        requestId,
-        prompt,
-        maxNewTokens: maxNewTokens,
-      ),
-    );
-  }
-
-  /// Streams generated tokens for multimodal [prompt] and [images] on listen.
-  Stream<AegonTokenEvent> generateMultimodal(
-    String prompt,
-    List<AegonImage> images, {
-    int maxNewTokens = 256,
-  }) {
-    _requireOpen();
-    if (maxNewTokens < 0) {
-      throw ArgumentError.value(maxNewTokens, 'maxNewTokens', 'must be >= 0');
-    }
-    final List<AegonImage> snapshot = List<AegonImage>.unmodifiable(images);
-    return _streamGeneration(
-      (String requestId) => _platform.generateMultimodal(
-        _id,
-        requestId,
-        prompt,
-        snapshot,
-        maxNewTokens: maxNewTokens,
-      ),
-    );
-  }
-
-  Stream<AegonTokenEvent> _streamGeneration(
-    Future<AegonGenerationResult> Function(String requestId) invoke,
-  ) {
-    final String requestId = _nextRequestId('req');
+    final GenerateOptions resolved = options ?? GenerateOptions();
+    final String requestId = _nextRequestId('sreq');
+    bool stoppedByListener = false;
     StreamSubscription<AegonTokenEvent>? tokenSub;
-    bool started = false;
-    bool completed = false;
-    bool cancelled = false;
-    late final StreamController<AegonTokenEvent> controller;
-
-    controller = StreamController<AegonTokenEvent>(
-      onListen: () {
-        if (isClosed) {
-          completed = true;
-          controller.addError(StateError('AegonSession is closed'));
-          unawaited(controller.close());
+    if (listener != null) {
+      tokenSub = _platform.tokenEvents.listen((AegonTokenEvent event) {
+        if (event.requestId != requestId || stoppedByListener) {
           return;
         }
-        started = true;
-        tokenSub = _platform.tokenEvents.listen((AegonTokenEvent event) {
-          if (event.requestId == requestId &&
-              event.sessionId == _id &&
-              !cancelled &&
-              !controller.isClosed) {
-            controller.add(event);
-          }
-        });
-        Future<AegonGenerationResult>.sync(() => invoke(requestId)).then(
-          (AegonGenerationResult _) {
-            completed = true;
-            final StreamSubscription<AegonTokenEvent>? sub = tokenSub;
-            tokenSub = null;
-            if (sub != null) {
-              unawaited(sub.cancel());
-            }
-            if (!controller.isClosed) {
-              unawaited(controller.close());
-            }
-          },
-          onError: (Object error, StackTrace stackTrace) {
-            completed = true;
-            final StreamSubscription<AegonTokenEvent>? sub = tokenSub;
-            tokenSub = null;
-            if (sub != null) {
-              unawaited(sub.cancel());
-            }
-            if (!cancelled && !controller.isClosed) {
-              controller.addError(error, stackTrace);
-            }
-            if (!controller.isClosed) {
-              unawaited(controller.close());
-            }
-          },
+        bool keepGoing;
+        try {
+          keepGoing = listener(event.tokenId, event.text);
+        } on Object catch (_) {
+          keepGoing = false;
+        }
+        if (!keepGoing) {
+          stoppedByListener = true;
+          unawaited(_platform.stopGeneration(requestId));
+        }
+      });
+    }
+    try {
+      final GenerateResult result = await _platform.sessionGenerate(
+        _id,
+        requestId,
+        prompt,
+        resolved,
+      );
+      if (stoppedByListener && !result.stopped) {
+        return GenerateResult(
+          job: result.job,
+          route: result.route,
+          fellBack: result.fellBack,
+          fallbackReason: result.fallbackReason,
+          hardwareWaitMs: result.hardwareWaitMs,
+          firstOutputMs: result.firstOutputMs,
+          totalMs: result.totalMs,
+          stopped: true,
+          prefillTokens: result.prefillTokens,
+          prefillMs: result.prefillMs,
+          decodeTokens: result.decodeTokens,
+          decodeMs: result.decodeMs,
+          vtcmBytes: result.vtcmBytes,
+          text: result.text,
         );
-      },
-      onCancel: () async {
-        cancelled = true;
-        final StreamSubscription<AegonTokenEvent>? sub = tokenSub;
-        tokenSub = null;
-        if (sub != null) {
-          unawaited(sub.cancel());
-        }
-        if (started && !completed && !isClosed) {
-          try {
-            await _platform.cancelGeneration(_id, requestId: requestId);
-          } on Object catch (_) {}
-        }
-      },
-    );
-
-    return controller.stream;
+      }
+      return result;
+    } finally {
+      await tokenSub?.cancel();
+    }
   }
 
-  /// Cancels an active generation on this session (or a specific [requestId]).
-  Future<bool> cancelGeneration({String? requestId}) {
-    _requireOpen();
-    return _platform.cancelGeneration(_id, requestId: requestId);
-  }
-
-  /// Returns cumulative prefill, decode, backend, and VTCM statistics.
+  /// Returns cumulative prefill, decode, route, and VTCM statistics.
   Future<AegonStats> getStats() {
     _requireOpen();
     return _platform.getStats(_id);
@@ -695,7 +710,7 @@ final class AegonSession {
     return _platform.getVisionStats(_id);
   }
 
-  /// Cancels active work and closes this session; idempotent.
+  /// Closes this session; idempotent.
   Future<void> close() {
     final Future<void>? existing = _closeFuture;
     if (existing != null) {
@@ -707,7 +722,7 @@ final class AegonSession {
       return done;
     }
     _closed = true;
-    _model._sessions.remove(this);
+    engine._sessions.remove(this);
     final Future<void> future = _platform.closeSession(_id);
     _closeFuture = future;
     return future;

@@ -32,7 +32,7 @@ internal object ImageDecoder {
         val trimmed = pathOrUri.trim()
         if (trimmed.isEmpty()) {
             throw ImageDecodeException(
-                AegonContract.ERROR_INVALID_ARG,
+                AegonContract.ERROR_INVALID_USE,
                 "Image path/URI must be non-empty",
             )
         }
@@ -55,10 +55,10 @@ internal object ImageDecoder {
                 BitmapFactory.decodeStream(stream, null, bounds)
             }
         } catch (e: FileNotFoundException) {
-            throw ImageDecodeException(AegonContract.ERROR_IO, "Image not found: $trimmed", e)
+            throw ImageDecodeException(AegonContract.ERROR_INPUT, "Image not found: $trimmed", e)
         } catch (e: IOException) {
             throw ImageDecodeException(
-                AegonContract.ERROR_IO,
+                AegonContract.ERROR_INPUT,
                 "Failed to read image '$trimmed': ${e.message}",
                 e,
             )
@@ -66,7 +66,7 @@ internal object ImageDecoder {
 
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             throw ImageDecodeException(
-                AegonContract.ERROR_FORMAT,
+                AegonContract.ERROR_INPUT,
                 "Unsupported or unreadable image format: $trimmed",
             )
         }
@@ -81,21 +81,21 @@ internal object ImageDecoder {
                 BitmapFactory.decodeStream(stream, null, decodeOpts)
             }
         } catch (e: FileNotFoundException) {
-            throw ImageDecodeException(AegonContract.ERROR_IO, "Image not found: $trimmed", e)
+            throw ImageDecodeException(AegonContract.ERROR_INPUT, "Image not found: $trimmed", e)
         } catch (e: IOException) {
             throw ImageDecodeException(
-                AegonContract.ERROR_IO,
+                AegonContract.ERROR_INPUT,
                 "Failed to decode image '$trimmed': ${e.message}",
                 e,
             )
         } catch (e: OutOfMemoryError) {
             throw ImageDecodeException(
-                AegonContract.ERROR_OOM,
+                AegonContract.ERROR_OUT_OF_MEMORY,
                 "Out of memory decoding image: $trimmed",
                 e,
             )
         } ?: throw ImageDecodeException(
-            AegonContract.ERROR_FORMAT,
+            AegonContract.ERROR_INPUT,
             "Failed to decode bitmap for image: $trimmed",
         )
 
@@ -112,7 +112,7 @@ internal object ImageDecoder {
             )
         } catch (e: OutOfMemoryError) {
             throw ImageDecodeException(
-                AegonContract.ERROR_OOM,
+                AegonContract.ERROR_OUT_OF_MEMORY,
                 "Out of memory converting image to RGB: $trimmed",
                 e,
             )
@@ -178,7 +178,7 @@ internal object ImageDecoder {
         val localPath = normalizeLocalPath(pathOrUri)
         val file = File(localPath)
         if (!file.isFile) {
-            throw ImageDecodeException(AegonContract.ERROR_IO, "Image file not found: $localPath")
+            throw ImageDecodeException(AegonContract.ERROR_INPUT, "Image file not found: $localPath")
         }
         return { FileInputStream(file) }
     }

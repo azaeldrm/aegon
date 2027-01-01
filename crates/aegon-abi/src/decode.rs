@@ -2,11 +2,19 @@ use super::*;
 use aegon_hexagon::dflash_dsp::{DFLASH_MAX_INGEST, DFlashHexagonDrafter};
 
 #[inline]
-fn backend_err_status(e: &str) -> AegonStatus {
+pub(super) fn backend_err_status(e: &str) -> AegonStatus {
     if e.contains("context full") || e.contains("context length exceeded") {
-        AegonStatus::ErrContextFull
+        AegonStatus::ErrInputTooLong
+    } else if e.contains("out of memory") || e.contains("OOM") {
+        AegonStatus::ErrOutOfMemory
     } else {
-        AegonStatus::ErrBackend
+        match classify_npu_error(e) {
+            NpuAcquireErrorKind::Busy => AegonStatus::ErrNpuBusy,
+            NpuAcquireErrorKind::Timeout => AegonStatus::ErrTimeout,
+            NpuAcquireErrorKind::Broken
+            | NpuAcquireErrorKind::NotSupported
+            | NpuAcquireErrorKind::Internal => AegonStatus::ErrHardwareFailed,
+        }
     }
 }
 
@@ -224,7 +232,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
     ) && let Err(e) = pause_aux_drafter_for_session(s)
     {
         set_last_error(format!("DFlash NPU prefill step-link pause failed: {e}"));
-        return AegonStatus::ErrBackend;
+        return AegonStatus::ErrHardwareFailed;
     }
     s.inner.wait_prewarm_if_pending();
     let t0 = Instant::now();
@@ -233,13 +241,13 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
         && let Err(e) = flush_dspark_cpu_aux(s)
     {
         set_last_error(format!("DSpark CPU prefill pending flush failed: {e}"));
-        return AegonStatus::ErrBackend;
+        return AegonStatus::ErrHardwareFailed;
     }
     if dspark_active && count > 0 && !s.dflash_npu_aux_buf.is_empty()
         && let Err(e) = flush_dflash_npu_aux(s)
     {
         set_last_error(format!("DFlash NPU prefill pending flush failed: {e}"));
-        return AegonStatus::ErrBackend;
+        return AegonStatus::ErrHardwareFailed;
     }
     let result = match s.mtp_drafter.as_mut() {
         Some(MtpSessionDrafter::DSpark(d)) if dspark_active => {
@@ -258,7 +266,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
         Some(MtpSessionDrafter::DSparkGpu(d)) if dspark_active => {
             if let Err(e) = d.flush_pending_aux() {
                 set_last_error(format!("DSpark GPU prefill pending flush failed: {e}"));
-                return AegonStatus::ErrBackend;
+                return AegonStatus::ErrHardwareFailed;
             }
             let r = match spans {
                 [] => Ok(()),
@@ -301,7 +309,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
         Some(MtpSessionDrafter::DFlashGpu(d)) if dspark_active => {
             if let Err(e) = d.flush_pending_aux() {
                 set_last_error(format!("DFlash GPU prefill pending flush failed: {e}"));
-                return AegonStatus::ErrBackend;
+                return AegonStatus::ErrHardwareFailed;
             }
             let r = match spans {
                 [] => Ok(()),
@@ -389,7 +397,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
             if prev_pos > 0 && !s.qwen_pending_tokens.is_empty() {
                 if let Err(e) = flush_qwen_pending(s) {
                     set_last_error(format!("MTP prefill pending flush failed: {e}"));
-                    return AegonStatus::ErrBackend;
+                    return AegonStatus::ErrHardwareFailed;
                 }
             } else if prev_pos == 0 {
                 s.qwen_pending_tokens.clear();
@@ -600,7 +608,7 @@ pub(super) fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> Ae
             };
             if let Err(e) = sync_res {
                 set_last_error(format!("MTP prefill sync failed: {e}"));
-                return AegonStatus::ErrBackend;
+                return AegonStatus::ErrHardwareFailed;
             }
         }
     }
@@ -636,7 +644,7 @@ pub(super) fn decode_step_inner(
         Some(t) => t,
         None => {
             set_last_error("aegon_decode_step called before prefill");
-            return AegonStatus::ErrInvalidArg;
+            return AegonStatus::ErrInvalidUse;
         }
     };
 
@@ -682,7 +690,7 @@ pub(super) fn decode_step_inner(
         ) && let Err(e) = pause_aux_drafter_for_session(s)
         {
             set_last_error(format!("DFlash NPU step-link pause failed: {e}"));
-            return AegonStatus::ErrBackend;
+            return AegonStatus::ErrHardwareFailed;
         }
         let mtp_active = s.mtp_drafter.is_some()
             && (!s.dspark_paused_for_session
@@ -708,7 +716,7 @@ pub(super) fn decode_step_inner(
                 && let Err(e) = pause_aux_drafter_for_session(s)
             {
                 set_last_error(format!("NPU drafter pause step-link failed: {e}"));
-                return AegonStatus::ErrBackend;
+                return AegonStatus::ErrHardwareFailed;
             }
             if plan.k > 0 {
                 let mut flush_ms = 0.0;
@@ -721,7 +729,7 @@ pub(super) fn decode_step_inner(
                         }
                         Err(e) => {
                             set_last_error(format!("MTP pending commit flush failed: {e}"));
-                            return AegonStatus::ErrBackend;
+                            return AegonStatus::ErrHardwareFailed;
                         }
                     }
                 }
@@ -736,7 +744,7 @@ pub(super) fn decode_step_inner(
                         }
                         Err(e) => {
                             set_last_error(format!("DSpark CPU gathered aux flush failed: {e}"));
-                            return AegonStatus::ErrBackend;
+                            return AegonStatus::ErrHardwareFailed;
                         }
                     }
                 }
@@ -751,7 +759,7 @@ pub(super) fn decode_step_inner(
                         }
                         Err(e) => {
                             set_last_error(format!("DFlash NPU gathered aux flush failed: {e}"));
-                            return AegonStatus::ErrBackend;
+                            return AegonStatus::ErrHardwareFailed;
                         }
                     }
                 }
@@ -760,7 +768,7 @@ pub(super) fn decode_step_inner(
                         let t_fl = Instant::now();
                         if let Err(e) = d.flush_gathered_aux() {
                             set_last_error(format!("DSpark GPU gathered aux flush failed: {e}"));
-                            return AegonStatus::ErrBackend;
+                            return AegonStatus::ErrHardwareFailed;
                         }
                         let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
                         s.spec_stats.draft_ms += fl_ms;
@@ -770,7 +778,7 @@ pub(super) fn decode_step_inner(
                         let t_fl = Instant::now();
                         if let Err(e) = d.flush_gathered_aux() {
                             set_last_error(format!("DFlash GPU gathered aux flush failed: {e}"));
-                            return AegonStatus::ErrBackend;
+                            return AegonStatus::ErrHardwareFailed;
                         }
                         let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
                         s.spec_stats.draft_ms += fl_ms;
@@ -782,7 +790,7 @@ pub(super) fn decode_step_inner(
                     && let Err(e) = s.inner.pause_dsp_step_link()
                 {
                     set_last_error(format!("DFlash NPU draft step-link pause failed: {e}"));
-                    return AegonStatus::ErrBackend;
+                    return AegonStatus::ErrHardwareFailed;
                 }
                 let t_draft = Instant::now();
                 let draft_res = s.mtp_drafter.as_mut().unwrap().draft_with_session(
@@ -796,7 +804,7 @@ pub(super) fn decode_step_inner(
                 let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
                 if let Err(e) = draft_res {
                     set_last_error(format!("MTP draft failed: {e}"));
-                    return AegonStatus::ErrBackend;
+                    return AegonStatus::ErrHardwareFailed;
                 }
                 s.spec_stats.draft_ms += draft_ms;
                 s.decode_ms += draft_ms;
@@ -858,7 +866,7 @@ pub(super) fn decode_step_inner(
                     let t_fl = Instant::now();
                     if let Err(e) = d.stash_pending_aux() {
                         set_last_error(format!("DSpark GPU pending stash failed: {e}"));
-                        return AegonStatus::ErrBackend;
+                        return AegonStatus::ErrHardwareFailed;
                     }
                     let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
                     pre_verify_flush_ms = fl_ms;
@@ -869,7 +877,7 @@ pub(super) fn decode_step_inner(
                     let t_fl = Instant::now();
                     if let Err(e) = d.stash_pending_aux() {
                         set_last_error(format!("DFlash GPU pending stash failed: {e}"));
-                        return AegonStatus::ErrBackend;
+                        return AegonStatus::ErrHardwareFailed;
                     }
                     let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
                     pre_verify_flush_ms = fl_ms;
@@ -922,7 +930,7 @@ pub(super) fn decode_step_inner(
             .commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens)
         {
             set_last_error(e);
-            return AegonStatus::ErrBackend;
+            return AegonStatus::ErrHardwareFailed;
         }
         let verify_ms = t_ver.elapsed().as_secs_f64() * 1e3;
         s.spec_stats.verify_ms += verify_ms;
@@ -1100,7 +1108,7 @@ pub(super) fn decode_step_inner(
             };
             if let Err(e) = sync_res {
                 set_last_error(format!("MTP verify sync failed: {e}"));
-                return AegonStatus::ErrBackend;
+                return AegonStatus::ErrHardwareFailed;
             }
             if !active.uses_aux_taps() {
                 let vh_last = s.inner.verify_hidden(acc);
@@ -1171,7 +1179,7 @@ pub(super) fn decode_step_inner(
                 let t_fl = Instant::now();
                 if let Err(e) = d.stash_pending_aux() {
                     set_last_error(format!("DSpark GPU pending stash failed: {e}"));
-                    return AegonStatus::ErrBackend;
+                    return AegonStatus::ErrHardwareFailed;
                 }
                 let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
                 plain_flush_ms = fl_ms;
@@ -1182,7 +1190,7 @@ pub(super) fn decode_step_inner(
                 let t_fl = Instant::now();
                 if let Err(e) = d.stash_pending_aux() {
                     set_last_error(format!("DFlash GPU pending stash failed: {e}"));
-                    return AegonStatus::ErrBackend;
+                    return AegonStatus::ErrHardwareFailed;
                 }
                 let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
                 plain_flush_ms = fl_ms;
@@ -1298,7 +1306,7 @@ pub(super) fn decode_step_inner(
             };
             if let Err(e) = sync_res {
                 set_last_error(format!("MTP plain sync failed: {e}"));
-                return AegonStatus::ErrBackend;
+                return AegonStatus::ErrHardwareFailed;
             }
             if !active.uses_aux_taps() {
                 let vh0 = s.inner.verify_hidden(0);
@@ -1328,56 +1336,101 @@ pub(super) fn decode_step_inner(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_prefill(
+pub unsafe extern "C" fn aegon_session_prefill(
     session: *mut AegonSession,
     tokens: *const i32,
     count: usize,
 ) -> AegonStatus {
-    ffi_status_guard("aegon_prefill", AegonStatus::ErrBackend, || {
+    ffi_status_guard("aegon_session_prefill", AegonStatus::ErrInternal, || {
         if session.is_null() || (count > 0 && tokens.is_null()) || !valid_slice_len::<i32>(count) {
-            set_last_error("invalid argument to aegon_prefill");
-            return AegonStatus::ErrInvalidArg;
+            set_last_error("invalid argument to aegon_session_prefill");
+            return AegonStatus::ErrInvalidUse;
         }
+        // SAFETY: `session` is non-null.
         let s = unsafe { &mut *session };
+        let coord = Arc::clone(&s.coord);
+        let job_id = coord.resolve_job_id(0);
+        let _job_guard = match coord.begin_job(job_id) {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
+        let npu_wait_ms = s.npu_wait_ms;
         let guard = NpuYieldGuard(s);
         let s = &mut *guard.0;
         let mut toks = Vec::new();
         if count > 0 {
+            // SAFETY: `tokens` is non-null and `count` was validated above.
             let raw = unsafe { std::slice::from_raw_parts(tokens, count) };
             if toks.try_reserve_exact(count).is_err() {
-                set_last_error("out of memory in aegon_prefill");
-                return AegonStatus::ErrOom;
+                set_last_error("out of memory in aegon_session_prefill");
+                return AegonStatus::ErrOutOfMemory;
             }
             for (i, &t) in raw.iter().enumerate() {
                 if t < 0 {
-                    set_last_error(format!("negative token id {t} at index {i} in aegon_prefill"));
-                    return AegonStatus::ErrInvalidArg;
+                    set_last_error(format!(
+                        "negative token id {t} at index {i} in aegon_session_prefill"
+                    ));
+                    return AegonStatus::ErrInput;
                 }
                 toks.push(t as u32);
             }
         }
-        if toks.is_empty() {
-            run_prefill(s, &[])
-        } else {
-            run_prefill(s, &[PrefillSpan::Tokens(&toks)])
-        }
+        with_npu_wait_ms(npu_wait_ms, || {
+            with_npu_lease_observer(
+                |notice| match notice {
+                    NpuLeaseNotice::Waiting => coord.emit_waiting(job_id),
+                    NpuLeaseNotice::DroppedHang | NpuLeaseNotice::DroppedBroken => {
+                        coord.mark_npu_dropped(job_id)
+                    }
+                    NpuLeaseNotice::WaitedMs(_) => {}
+                },
+                || {
+                    if toks.is_empty() {
+                        run_prefill(s, &[])
+                    } else {
+                        run_prefill(s, &[PrefillSpan::Tokens(&toks)])
+                    }
+                },
+            )
+        })
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_decode_step(
+pub unsafe extern "C" fn aegon_session_decode_step(
     session: *mut AegonSession,
     out_next_token: *mut i32,
 ) -> AegonStatus {
-    ffi_status_guard("aegon_decode_step", AegonStatus::ErrBackend, || {
+    ffi_status_guard("aegon_session_decode_step", AegonStatus::ErrInternal, || {
         if session.is_null() || out_next_token.is_null() {
-            return AegonStatus::ErrInvalidArg;
+            set_last_error("invalid argument to aegon_session_decode_step");
+            return AegonStatus::ErrInvalidUse;
         }
+        // SAFETY: `session` is non-null.
         let s = unsafe { &mut *session };
+        let coord = Arc::clone(&s.coord);
+        let job_id = coord.resolve_job_id(0);
+        let _job_guard = match coord.begin_job(job_id) {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
+        let npu_wait_ms = s.npu_wait_ms;
         s.inner.wait_prewarm_if_pending();
         let mut next = 0i32;
-        let st = decode_step_inner(s, &mut next, usize::MAX);
+        let st = with_npu_wait_ms(npu_wait_ms, || {
+            with_npu_lease_observer(
+                |notice| match notice {
+                    NpuLeaseNotice::Waiting => coord.emit_waiting(job_id),
+                    NpuLeaseNotice::DroppedHang | NpuLeaseNotice::DroppedBroken => {
+                        coord.mark_npu_dropped(job_id)
+                    }
+                    NpuLeaseNotice::WaitedMs(_) => {}
+                },
+                || decode_step_inner(s, &mut next, usize::MAX),
+            )
+        });
         if st == AegonStatus::Ok {
+            // SAFETY: `out_next_token` is non-null.
             unsafe { *out_next_token = next };
             if s.inner.eos_token_ids().contains(&(next as u32)) {
                 s.inner.yield_npu();
@@ -1386,28 +1439,5 @@ pub unsafe extern "C" fn aegon_decode_step(
             s.inner.yield_npu();
         }
         st
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_generate(
-    session: *mut AegonSession,
-    prompt: *const c_char,
-    prompt_len: usize,
-    max_new_tokens: u32,
-    cb: AegonTokenCb,
-    user_data: *mut c_void,
-) -> AegonStatus {
-    ffi_status_guard("aegon_generate", AegonStatus::ErrBackend, || unsafe {
-        aegon_generate_multimodal(
-            session,
-            prompt,
-            prompt_len,
-            std::ptr::null(),
-            0,
-            max_new_tokens,
-            cb,
-            user_data,
-        )
     })
 }

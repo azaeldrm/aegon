@@ -992,7 +992,7 @@ class ServerSessionTest {
     )
     engineNative.tokenizer = { _, _ -> throw UnsupportedOperationException("skip precheck") }
     engineNative.generator = { _, _, emit ->
-      emit(GenerationEvent.Error("KV cache full", statusCode = AegonNative.STATUS_ERR_CONTEXT_FULL))
+      emit(GenerationEvent.Error("KV cache full", statusCode = AegonNative.STATUS_ERR_INPUT_TOO_LONG))
     }
     val sessionNative = newSession(
       engine = engineNative,
@@ -1044,7 +1044,7 @@ class ServerSessionTest {
     engine.generator = { _, _, emit ->
       emit(GenerationEvent.Token("Part 1 "))
       emit(GenerationEvent.Token("Part 2"))
-      emit(GenerationEvent.Error("KV cache full", statusCode = AegonNative.STATUS_ERR_CONTEXT_FULL))
+      emit(GenerationEvent.Error("KV cache full", statusCode = AegonNative.STATUS_ERR_INPUT_TOO_LONG))
     }
     val session = newSession(engine)
 
@@ -1102,21 +1102,20 @@ class ServerSessionTest {
     }
     val bridge = object : AegonNativeBridge {
       override fun getLastError(): String = "context full"
-      override fun createEngine(
-        backend: Int,
+      override fun load(
+        modelPath: String,
+        route: Int,
         numThreads: Int,
         dspLibDir: String?,
         vkCachePath: String?,
         maxContextLen: Int,
         speculativeMode: Int,
       ): Long = 1L
-      override fun destroyEngine(enginePtr: Long) {}
-      override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
-      override fun freeModel(modelPtr: Long) {}
-      override fun modelHasVision(modelPtr: Long): Boolean = false
-      override fun modelMaxContext(enginePtr: Long, modelPath: String): Int = 0
+      override fun unload(enginePtr: Long) {}
+      override fun modelHasVision(enginePtr: Long): Boolean = false
+      override fun modelMaxContext(route: Int, modelPath: String): Int = 0
       override fun createSession(
-        modelPtr: Long,
+        enginePtr: Long,
         maxContextLen: Int,
         temperature: Float,
         topP: Float,
@@ -1137,16 +1136,18 @@ class ServerSessionTest {
       override fun resetSession(sessionPtr: Long) {}
       override fun destroySession(sessionPtr: Long) {}
       override fun sessionMaxContext(sessionPtr: Long): Int = 0
-      override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray = intArrayOf(1, 2)
+      override fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray = intArrayOf(1, 2)
       override fun generate(
+        enginePtr: Long,
         sessionPtr: Long,
         promptUtf8: ByteArray,
         maxNewTokens: Int,
         callback: TokenCallback?,
       ): Boolean {
-        throw AegonNativeException(AegonNative.STATUS_ERR_CONTEXT_FULL, "context full")
+        throw AegonNativeException(AegonNative.STATUS_ERR_INPUT_TOO_LONG, "context full")
       }
       override fun generateMultimodal(
+        enginePtr: Long,
         sessionPtr: Long,
         promptUtf8: ByteArray,
         imagesRgb: Array<ByteArray>,
@@ -1156,9 +1157,9 @@ class ServerSessionTest {
         maxNewTokens: Int,
         callback: TokenCallback?,
       ): Boolean = false
-      override fun cancelGeneration(sessionPtr: Long) {}
+      override fun cancel(enginePtr: Long, job: Long) {}
       override fun getStats(sessionPtr: Long): NativeStats =
-        NativeStats(AegonNative.BACKEND_CPU, 0, 0.0, 0, 0.0, 0L)
+        NativeStats(AegonNative.ROUTE_CPU, 0, 0.0, 0, 0.0, 0L)
       override fun getVisionStats(sessionPtr: Long): NativeVisionStats = NativeVisionStats(0, 0, 0.0, 0)
     }
 
@@ -1274,21 +1275,20 @@ class ServerSessionTest {
 
     val bridge = object : AegonNativeBridge {
       override fun getLastError(): String = ""
-      override fun createEngine(
-        backend: Int,
+      override fun load(
+        modelPath: String,
+        route: Int,
         numThreads: Int,
         dspLibDir: String?,
         vkCachePath: String?,
         maxContextLen: Int,
         speculativeMode: Int,
       ): Long = 1L
-      override fun destroyEngine(enginePtr: Long) {}
-      override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
-      override fun freeModel(modelPtr: Long) {}
-      override fun modelHasVision(modelPtr: Long): Boolean = false
-      override fun modelMaxContext(enginePtr: Long, modelPath: String): Int = 0
+      override fun unload(enginePtr: Long) {}
+      override fun modelHasVision(enginePtr: Long): Boolean = false
+      override fun modelMaxContext(route: Int, modelPath: String): Int = 0
       override fun createSession(
-        modelPtr: Long,
+        enginePtr: Long,
         maxContextLen: Int,
         temperature: Float,
         topP: Float,
@@ -1319,9 +1319,10 @@ class ServerSessionTest {
         destroyedSessions.add(sessionPtr)
       }
       override fun sessionMaxContext(sessionPtr: Long): Int = 4096
-      override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
+      override fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
         IntArray((textUtf8.size / 4).coerceAtLeast(1))
       override fun generate(
+        enginePtr: Long,
         sessionPtr: Long,
         promptUtf8: ByteArray,
         maxNewTokens: Int,
@@ -1336,6 +1337,7 @@ class ServerSessionTest {
         return false
       }
       override fun generateMultimodal(
+        enginePtr: Long,
         sessionPtr: Long,
         promptUtf8: ByteArray,
         imagesRgb: Array<ByteArray>,
@@ -1344,10 +1346,10 @@ class ServerSessionTest {
         maxTokensPerImage: IntArray,
         maxNewTokens: Int,
         callback: TokenCallback?,
-      ): Boolean = generate(sessionPtr, promptUtf8, maxNewTokens, callback)
-      override fun cancelGeneration(sessionPtr: Long) {}
+      ): Boolean = generate(enginePtr, sessionPtr, promptUtf8, maxNewTokens, callback)
+      override fun cancel(enginePtr: Long, job: Long) {}
       override fun getStats(sessionPtr: Long): NativeStats =
-        NativeStats(AegonNative.BACKEND_CPU, totalPrefill, 5.0, totalDecode, 3.0, 0L)
+        NativeStats(AegonNative.ROUTE_CPU, totalPrefill, 5.0, totalDecode, 3.0, 0L)
       override fun getVisionStats(sessionPtr: Long): NativeVisionStats = NativeVisionStats(0, 0, 0.0, 0)
     }
 

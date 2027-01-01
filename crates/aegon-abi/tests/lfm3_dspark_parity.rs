@@ -2,12 +2,12 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 
 use aegon::{
-    AegonBackend, AegonEngine, AegonEngineOpts, AegonModel, AegonSession, AegonSessionOpts,
-    AegonSpecStats, AegonSpeculativeMode, AegonStatus, aegon_decode_step, aegon_engine_create,
-    aegon_engine_destroy, aegon_generate, aegon_last_error, aegon_model_free, aegon_model_load,
-    aegon_prefill, aegon_session_create, aegon_session_destroy, aegon_session_get_spec_stats,
-    aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize,
-    session_dspark_gpu_gathered_rows, session_spec_policy_is_paused,
+    AegonEngine, AegonGenerateParams, AegonOptions, AegonResult, AegonRoute, AegonSession,
+    AegonSessionOpts, AegonSpecStats, AegonSpeculativeMode, AegonStatus, aegon_last_error,
+    aegon_load, aegon_options_init, aegon_session_create, aegon_session_decode_step,
+    aegon_session_destroy, aegon_session_generate, aegon_session_get_spec_stats,
+    aegon_session_prefill, aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize,
+    aegon_unload, session_dspark_gpu_gathered_rows, session_spec_policy_is_paused,
     session_test_prime_recoverable_pause,
 };
 use aegon_core::chat::ChatTemplate;
@@ -32,30 +32,34 @@ unsafe extern "C" fn collect_tok_cb(
 ) -> c_int {
     let v = unsafe { &mut *(ud as *mut Vec<i32>) };
     v.push(tok);
-    0
+    1
 }
 
 fn generate_ids(session: *mut AegonSession, prompt: &str, max_tokens: u32) -> Vec<i32> {
     let mut ids = Vec::with_capacity(max_tokens as usize);
-    let st = unsafe {
-        aegon_generate(
-            session,
-            prompt.as_ptr().cast(),
-            prompt.len(),
-            max_tokens,
-            Some(collect_tok_cb),
-            (&mut ids as *mut Vec<i32>).cast(),
-        )
+    let gp = AegonGenerateParams {
+        struct_size: std::mem::size_of::<AegonGenerateParams>(),
+        prompt: prompt.as_ptr().cast(),
+        prompt_len: prompt.len(),
+        listener: Some(collect_tok_cb),
+        listener_user: (&mut ids as *mut Vec<i32>).cast(),
+        max_new_tokens: max_tokens,
+        ..AegonGenerateParams::default()
     };
-    assert_eq!(st, AegonStatus::Ok, "aegon_generate failed: {}", last_err());
+    let mut res = AegonResult {
+        struct_size: std::mem::size_of::<AegonResult>(),
+        ..AegonResult::default()
+    };
+    let st = unsafe { aegon_session_generate(session, &gp, &mut res) };
+    assert_eq!(st, AegonStatus::Ok, "aegon_session_generate failed: {}", last_err());
     ids
 }
 
-fn tokenize_prompt(model: *const AegonModel, prompt: &str) -> Vec<i32> {
+fn tokenize_prompt(engine: *const AegonEngine, prompt: &str) -> Vec<i32> {
     let mut count = 0usize;
     let st = unsafe {
         aegon_tokenize(
-            model,
+            engine,
             prompt.as_ptr().cast(),
             prompt.len(),
             0,
@@ -68,7 +72,7 @@ fn tokenize_prompt(model: *const AegonModel, prompt: &str) -> Vec<i32> {
     let mut buf = vec![0i32; count];
     let st = unsafe {
         aegon_tokenize(
-            model,
+            engine,
             prompt.as_ptr().cast(),
             prompt.len(),
             0,
@@ -83,13 +87,14 @@ fn tokenize_prompt(model: *const AegonModel, prompt: &str) -> Vec<i32> {
 }
 
 fn create_pair(
-    model: *mut AegonModel,
+    engine: *mut AegonEngine,
     draft_c: &CString,
     temp: f32,
     seed: u64,
     max_ctx: u32,
 ) -> (*mut AegonSession, *mut AegonSession) {
     let base_opts = AegonSessionOpts {
+        struct_size: std::mem::size_of::<AegonSessionOpts>(),
         max_context_len: max_ctx,
         temperature: temp,
         top_p: 0.95,
@@ -104,13 +109,13 @@ fn create_pair(
     let mut base_s: *mut AegonSession = std::ptr::null_mut();
     let mut spec_s: *mut AegonSession = std::ptr::null_mut();
     assert_eq!(
-        unsafe { aegon_session_create(model, &base_opts, &mut base_s) },
+        unsafe { aegon_session_create(engine, &base_opts, &mut base_s) },
         AegonStatus::Ok,
         "create base session failed: {}",
         last_err()
     );
     assert_eq!(
-        unsafe { aegon_session_create(model, &spec_opts, &mut spec_s) },
+        unsafe { aegon_session_create(engine, &spec_opts, &mut spec_s) },
         AegonStatus::Ok,
         "create spec session failed: {}",
         last_err()
@@ -130,35 +135,26 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
     assert!(Path::new(TARGET_MODEL).is_file(), "missing {TARGET_MODEL}");
     assert!(Path::new(DRAFT_DIR).is_dir(), "missing {DRAFT_DIR}");
 
-    let mut engine: *mut AegonEngine = std::ptr::null_mut();
-    let eng_opts = AegonEngineOpts {
-        backend: AegonBackend::Vulkan,
-        num_threads: 4,
-        dsp_lib_dir: std::ptr::null(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: 2048,
-        speculative_mode: AegonSpeculativeMode::Default as u32,
-    };
-    assert_eq!(
-        unsafe { aegon_engine_create(&eng_opts, &mut engine) },
-        AegonStatus::Ok,
-        "aegon_engine_create failed: {}",
-        last_err()
-    );
-
     let model_c = CString::new(TARGET_MODEL).unwrap();
     let draft_c = CString::new(DRAFT_DIR).unwrap();
-    let mut model: *mut AegonModel = std::ptr::null_mut();
+    let mut opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+    opts.model_path = model_c.as_ptr();
+    opts.route = AegonRoute::Gpu;
+    opts.threads = 4;
+    opts.max_context_len = 2048;
+    opts.speculative_mode = AegonSpeculativeMode::Default as u32;
+    let mut engine: *mut AegonEngine = std::ptr::null_mut();
     assert_eq!(
-        unsafe { aegon_model_load(engine, model_c.as_ptr(), &mut model) },
+        unsafe { aegon_load(&opts, &mut engine) },
         AegonStatus::Ok,
-        "aegon_model_load failed: {}",
+        "aegon_load failed: {}",
         last_err()
     );
 
     let chat = ChatTemplate::Lfm3;
 
-    let (base_g, spec_g) = create_pair(model, &draft_c, 0.0, 42, 2048);
+    let (base_g, spec_g) = create_pair(engine, &draft_c, 0.0, 42, 2048);
 
     let p_long = chat.format_user_turn(
         "Write a complete Python implementation of merge sort and binary search with detailed docstrings, complexity analysis, and comprehensive unit tests.",
@@ -214,7 +210,7 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
         false,
     );
     for seed in [42u64, 1337u64, 2026u64] {
-        let (base_s, spec_s) = create_pair(model, &draft_c, 0.7, seed, 2048);
+        let (base_s, spec_s) = create_pair(engine, &draft_c, 0.7, seed, 2048);
         let b1 = generate_ids(base_s, &p_samp1, 160);
         let s1 = generate_ids(spec_s, &p_samp1, 160);
         assert_eq!(s1, b1, "Sampled temp=0.7 seed={seed} Turn 1 SPEC ON != SPEC OFF");
@@ -236,18 +232,18 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
         }
     }
 
-    let (base_p, spec_p) = create_pair(model, &draft_c, 0.0, 42, 2048);
+    let (base_p, spec_p) = create_pair(engine, &draft_c, 0.0, 42, 2048);
     let p_pause_str = chat.format_user_turn(
         "Write a Python function that merges two sorted lists, with a docstring and tests.",
         false,
     );
-    let prompt_ids = tokenize_prompt(model, &p_pause_str);
+    let prompt_ids = tokenize_prompt(engine, &p_pause_str);
     assert_eq!(
-        unsafe { aegon_prefill(base_p, prompt_ids.as_ptr(), prompt_ids.len()) },
+        unsafe { aegon_session_prefill(base_p, prompt_ids.as_ptr(), prompt_ids.len()) },
         AegonStatus::Ok
     );
     assert_eq!(
-        unsafe { aegon_prefill(spec_p, prompt_ids.as_ptr(), prompt_ids.len()) },
+        unsafe { aegon_session_prefill(spec_p, prompt_ids.as_ptr(), prompt_ids.len()) },
         AegonStatus::Ok
     );
 
@@ -263,8 +259,8 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
     for _ in 0..160 {
         let mut bt = -1i32;
         let mut st_tok = -1i32;
-        assert_eq!(unsafe { aegon_decode_step(base_p, &mut bt) }, AegonStatus::Ok);
-        assert_eq!(unsafe { aegon_decode_step(spec_p, &mut st_tok) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(base_p, &mut bt) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(spec_p, &mut st_tok) }, AegonStatus::Ok);
         base_out.push(bt);
         spec_out.push(st_tok);
 
@@ -302,7 +298,6 @@ fn real_lfm3_dspark_c_abi_parity_all_modes() {
     unsafe {
         aegon_session_destroy(base_p);
         aegon_session_destroy(spec_p);
-        aegon_model_free(model);
-        aegon_engine_destroy(engine);
+        aegon_unload(engine);
     }
 }

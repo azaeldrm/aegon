@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aegon::{
-    AegonBackend, AegonEngine, AegonEngineOpts, AegonModel, AegonSession, AegonSessionOpts,
-    AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus, aegon_decode_step,
-    aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error, aegon_model_free,
-    aegon_model_load, aegon_model_max_context, aegon_prefill, aegon_session_create,
-    aegon_session_destroy, aegon_session_get_loops, aegon_session_get_spec_stats,
-    aegon_session_get_stats, aegon_session_max_context, aegon_session_reset,
-    aegon_session_set_draft_model, aegon_session_set_loops,
+    AegonEngine, AegonGenerateParams, AegonOptions, AegonResult, AegonRoute, AegonSession,
+    AegonSessionOpts, AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus,
+    aegon_last_error, aegon_load, aegon_model_max_context, aegon_options_init,
+    aegon_session_create, aegon_session_decode_step, aegon_session_destroy,
+    aegon_session_generate, aegon_session_get_loops, aegon_session_get_spec_stats,
+    aegon_session_get_stats, aegon_session_max_context, aegon_session_prefill,
+    aegon_session_reset, aegon_session_set_draft_model, aegon_session_set_loops, aegon_unload,
 };
 use aegon_core::config::Qwen35Config;
 use aegon_core::dory2::{Dory2Config, Dory2KvMode, Dory2LayerKind, Dory2Region};
@@ -639,36 +639,28 @@ fn last_err() -> String {
 
 struct AbiHandle {
     engine: *mut AegonEngine,
-    model: *mut AegonModel,
     session: *mut AegonSession,
 }
 
 impl AbiHandle {
-    fn open(path: &Path, backend: AegonBackend, max_ctx: u32, spec_mode: AegonSpeculativeMode) -> Self {
-        let eng_opts = AegonEngineOpts {
-            backend,
-            num_threads: 1,
-            dsp_lib_dir: std::ptr::null(),
-            vk_cache_path: std::ptr::null(),
-            max_context_len: max_ctx,
-            speculative_mode: spec_mode as u32,
-        };
+    fn open(path: &Path, route: AegonRoute, max_ctx: u32, spec_mode: AegonSpeculativeMode) -> Self {
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let mut opts = AegonOptions::default();
+        unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+        opts.model_path = c_path.as_ptr();
+        opts.route = route;
+        opts.threads = 1;
+        opts.max_context_len = max_ctx;
+        opts.speculative_mode = spec_mode as u32;
         let mut engine = std::ptr::null_mut();
         assert_eq!(
-            unsafe { aegon_engine_create(&eng_opts, &mut engine) },
+            unsafe { aegon_load(&opts, &mut engine) },
             AegonStatus::Ok,
-            "engine_create: {}",
-            last_err()
-        );
-        let c_path = CString::new(path.to_str().unwrap()).unwrap();
-        let mut model = std::ptr::null_mut();
-        assert_eq!(
-            unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) },
-            AegonStatus::Ok,
-            "model_load: {}",
+            "aegon_load: {}",
             last_err()
         );
         let sess_opts = AegonSessionOpts {
+            struct_size: std::mem::size_of::<AegonSessionOpts>(),
             max_context_len: max_ctx,
             temperature: 0.0,
             top_p: 0.95,
@@ -678,12 +670,12 @@ impl AbiHandle {
         };
         let mut session = std::ptr::null_mut();
         assert_eq!(
-            unsafe { aegon_session_create(model, &sess_opts, &mut session) },
+            unsafe { aegon_session_create(engine, &sess_opts, &mut session) },
             AegonStatus::Ok,
             "session_create: {}",
             last_err()
         );
-        Self { engine, model, session }
+        Self { engine, session }
     }
 }
 
@@ -693,11 +685,8 @@ impl Drop for AbiHandle {
             if !self.session.is_null() {
                 aegon_session_destroy(self.session);
             }
-            if !self.model.is_null() {
-                aegon_model_free(self.model);
-            }
             if !self.engine.is_null() {
-                aegon_engine_destroy(self.engine);
+                aegon_unload(self.engine);
             }
         }
     }
@@ -711,12 +700,43 @@ unsafe extern "C" fn collect_tokens_cb(
 ) -> c_int {
     let out = unsafe { &mut *(user_data as *mut Vec<i32>) };
     out.push(token_id);
-    0
+    1
 }
 
-fn run_dory2_abi_contract_suite(backend: AegonBackend) {
+fn gen_params(prompt: &str, max_new_tokens: u32, out: &mut Vec<i32>) -> AegonGenerateParams {
+    AegonGenerateParams {
+        struct_size: std::mem::size_of::<AegonGenerateParams>(),
+        prompt: prompt.as_ptr().cast(),
+        prompt_len: prompt.len(),
+        listener: Some(collect_tokens_cb),
+        listener_user: (out as *mut Vec<i32>).cast(),
+        max_new_tokens,
+        ..AegonGenerateParams::default()
+    }
+}
+
+fn empty_stats() -> AegonStats {
+    AegonStats {
+        struct_size: std::mem::size_of::<AegonStats>(),
+        route: AegonRoute::Auto,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes: 0,
+    }
+}
+
+fn empty_result() -> AegonResult {
+    AegonResult {
+        struct_size: std::mem::size_of::<AegonResult>(),
+        ..AegonResult::default()
+    }
+}
+
+fn run_dory2_abi_contract_suite(route: AegonRoute) {
     let pack = build_tiny_dory2_pack(None);
-    let h = AbiHandle::open(&pack.0, backend, 256, AegonSpeculativeMode::Off);
+    let h = AbiHandle::open(&pack.0, route, 256, AegonSpeculativeMode::Off);
 
     assert_eq!(unsafe { aegon_session_max_context(h.session) }, 256);
 
@@ -731,28 +751,28 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
 
     assert_eq!(
         unsafe { aegon_session_get_loops(std::ptr::null(), &mut loops, &mut max_loops) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
     assert_eq!(
         unsafe { aegon_session_set_loops(std::ptr::null_mut(), 2, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
 
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 0, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 5, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 2, -1) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 2, 2) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
 
     for k in 1..=4u32 {
@@ -780,7 +800,7 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
     );
     let toks = [15i32, 22, 31, 44];
     assert_eq!(
-        unsafe { aegon_prefill(h.session, toks.as_ptr(), toks.len()) },
+        unsafe { aegon_session_prefill(h.session, toks.as_ptr(), toks.len()) },
         AegonStatus::Ok,
         "prefill: {}",
         last_err()
@@ -788,7 +808,7 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
 
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 2, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
     let err = last_err();
     assert!(
@@ -797,20 +817,13 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
     );
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 3, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
 
-    let mut stats = AegonStats {
-        active_backend: AegonBackend::Auto,
-        prefill_tokens: 0,
-        prefill_ms: 0.0,
-        decode_tokens: 0,
-        decode_ms: 0.0,
-        vtcm_bytes: 0,
-    };
+    let mut stats = empty_stats();
     let mut step_tok = 0i32;
     assert_eq!(
-        unsafe { aegon_decode_step(h.session, &mut step_tok) },
+        unsafe { aegon_session_decode_step(h.session, &mut step_tok) },
         AegonStatus::Ok,
         "decode_step: {}",
         last_err()
@@ -819,7 +832,7 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
         unsafe { aegon_session_get_stats(h.session, &mut stats) },
         AegonStatus::Ok
     );
-    assert_eq!(stats.active_backend, backend);
+    assert_eq!(stats.route, route);
     assert_eq!(stats.prefill_tokens, toks.len() as u32);
     assert_eq!(stats.decode_tokens, 1);
 
@@ -850,7 +863,7 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
     let c_draft = CString::new(draft_dir.0.to_str().unwrap()).unwrap();
     assert_eq!(
         unsafe { aegon_session_set_draft_model(h.session, c_draft.as_ptr()) },
-        AegonStatus::ErrFormat
+        AegonStatus::ErrModelInvalid
     );
     let draft_err = last_err();
     assert!(
@@ -866,47 +879,40 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
 
     unsafe { aegon_session_reset(h.session) };
     assert_eq!(
-        unsafe { aegon_prefill(h.session, turn1.as_ptr(), turn1.len()) },
+        unsafe { aegon_session_prefill(h.session, turn1.as_ptr(), turn1.len()) },
         AegonStatus::Ok
     );
     assert_eq!(
-        unsafe { aegon_prefill(h.session, turn2.as_ptr(), turn2.len()) },
+        unsafe { aegon_session_prefill(h.session, turn2.as_ptr(), turn2.len()) },
         AegonStatus::Ok
     );
     let mut multi_out = Vec::new();
     for _ in 0..4 {
         let mut tok = 0i32;
-        assert_eq!(unsafe { aegon_decode_step(h.session, &mut tok) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(h.session, &mut tok) }, AegonStatus::Ok);
         multi_out.push(tok);
     }
 
     unsafe { aegon_session_reset(h.session) };
     assert_eq!(
-        unsafe { aegon_prefill(h.session, combined.as_ptr(), combined.len()) },
+        unsafe { aegon_session_prefill(h.session, combined.as_ptr(), combined.len()) },
         AegonStatus::Ok
     );
     let mut fresh_out = Vec::new();
     for _ in 0..4 {
         let mut tok = 0i32;
-        assert_eq!(unsafe { aegon_decode_step(h.session, &mut tok) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(h.session, &mut tok) }, AegonStatus::Ok);
         fresh_out.push(tok);
     }
     assert_eq!(multi_out, fresh_out, "multi-turn continuation must match fresh prefill");
 
-    let spec_h = AbiHandle::open(&pack.0, backend, 256, AegonSpeculativeMode::On);
+    let spec_h = AbiHandle::open(&pack.0, route, 256, AegonSpeculativeMode::On);
     let rep_prompt = "aaaa aaaa aaaa aaaa aaaa aaaa";
     let mut spec_tokens: Vec<i32> = Vec::new();
+    let gp_spec = gen_params(rep_prompt, 8, &mut spec_tokens);
+    let mut res_spec = empty_result();
     assert_eq!(
-        unsafe {
-            aegon_generate(
-                spec_h.session,
-                rep_prompt.as_ptr().cast(),
-                rep_prompt.len(),
-                8,
-                Some(collect_tokens_cb),
-                (&mut spec_tokens as *mut Vec<i32>).cast(),
-            )
-        },
+        unsafe { aegon_session_generate(spec_h.session, &gp_spec, &mut res_spec) },
         AegonStatus::Ok,
         "spec generate: {}",
         last_err()
@@ -923,17 +929,10 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
 
     unsafe { aegon_session_reset(h.session) };
     let mut plain_tokens: Vec<i32> = Vec::new();
+    let gp_plain = gen_params(rep_prompt, 8, &mut plain_tokens);
+    let mut res_plain = empty_result();
     assert_eq!(
-        unsafe {
-            aegon_generate(
-                h.session,
-                rep_prompt.as_ptr().cast(),
-                rep_prompt.len(),
-                8,
-                Some(collect_tokens_cb),
-                (&mut plain_tokens as *mut Vec<i32>).cast(),
-            )
-        },
+        unsafe { aegon_session_generate(h.session, &gp_plain, &mut res_plain) },
         AegonStatus::Ok
     );
     assert_eq!(spec_tokens, plain_tokens);
@@ -941,19 +940,12 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
     for stop_tok in [2usize, 11usize] {
         let prompt = "hello";
         let stop_pack = build_pack_stopping_at(stop_tok, prompt);
-        let sh = AbiHandle::open(&stop_pack.0, backend, 128, AegonSpeculativeMode::Off);
+        let sh = AbiHandle::open(&stop_pack.0, route, 128, AegonSpeculativeMode::Off);
         let mut emitted: Vec<i32> = Vec::new();
+        let gp_stop = gen_params(prompt, 8, &mut emitted);
+        let mut res_stop = empty_result();
         assert_eq!(
-            unsafe {
-                aegon_generate(
-                    sh.session,
-                    prompt.as_ptr().cast(),
-                    prompt.len(),
-                    8,
-                    Some(collect_tokens_cb),
-                    (&mut emitted as *mut Vec<i32>).cast(),
-                )
-            },
+            unsafe { aegon_session_generate(sh.session, &gp_stop, &mut res_stop) },
             AegonStatus::Ok,
             "stop_tok={stop_tok}: {}",
             last_err()
@@ -967,12 +959,12 @@ fn run_dory2_abi_contract_suite(backend: AegonBackend) {
 
 #[test]
 fn dory2_cpu_abi_contract_suite() {
-    run_dory2_abi_contract_suite(AegonBackend::Cpu);
+    run_dory2_abi_contract_suite(AegonRoute::Cpu);
 }
 
 #[test]
 fn dory2_vulkan_abi_contract_suite() {
-    run_dory2_abi_contract_suite(AegonBackend::Vulkan);
+    run_dory2_abi_contract_suite(AegonRoute::Gpu);
 }
 
 #[test]
@@ -987,85 +979,60 @@ fn dory2_hexagon_max_context() {
     let c_path = CString::new(pack.0.to_str().unwrap()).unwrap();
 
     {
-        let eng_opts = AegonEngineOpts {
-            backend: AegonBackend::Hexagon,
-            num_threads: 1,
-            dsp_lib_dir: std::ptr::null(),
-            vk_cache_path: std::ptr::null(),
-            max_context_len: 0,
-            speculative_mode: 0,
-        };
-        let mut engine = std::ptr::null_mut();
-        assert_eq!(unsafe { aegon_engine_create(&eng_opts, &mut engine) }, AegonStatus::Ok);
-
         let mut max_ctx = 0u32;
         assert_eq!(
-            unsafe { aegon_model_max_context(engine, c_path.as_ptr(), &mut max_ctx) },
+            unsafe { aegon_model_max_context(AegonRoute::Npu as c_int, c_path.as_ptr(), &mut max_ctx) },
             AegonStatus::Ok,
             "hexagon max_context err: {}",
             last_err()
         );
         assert_eq!(max_ctx, expected_hex_ctx as u32);
 
-        let mut model = std::ptr::null_mut();
-        let st = unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) };
+        let mut opts = AegonOptions::default();
+        unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+        opts.model_path = c_path.as_ptr();
+        opts.route = AegonRoute::Npu;
+        opts.threads = 1;
+        let mut engine = std::ptr::null_mut();
+        let st = unsafe { aegon_load(&opts, &mut engine) };
         if st == AegonStatus::Ok {
-            unsafe { aegon_model_free(model) };
+            unsafe { aegon_unload(engine) };
         } else {
-            assert_eq!(st, AegonStatus::ErrBackend);
+            assert_eq!(st, AegonStatus::ErrHardwareFailed);
             let load_err = last_err();
             assert!(
                 !load_err.contains("not supported yet"),
                 "Hexagon load should attempt DSP backend, got: {load_err}"
             );
         }
-        unsafe { aegon_engine_destroy(engine) };
     }
 
     {
         let over_ctx = (expected_hex_ctx + 256) as u32;
-        let eng_opts = AegonEngineOpts {
-            backend: AegonBackend::Hexagon,
-            num_threads: 1,
-            dsp_lib_dir: std::ptr::null(),
-            vk_cache_path: std::ptr::null(),
-            max_context_len: over_ctx,
-            speculative_mode: 0,
-        };
-        let mut engine = std::ptr::null_mut();
-        assert_eq!(unsafe { aegon_engine_create(&eng_opts, &mut engine) }, AegonStatus::Ok);
+        let mut opts = AegonOptions::default();
+        unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+        opts.model_path = c_path.as_ptr();
+        opts.route = AegonRoute::Npu;
+        opts.threads = 1;
+        opts.max_context_len = over_ctx;
         let rpc_before = rpcmem_alloc_count();
-        let mut model = std::ptr::null_mut();
+        let mut engine = std::ptr::null_mut();
         assert_eq!(
-            unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) },
-            AegonStatus::ErrBackend
+            unsafe { aegon_load(&opts, &mut engine) },
+            AegonStatus::ErrHardwareFailed
         );
-        assert!(model.is_null());
+        assert!(engine.is_null());
         assert!(last_err().contains("exceeds Hexagon limit"), "{}", last_err());
         assert_eq!(rpcmem_alloc_count(), rpc_before);
-        unsafe { aegon_engine_destroy(engine) };
     }
 
-    for backend in [AegonBackend::Cpu, AegonBackend::Vulkan, AegonBackend::Auto] {
-        let eng_opts = AegonEngineOpts {
-            backend,
-            num_threads: 1,
-            dsp_lib_dir: std::ptr::null(),
-            vk_cache_path: std::ptr::null(),
-            max_context_len: 0,
-            speculative_mode: 0,
-        };
-        let mut engine = std::ptr::null_mut();
-        assert_eq!(unsafe { aegon_engine_create(&eng_opts, &mut engine) }, AegonStatus::Ok);
-
+    for route in [AegonRoute::Cpu, AegonRoute::Gpu, AegonRoute::Auto] {
         let mut max_ctx = 0u32;
         assert_eq!(
-            unsafe { aegon_model_max_context(engine, c_path.as_ptr(), &mut max_ctx) },
+            unsafe { aegon_model_max_context(route as c_int, c_path.as_ptr(), &mut max_ctx) },
             AegonStatus::Ok
         );
         assert_eq!(max_ctx, 1024);
-
-        unsafe { aegon_engine_destroy(engine) };
     }
 }
 
@@ -1076,25 +1043,20 @@ fn dory2_hexagon_mem_guard_refuses_tight_mem_without_rpcmem_allocs() {
     let rpc_before = rpcmem_alloc_count();
 
     let c_path = CString::new(pack.0.to_str().unwrap()).unwrap();
-    let hex_opts = AegonEngineOpts {
-        backend: AegonBackend::Hexagon,
-        num_threads: 1,
-        dsp_lib_dir: std::ptr::null(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: 256,
-        speculative_mode: 0,
-    };
+    let mut opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+    opts.model_path = c_path.as_ptr();
+    opts.route = AegonRoute::Npu;
+    opts.threads = 1;
+    opts.max_context_len = 256;
     let mut hex_eng = std::ptr::null_mut();
-    assert_eq!(unsafe { aegon_engine_create(&hex_opts, &mut hex_eng) }, AegonStatus::Ok);
-    let mut hex_model = std::ptr::null_mut();
     assert_eq!(
-        unsafe { aegon_model_load(hex_eng, c_path.as_ptr(), &mut hex_model) },
-        AegonStatus::ErrBackend
+        unsafe { aegon_load(&opts, &mut hex_eng) },
+        AegonStatus::ErrHardwareFailed
     );
-    assert!(hex_model.is_null());
+    assert!(hex_eng.is_null());
     assert!(last_err().contains("pinned memory"), "{}", last_err());
     assert_eq!(rpcmem_alloc_count(), rpc_before);
-    unsafe { aegon_engine_destroy(hex_eng) };
 }
 
 #[test]
@@ -1110,40 +1072,28 @@ fn dory2_mem_guard_refuses_tight_uma_without_vk_allocs_and_auto_falls_back_to_cp
     let rpc_before = rpcmem_alloc_count();
 
     let c_path = CString::new(pack.0.to_str().unwrap()).unwrap();
-    let vk_opts = AegonEngineOpts {
-        backend: AegonBackend::Vulkan,
-        num_threads: 1,
-        dsp_lib_dir: std::ptr::null(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: 256,
-        speculative_mode: 0,
-    };
+    let mut opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+    opts.model_path = c_path.as_ptr();
+    opts.route = AegonRoute::Gpu;
+    opts.threads = 1;
+    opts.max_context_len = 256;
     let mut vk_eng = std::ptr::null_mut();
-    assert_eq!(unsafe { aegon_engine_create(&vk_opts, &mut vk_eng) }, AegonStatus::Ok);
-    let mut vk_model = std::ptr::null_mut();
     assert_eq!(
-        unsafe { aegon_model_load(vk_eng, c_path.as_ptr(), &mut vk_model) },
-        AegonStatus::ErrBackend
+        unsafe { aegon_load(&opts, &mut vk_eng) },
+        AegonStatus::ErrOutOfMemory
     );
-    assert!(vk_model.is_null());
+    assert!(vk_eng.is_null());
     assert!(last_err().contains("pinned memory"), "{}", last_err());
     assert_eq!(vk_alloc_count(), vk_before);
-    unsafe { aegon_engine_destroy(vk_eng) };
 
-    let auto_h = AbiHandle::open(&pack.0, AegonBackend::Auto, 256, AegonSpeculativeMode::Off);
-    let mut stats = AegonStats {
-        active_backend: AegonBackend::Auto,
-        prefill_tokens: 0,
-        prefill_ms: 0.0,
-        decode_tokens: 0,
-        decode_ms: 0.0,
-        vtcm_bytes: 0,
-    };
+    let auto_h = AbiHandle::open(&pack.0, AegonRoute::Auto, 256, AegonSpeculativeMode::Off);
+    let mut stats = empty_stats();
     assert_eq!(
         unsafe { aegon_session_get_stats(auto_h.session, &mut stats) },
         AegonStatus::Ok
     );
-    assert_eq!(stats.active_backend, AegonBackend::Cpu);
+    assert_eq!(stats.route, AegonRoute::Cpu);
     assert_eq!(vk_alloc_count(), vk_before);
     assert_eq!(rpcmem_alloc_count(), rpc_before);
 }
@@ -1151,7 +1101,7 @@ fn dory2_mem_guard_refuses_tight_uma_without_vk_allocs_and_auto_falls_back_to_cp
 #[test]
 fn non_looped_model_reports_1_of_1_loops_and_rejects_set_loops() {
     let pack = build_tiny_non_looped_pack();
-    let h = AbiHandle::open(&pack.0, AegonBackend::Cpu, 128, AegonSpeculativeMode::Off);
+    let h = AbiHandle::open(&pack.0, AegonRoute::Cpu, 128, AegonSpeculativeMode::Off);
 
     let mut loops = 99u32;
     let mut max_loops = 99u32;
@@ -1164,34 +1114,27 @@ fn non_looped_model_reports_1_of_1_loops_and_rejects_set_loops() {
 
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 1, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 2, 0) },
-        AegonStatus::ErrInvalidArg
+        AegonStatus::ErrInvalidUse
     );
 }
 
 #[test]
 fn dory2_vulkan_auto_picks_vulkan_and_matches_cpu_tokens() {
     let pack = build_tiny_dory2_pack(None);
-    let auto_h = AbiHandle::open(&pack.0, AegonBackend::Auto, 256, AegonSpeculativeMode::Off);
-    let mut stats = AegonStats {
-        active_backend: AegonBackend::Auto,
-        prefill_tokens: 0,
-        prefill_ms: 0.0,
-        decode_tokens: 0,
-        decode_ms: 0.0,
-        vtcm_bytes: 0,
-    };
+    let auto_h = AbiHandle::open(&pack.0, AegonRoute::Auto, 256, AegonSpeculativeMode::Off);
+    let mut stats = empty_stats();
     assert_eq!(
         unsafe { aegon_session_get_stats(auto_h.session, &mut stats) },
         AegonStatus::Ok
     );
-    assert_eq!(stats.active_backend, AegonBackend::Vulkan);
+    assert_eq!(stats.route, AegonRoute::Gpu);
 
-    let cpu_h = AbiHandle::open(&pack.0, AegonBackend::Cpu, 256, AegonSpeculativeMode::Off);
-    let vk_h = AbiHandle::open(&pack.0, AegonBackend::Vulkan, 256, AegonSpeculativeMode::Off);
+    let cpu_h = AbiHandle::open(&pack.0, AegonRoute::Cpu, 256, AegonSpeculativeMode::Off);
+    let vk_h = AbiHandle::open(&pack.0, AegonRoute::Gpu, 256, AegonSpeculativeMode::Off);
     let toks = [10i32, 20, 30, 40, 50];
     for k in 1..=4u32 {
         unsafe {
@@ -1201,23 +1144,23 @@ fn dory2_vulkan_auto_picks_vulkan_and_matches_cpu_tokens() {
             assert_eq!(aegon_session_set_loops(auto_h.session, k, 0), AegonStatus::Ok);
             assert_eq!(aegon_session_set_loops(cpu_h.session, k, 0), AegonStatus::Ok);
             assert_eq!(aegon_session_set_loops(vk_h.session, k, 0), AegonStatus::Ok);
-            assert_eq!(aegon_prefill(auto_h.session, toks.as_ptr(), toks.len()), AegonStatus::Ok);
-            assert_eq!(aegon_prefill(cpu_h.session, toks.as_ptr(), toks.len()), AegonStatus::Ok);
-            assert_eq!(aegon_prefill(vk_h.session, toks.as_ptr(), toks.len()), AegonStatus::Ok);
+            assert_eq!(aegon_session_prefill(auto_h.session, toks.as_ptr(), toks.len()), AegonStatus::Ok);
+            assert_eq!(aegon_session_prefill(cpu_h.session, toks.as_ptr(), toks.len()), AegonStatus::Ok);
+            assert_eq!(aegon_session_prefill(vk_h.session, toks.as_ptr(), toks.len()), AegonStatus::Ok);
         }
         let mut auto_first = -1i32;
         let mut cpu_first = -2i32;
         let mut vk_first = -3i32;
-        assert_eq!(unsafe { aegon_decode_step(auto_h.session, &mut auto_first) }, AegonStatus::Ok);
-        assert_eq!(unsafe { aegon_decode_step(cpu_h.session, &mut cpu_first) }, AegonStatus::Ok);
-        assert_eq!(unsafe { aegon_decode_step(vk_h.session, &mut vk_first) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(auto_h.session, &mut auto_first) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(cpu_h.session, &mut cpu_first) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_decode_step(vk_h.session, &mut vk_first) }, AegonStatus::Ok);
         assert_eq!(auto_first, cpu_first, "first token mismatch vs CPU at K={k}");
         assert_eq!(auto_first, vk_first, "first token mismatch vs explicit Vulkan at K={k}");
         for step in 1..4 {
             let mut auto_tok = -1i32;
             let mut vk_tok = -2i32;
-            assert_eq!(unsafe { aegon_decode_step(auto_h.session, &mut auto_tok) }, AegonStatus::Ok);
-            assert_eq!(unsafe { aegon_decode_step(vk_h.session, &mut vk_tok) }, AegonStatus::Ok);
+            assert_eq!(unsafe { aegon_session_decode_step(auto_h.session, &mut auto_tok) }, AegonStatus::Ok);
+            assert_eq!(unsafe { aegon_session_decode_step(vk_h.session, &mut vk_tok) }, AegonStatus::Ok);
             assert_eq!(auto_tok, vk_tok, "AUTO vs Vulkan mismatch at K={k} step={step}");
         }
     }
@@ -1226,7 +1169,7 @@ fn dory2_vulkan_auto_picks_vulkan_and_matches_cpu_tokens() {
 #[test]
 fn dory2_vulkan_set_loops_enforces_uma_memory_guard_without_allocating() {
     let pack = build_tiny_dory2_pack(None);
-    let h = AbiHandle::open(&pack.0, AegonBackend::Vulkan, 256, AegonSpeculativeMode::Off);
+    let h = AbiHandle::open(&pack.0, AegonRoute::Gpu, 256, AegonSpeculativeMode::Off);
 
     let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
     let _uma = ScopedVkUmaOverride::new(true);
@@ -1234,7 +1177,7 @@ fn dory2_vulkan_set_loops_enforces_uma_memory_guard_without_allocating() {
 
     assert_eq!(
         unsafe { aegon_session_set_loops(h.session, 4, 0) },
-        AegonStatus::ErrOom
+        AegonStatus::ErrOutOfMemory
     );
     let err = last_err();
     assert!(err.contains("pinned memory"), "unexpected err: {err}");

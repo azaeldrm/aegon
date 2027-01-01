@@ -984,6 +984,11 @@ impl Qwen4MoeHexagonSession {
         self.model.yield_dsp();
     }
 
+    pub fn force_yield_dsp(&mut self) {
+        let _ = self.pause_step_link();
+        self.model.force_yield_dsp();
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         self.model.ensure_dsp_active()?;
         self.wait_prewarm_if_pending();
