@@ -29,14 +29,13 @@ def card_title(entry: ModelEntry) -> str:
 
 
 def card_tags(entry: ModelEntry) -> list[str]:
-    quant_tag = next(iter(entry.files))
     raw_tags = [
         "aegon",
         "on-device",
         "android",
         "quantized",
         *runtime_backends(entry),
-        quant_tag,
+        *entry.files.keys(),
         *entry.family_tags,
         *(("vision",) if entry.vision is not None else ()),
         *(("moe",) if entry.is_moe else ()),
@@ -359,9 +358,8 @@ def render_model_card(
     if "hexagon" in entry.backends:
         lines.append("- **Backends:** Qualcomm Hexagon NPU (v68 / v69 / v73 / v75), Adreno Vulkan GPU, and CPU.")
     else:
-        lines.append(
-            "- **Backends:** Adreno Vulkan GPU and CPU (weights exceed the Hexagon v75 32-bit address window)."
-        )
+        backend_text = entry.backend_notes or "Adreno Vulkan GPU and CPU."
+        lines.append(f"- **Backends:** {backend_text}")
     lines.append(f"- **Minimum RAM:** {entry.min_ram_gb} GB")
     if entry.vision:
         lines.append(

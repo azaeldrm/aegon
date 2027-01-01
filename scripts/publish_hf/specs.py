@@ -44,7 +44,6 @@ class LicenseSpec:
 class WeightsSource:
     kind: str
     repo: str
-    description: str
     file: str | None = None
     revision: str | None = None
     sha256: str | None = None
@@ -127,7 +126,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="LiquidAI/LFM3-1.7B",
-            description="official upstream BF16 safetensors (`LiquidAI/LFM3-1.7B`)",
             revision="f72dfe953f534820b0cbbbff63b003fd2d43ced5",
         ),
         local_hf_dirs=("LFM3-1.7B",),
@@ -152,7 +150,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("lfm3", "dspark", "speculative"),
     ),
     ModelEntry(
         id="minicpm5-2b",
@@ -170,7 +167,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="openbmb/MiniCPM5-2B",
-            description="official upstream BF16 safetensors (`openbmb/MiniCPM5-2B`)",
             revision="d51d4c66ed6602a87bb6db31e61f0517e04cac22",
         ),
         local_hf_dirs=("MiniCPM5-2B",),
@@ -186,7 +182,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("minicpm5",),
     ),
     ModelEntry(
         id="granite-4.2-3b",
@@ -204,7 +199,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="ibm-granite/granite-4.2-3b",
-            description="official upstream BF16 safetensors (`ibm-granite/granite-4.2-3b`)",
             revision="4e9c275e232f10211ec88644d106a1f6a1b60e06",
         ),
         local_hf_dirs=("granite-4.2-3b",),
@@ -229,7 +223,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("granite",),
     ),
     ModelEntry(
         id="granite-4.2-8b-m",
@@ -247,7 +240,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="ibm-granite/granite-4.2-8b",
-            description="official upstream BF16 safetensors (`ibm-granite/granite-4.2-8b`)",
             revision="a7042144125ce5ae64f89610e8289647fc000b9a",
         ),
         local_hf_dirs=("granite-4.2-8b",),
@@ -263,7 +255,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("granite", "fitq"),
         siblings=(
             SiblingTierSpec(
                 tier="L",
@@ -288,7 +279,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="ibm-granite/granite-4.2-8b",
-            description="official upstream BF16 safetensors (`ibm-granite/granite-4.2-8b`)",
             revision="a7042144125ce5ae64f89610e8289647fc000b9a",
         ),
         local_hf_dirs=("granite-4.2-8b",),
@@ -303,8 +293,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         drafter=None,
         vision=None,
         backends=("vulkan",),
-        backend_notes="Runs on Adreno Vulkan GPU and CPU (weights exceed the Hexagon v75 32-bit address window).",
-        extra_tags=("granite",),
+        backend_notes="Adreno Vulkan GPU and CPU (weights exceed the Hexagon v75 32-bit address window).",
         siblings=(
             SiblingTierSpec(
                 tier="M",
@@ -332,10 +321,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             file="Qwen3.5-2B-BF16.gguf",
             revision="f6d5376be1edb4d416d56da11e5397a961aca8ae",
             sha256="dc11be2ca4519954a3e4b013ef59497b5522209987d67891851113eda89619f1",
-            description=(
-                "unsloth's unquantized `Qwen3.5-2B-BF16.gguf` "
-                "(`unsloth/Qwen3.5-2B-GGUF`, lossless BF16 copy of `Qwen/Qwen3.5-2B` weights)"
-            ),
         ),
         local_hf_dirs=("Qwen3.5-2B",),
         license=APACHE_2_0,
@@ -360,7 +345,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("qwen3.5", "vision", "mtp"),
     ),
     ModelEntry(
         id="qwen3.5-4b-s",
@@ -378,7 +362,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="Qwen/Qwen3.5-4B",
-            description="official upstream BF16 safetensors (`Qwen/Qwen3.5-4B`)",
             revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
         ),
         local_hf_dirs=("Qwen3.5-4B",),
@@ -398,7 +381,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("qwen3.5", "vision", "fitq"),
         siblings=(
             SiblingTierSpec(
                 tier="M",
@@ -426,10 +408,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             file="Qwen3.5-4B-BF16.gguf",
             revision="e87f176479d0855a907a41277aca2f8ee7a09523",
             sha256="9e6e2841a75f503ccb330831832fd7861266e187e0dbf149a954219ccb8c197a",
-            description=(
-                "unsloth's unquantized `Qwen3.5-4B-BF16.gguf` "
-                "(`unsloth/Qwen3.5-4B-GGUF`, lossless BF16 copy of `Qwen/Qwen3.5-4B` weights)"
-            ),
         ),
         local_hf_dirs=("Qwen3.5-4B",),
         license=APACHE_2_0,
@@ -454,7 +432,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("qwen3.5", "vision", "mtp"),
         siblings=(
             SiblingTierSpec(
                 tier="S",
@@ -479,7 +456,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="google/gemma-4-E2B-it",
-            description="official upstream BF16 safetensors (`google/gemma-4-E2B-it`)",
             revision="4adf15748de9e1a0097b6274cee9c15836c41c37",
         ),
         local_hf_dirs=("gemma-4-E2B-it-qat-q4_0-unquantized", "gemma-4-E2B-it"),
@@ -499,7 +475,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("gemma4", "vision", "fitq"),
         siblings=(
             SiblingTierSpec(
                 tier="M",
@@ -524,10 +499,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="google/gemma-4-E2B-it-qat-q4_0-unquantized",
-            description=(
-                "official Google 4-bit QAT safetensors "
-                "(`google/gemma-4-E2B-it-qat-q4_0-unquantized`, Apache-2.0)"
-            ),
             revision="6befbaca7398925921802abd1f277b495b78b738",
         ),
         local_hf_dirs=("gemma-4-E2B-it-qat-q4_0-unquantized", "gemma-4-E2B-it"),
@@ -556,7 +527,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("gemma4", "vision", "speculative"),
         siblings=(
             SiblingTierSpec(
                 tier="S",
@@ -581,7 +551,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="google/gemma-4-E4B-it",
-            description="official upstream BF16 safetensors (`google/gemma-4-E4B-it`)",
             revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
         ),
         local_hf_dirs=("gemma-4-E4B-it-qat-q4_0-unquantized", "gemma-4-E4B-it"),
@@ -601,7 +570,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("gemma4", "vision", "fitq"),
         siblings=(
             SiblingTierSpec(
                 tier="L",
@@ -626,10 +594,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="google/gemma-4-E4B-it-qat-q4_0-unquantized",
-            description=(
-                "official Google 4-bit QAT safetensors "
-                "(`google/gemma-4-E4B-it-qat-q4_0-unquantized`, Apache-2.0)"
-            ),
             revision="476025a01dbf99361c062bbeca3d6a76bb4c4566",
         ),
         local_hf_dirs=("gemma-4-E4B-it-qat-q4_0-unquantized", "gemma-4-E4B-it"),
@@ -658,7 +622,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("gemma4", "vision", "speculative"),
         siblings=(
             SiblingTierSpec(
                 tier="M",
@@ -683,7 +646,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
-            description="official upstream BF16 safetensors (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`)",
             revision="d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be",
         ),
         local_hf_dirs=("Nemotron-Dory2.0-4B", "nemotron-dory2-4b-bf16"),
@@ -699,7 +661,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("dory2", "nemotron", "looped", "fitq"),
         siblings=(
             SiblingTierSpec(
                 tier="M",
@@ -724,7 +685,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
-            description="official upstream BF16 safetensors (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`)",
             revision="d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be",
         ),
         local_hf_dirs=("Nemotron-Dory2.0-4B", "nemotron-dory2-4b-bf16"),
@@ -740,7 +700,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
-        extra_tags=("dory2", "nemotron", "looped"),
         siblings=(
             SiblingTierSpec(
                 tier="S",
@@ -765,7 +724,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="Qwen/Qwen4-35B-A3B",
-            description="official upstream BF16 safetensors (`Qwen/Qwen4-35B-A3B`)",
         ),
         local_hf_dirs=("Qwen4-35B-A3B",),
         license=APACHE_2_0,
@@ -783,7 +741,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "Routed experts stream from storage through an elastic two-tier cache; "
             "unrotated Q4_G32 trunk runs native Hexagon HMX prefill."
         ),
-        extra_tags=("qwen4", "moe", "fitq"),
+        extra_tags=("moe",),
         siblings=(
             SiblingTierSpec(
                 tier="L",
@@ -808,7 +766,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         weights_source=WeightsSource(
             kind="bf16_safetensors",
             repo="Qwen/Qwen4-35B-A3B",
-            description="official upstream BF16 safetensors (`Qwen/Qwen4-35B-A3B`)",
         ),
         local_hf_dirs=("Qwen4-35B-A3B",),
         license=APACHE_2_0,
@@ -826,7 +783,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "Routed experts stream from storage through an elastic two-tier cache; "
             "unrotated Q4_G32 trunk runs native Hexagon HMX prefill."
         ),
-        extra_tags=("qwen4", "moe", "fitq"),
+        extra_tags=("moe",),
         siblings=(
             SiblingTierSpec(
                 tier="M",
