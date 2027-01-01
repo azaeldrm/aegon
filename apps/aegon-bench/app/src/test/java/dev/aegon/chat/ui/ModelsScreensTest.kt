@@ -18,6 +18,9 @@ import androidx.compose.ui.test.performTextInput
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.device.DeviceProfile
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ContextLimit
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.CatalogState
 import dev.aegon.chat.models.CatalogSyncErrorKind
@@ -25,6 +28,7 @@ import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.ModelPreset
 import dev.aegon.chat.models.ModelTier
+import dev.aegon.chat.settings.AppSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -77,6 +81,11 @@ class ModelsScreensTest {
     device: DeviceProfile = s24Ultra,
     actions: ModelsActions = SampleData.modelsActions,
     nowMs: Long = fixedNowMs,
+    contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
+    backend: Backend? = null,
+    contextOverrides: Map<String, Int> = emptyMap(),
+    lastFitContexts: Map<String, Int> = emptyMap(),
+    engineState: EngineState = EngineState(),
   ) = AppShell(tab = AppTab.MODELS, onTabChange = {}) {
     ModelsScreen(
       state = state,
@@ -85,7 +94,12 @@ class ModelsScreensTest {
       page = page,
       onPageChange = {},
       actions = actions,
+      contextSize = contextSize,
+      backend = backend,
       nowMs = nowMs,
+      contextOverrides = contextOverrides,
+      lastFitContexts = lastFitContexts,
+      engineState = engineState,
     )
   }
 
@@ -295,6 +309,104 @@ class ModelsScreensTest {
       rule.onNodeWithText("futurellm-2b").assertIsDisplayed()
       rule.onNodeWithText("Needs app update").assertIsDisplayed()
       assertTrue(rule.onAllNodes(hasText("Get")).fetchSemanticsNodes().isEmpty())
+    }
+  }
+
+  @Test
+  fun installedCardsShowContextStatesAndInvokeCallback() {
+    val overrides = mapOf(
+      SampleData.gemma.id to 32768,
+      SampleData.lfm.id to AppSettings.CONTEXT_MAX,
+    )
+    val lastFit = mapOf(SampleData.lfm.id to 12288)
+    val steppedEngine = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 8192,
+      requestedContextLen = 32768,
+      contextLimit = ContextLimit.MEMORY,
+      modelContextLimit = 32768,
+      loadId = 1L,
+    )
+    harness.each("models-installed-context", Look.ALL) {
+      Models(
+        state = SampleData.models,
+        page = ModelsPage.INSTALLED,
+        contextSize = 16384,
+        contextOverrides = overrides,
+        lastFitContexts = lastFit,
+        engineState = steppedEngine,
+      )
+    }
+    harness.assertClean()
+
+    var openedModelId: String? = null
+    val contextActions = ModelsActions(
+      {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+      onOpenContext = { openedModelId = it.id },
+    )
+    harness.interact({
+      Models(
+        state = SampleData.models,
+        page = ModelsPage.INSTALLED,
+        actions = contextActions,
+        contextSize = 16384,
+        contextOverrides = overrides,
+        lastFitContexts = lastFit,
+        engineState = steppedEngine,
+      )
+    }) {
+      rule.onNodeWithContentDescription(
+        "Context length 32K, running at 8192 to fit free memory. Change",
+      ).assertIsDisplayed().performClick()
+      rule.runOnIdle { assertEquals(SampleData.gemma.id, openedModelId) }
+      rule.onNodeWithContentDescription(
+        "Context length Max, last fit 12288, set for this model. Change",
+      ).assertIsDisplayed()
+      rule.onNodeWithContentDescription(
+        "Context length 16K, default. Change",
+      ).assertIsDisplayed()
+    }
+
+    val loadedMaxEngine = EngineState(
+      loadedModelPath = SampleData.lfm.file.absolutePath,
+      requestedBackend = Backend.VULKAN,
+      activeBackend = Backend.VULKAN,
+      contextLen = 8192,
+      requestedContextLen = AppSettings.CONTEXT_MAX,
+      contextLimit = ContextLimit.MEMORY,
+      modelContextLimit = 32768,
+      loadId = 2L,
+    )
+    harness.interact({
+      Models(
+        state = SampleData.models,
+        page = ModelsPage.INSTALLED,
+        contextSize = 16384,
+        contextOverrides = mapOf(SampleData.lfm.id to AppSettings.CONTEXT_MAX),
+        engineState = loadedMaxEngine,
+      )
+    }) {
+      rule.onNodeWithText("ctx Max · 8192", useUnmergedTree = true).assertIsDisplayed()
+      rule.onNodeWithContentDescription("Context length Max, running at 8192. Change").assertIsDisplayed()
+    }
+  }
+
+  @Test
+  fun browseHidesContextCapTagWhenDefaultIsMax() {
+    harness.interact({
+      Models(
+        state = SampleData.noModels,
+        page = ModelsPage.BROWSE,
+        device = s21Fe,
+        contextSize = AppSettings.CONTEXT_MAX,
+        backend = Backend.VULKAN,
+      )
+    }) {
+      assertTrue(
+        rule.onAllNodesWithText("Up to", substring = true).fetchSemanticsNodes().isEmpty(),
+      )
     }
   }
 }

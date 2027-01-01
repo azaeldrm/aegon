@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -299,6 +300,64 @@ internal object LocalServerLifecyclePolicy {
       }
     }
     return result is EngineAcquireResult.Acquired && result.value
+  }
+}
+
+internal class BackgroundGraceController(
+  private val scope: CoroutineScope,
+  private val graceMs: Long = BACKGROUND_RELEASE_GRACE_MS,
+  private val isServerActive: () -> Boolean,
+  private val shouldSchedule: () -> Boolean,
+  private val onRelease: () -> Unit,
+) {
+  private var pendingJob: Job? = null
+
+  val hasPendingRelease: Boolean
+    get() = pendingJob?.isActive == true
+
+  fun onForeground() {
+    cancel()
+  }
+
+  fun onBackground(): Boolean {
+    cancel()
+    if (isServerActive() || !shouldSchedule()) return false
+    schedule()
+    return true
+  }
+
+  fun onTurnCompletedInBackground(): Boolean {
+    if (isServerActive()) return false
+    if (hasPendingRelease) return true
+    if (!shouldSchedule()) return false
+    schedule()
+    return true
+  }
+
+  fun onImmediateMemoryPressure(): Boolean {
+    cancel()
+    if (isServerActive()) return false
+    onRelease()
+    return true
+  }
+
+  fun cancel() {
+    pendingJob?.cancel()
+    pendingJob = null
+  }
+
+  private fun schedule() {
+    pendingJob = scope.launch {
+      delay(graceMs)
+      pendingJob = null
+      if (!isServerActive()) {
+        onRelease()
+      }
+    }
+  }
+
+  companion object {
+    const val BACKGROUND_RELEASE_GRACE_MS = 15_000L
   }
 }
 

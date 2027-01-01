@@ -1,6 +1,7 @@
 package dev.aegon.chat.ui
 
 import android.content.ClipData
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -28,21 +29,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.R
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ContextLimit
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.models.CatalogState
@@ -65,6 +73,7 @@ import dev.aegon.chat.models.profileLabel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.models.shortName
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.contextLabel
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonCard
 import dev.aegon.chat.ui.components.AegonDialog
@@ -108,6 +117,7 @@ class ModelsActions(
   val onRefreshCatalog: () -> Unit,
   val onRescan: () -> Unit,
   val onDismissNotice: () -> Unit,
+  val onOpenContext: (InstalledModel) -> Unit = {},
 )
 
 private sealed interface Confirm {
@@ -128,6 +138,9 @@ fun ModelsScreen(
   contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
   backend: Backend? = null,
   nowMs: Long = System.currentTimeMillis(),
+  contextOverrides: Map<String, Int> = emptyMap(),
+  lastFitContexts: Map<String, Int> = emptyMap(),
+  engineState: EngineState = EngineState(),
 ) {
   var confirm by remember { mutableStateOf<Confirm?>(null) }
   var showLinkDialog by rememberSaveable { mutableStateOf(false) }
@@ -189,6 +202,10 @@ fun ModelsScreen(
         ModelsPage.INSTALLED -> installed(
           state = state,
           actions = actions,
+          contextSize = contextSize,
+          contextOverrides = contextOverrides,
+          lastFitContexts = lastFitContexts,
+          engineState = engineState,
           onBrowse = { onPageChange(ModelsPage.BROWSE) },
           onDelete = { confirm = Confirm.Delete(it) },
         )
@@ -319,6 +336,10 @@ private fun ReadyCard(
 private fun LazyListScope.installed(
   state: ModelManagerUiState,
   actions: ModelsActions,
+  contextSize: Int,
+  contextOverrides: Map<String, Int>,
+  lastFitContexts: Map<String, Int>,
+  engineState: EngineState,
   onBrowse: () -> Unit,
   onDelete: (InstalledModel) -> Unit,
 ) {
@@ -330,6 +351,11 @@ private fun LazyListScope.installed(
       model = model,
       isActive = model.id == state.activeModel?.id,
       canDelete = !state.isInUse(model.id),
+      contextSize = contextSize,
+      contextOverrides = contextOverrides,
+      lastFitContexts = lastFitContexts,
+      engineState = engineState,
+      onOpenContext = { actions.onOpenContext(model) },
       onMakeActive = { actions.onSelectModel(model.id) },
       onDelete = { onDelete(model) },
     )
@@ -421,6 +447,11 @@ private fun InstalledCard(
   model: InstalledModel,
   isActive: Boolean,
   canDelete: Boolean,
+  contextSize: Int,
+  contextOverrides: Map<String, Int>,
+  lastFitContexts: Map<String, Int>,
+  engineState: EngineState,
+  onOpenContext: () -> Unit,
   onMakeActive: () -> Unit,
   onDelete: () -> Unit,
 ) {
@@ -448,14 +479,112 @@ private fun InstalledCard(
         AegonTag("GPU only")
       }
     }
-    FlowRow(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
-      if (!isActive) AegonButton("Make active", onMakeActive, small = true)
+    InstalledActionsRow(
+      leading = {
+        ContextLink(
+          model = model,
+          contextSize = contextSize,
+          contextOverrides = contextOverrides,
+          lastFitContexts = lastFitContexts,
+          engineState = engineState,
+          onOpenContext = onOpenContext,
+        )
+      },
+      trailing = {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
+          if (!isActive) AegonButton("Make active", onMakeActive, small = true)
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun InstalledActionsRow(
+  leading: @Composable () -> Unit,
+  trailing: @Composable () -> Unit,
+) {
+  Layout(
+    modifier = Modifier.fillMaxWidth(),
+    contents = listOf(leading, trailing),
+  ) { (leadingMeasurables, trailingMeasurables), constraints ->
+    val gapPx = 8.dp.roundToPx()
+    val maxW = constraints.maxWidth
+    val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+    val leadingPlaceable = leadingMeasurables.first().measure(childConstraints)
+    val trailingPlaceable = trailingMeasurables.first().measure(childConstraints)
+    val sameLine = leadingPlaceable.width + gapPx + trailingPlaceable.width <= maxW
+    if (sameLine) {
+      val h = maxOf(leadingPlaceable.height, trailingPlaceable.height)
+      layout(maxW, h) {
+        leadingPlaceable.placeRelative(0, (h - leadingPlaceable.height) / 2)
+        trailingPlaceable.placeRelative(maxW - trailingPlaceable.width, (h - trailingPlaceable.height) / 2)
+      }
+    } else {
+      val h = leadingPlaceable.height + gapPx + trailingPlaceable.height
+      layout(maxW, h) {
+        leadingPlaceable.placeRelative(0, 0)
+        trailingPlaceable.placeRelative(maxW - trailingPlaceable.width, leadingPlaceable.height + gapPx)
+      }
     }
+  }
+}
+
+@Composable
+private fun ContextLink(
+  model: InstalledModel,
+  contextSize: Int,
+  contextOverrides: Map<String, Int>,
+  lastFitContexts: Map<String, Int>,
+  engineState: EngineState,
+  onOpenContext: () -> Unit,
+) {
+  val c = Aegon.colors
+  val isOwn = model.id in contextOverrides
+  val choice = contextOverrides[model.id] ?: contextSize
+  val isLoadedMatch = engineState.isLoaded &&
+    engineState.loadedModelPath == model.file.absolutePath &&
+    engineState.requestedContextLen == choice
+  val lastFit = lastFitContexts[model.id]
+  val valueText = when {
+    isLoadedMatch && choice == AppSettings.CONTEXT_MAX -> "Max · ${engineState.contextLen}"
+    isLoadedMatch && engineState.contextLimit == ContextLimit.MEMORY ->
+      "${contextLabel(choice)} → ${engineState.contextLen}"
+    !isLoadedMatch && choice == AppSettings.CONTEXT_MAX && lastFit != null -> "Max · $lastFit"
+    else -> contextLabel(choice)
+  }
+  val spoken = when {
+    isLoadedMatch && engineState.contextLimit == ContextLimit.MEMORY && choice != AppSettings.CONTEXT_MAX ->
+      "Context length ${contextLabel(choice)}, running at ${engineState.contextLen} to fit free memory. Change"
+    isLoadedMatch && choice == AppSettings.CONTEXT_MAX ->
+      "Context length Max, running at ${engineState.contextLen}. Change"
+    !isLoadedMatch && choice == AppSettings.CONTEXT_MAX && lastFit != null ->
+      "Context length Max, last fit $lastFit, ${if (isOwn) "set for this model" else "default"}. Change"
+    isOwn -> "Context length ${contextLabel(choice)}, set for this model. Change"
+    else -> "Context length ${contextLabel(choice)}, default. Change"
+  }
+  Row(
+    modifier = Modifier
+      .clickable(role = Role.Button, onClick = onOpenContext)
+      .heightIn(min = 34.dp)
+      .clearAndSetSemantics { contentDescription = spoken },
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = buildAnnotatedString {
+        withStyle(SpanStyle(color = c.textMuted)) { append("ctx ") }
+        withStyle(SpanStyle(color = if (isOwn) c.text else c.textMuted)) { append(valueText) }
+      },
+      style = AegonType.monoValue,
+      maxLines = 1,
+      softWrap = false,
+    )
+    AegonIcon(R.drawable.ic_chevron, null, size = 14.dp, tint = c.textMuted)
   }
 }
 
@@ -725,9 +854,6 @@ private fun familyDisplayName(family: ChatTemplateFamily): String = when (family
   ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> ""
 }
 
-private fun contextLabel(tokens: Int): String =
-  if (tokens % 1024 == 0) "${tokens / 1024}K" else tokens.toString()
-
 private fun browseSizeText(entry: BrowseEntry): String {
   val preset = entry.preset
   val drafter = preset.drafter
@@ -767,6 +893,7 @@ private fun browseEntries(
     val contextCapLabel = if (
       fits &&
       !preset.isMoE &&
+      contextSize != AppSettings.CONTEXT_MAX &&
       !DeviceFit.fitsInRam(preset, effectiveProfile, device.totalRamBytes, contextSize, backend)
     ) {
       DeviceFit.maxFittingContext(

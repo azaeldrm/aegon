@@ -25,6 +25,7 @@ import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonNativeLoadState
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DspAssets
+import dev.aegon.chat.engine.EngineReloadSignal
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.models.CatalogRepository
@@ -46,6 +47,7 @@ import dev.aegon.chat.models.TransferOrigin
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UserText
 import dev.aegon.chat.models.shortName
+import dev.aegon.chat.server.BackgroundGraceController
 import dev.aegon.chat.server.EngineGate
 import dev.aegon.chat.server.LocalServerControlAction
 import dev.aegon.chat.server.LocalServerController
@@ -77,6 +79,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -185,7 +188,10 @@ class AegonChatApp : Application() {
     private set
   lateinit var engine: AegonEngine
     private set
+  internal val reloadSignal = EngineReloadSignal()
   internal lateinit var engineGate: EngineGate
+    private set
+  internal lateinit var backgroundGraceController: BackgroundGraceController
     private set
   lateinit var chatController: ChatController
     private set
@@ -285,7 +291,12 @@ class AegonChatApp : Application() {
     )
     engine = AegonEngine(this)
     engineGate = EngineGate()
-    chatController = ChatController(engine = engine, scope = appScope, gate = engineGate)
+    chatController = ChatController(
+      engine = engine,
+      scope = appScope,
+      gate = engineGate,
+      reloadSignal = reloadSignal,
+    )
     serverSession = ServerSession(
       engine = engine,
       gate = engineGate,
@@ -296,6 +307,7 @@ class AegonChatApp : Application() {
       },
       activeModel = { _modelManagerState.value.activeModel },
       settings = { settings.value },
+      reloadSignal = reloadSignal,
     )
     networkAddressMonitor = NetworkAddressMonitor(this, appScope)
     localServerController = LocalServerController(
@@ -305,6 +317,27 @@ class AegonChatApp : Application() {
       tokenProvider = { liveServerToken.get() },
       vpnAddressesProvider = { networkAddressMonitor.currentVpnAddresses() },
     )
+    backgroundGraceController = BackgroundGraceController(
+      scope = appScope,
+      isServerActive = { localServerController.isRunningOrStarting },
+      shouldSchedule = { chatController.isBusy || engine.isLoaded },
+      onRelease = { chatController.releaseEngine(fromBackground = true) },
+    )
+    appScope.launch {
+      engine.state
+        .distinctUntilChangedBy { it.loadId to it.isLoaded }
+        .collect { st ->
+          if (!st.isLoaded) {
+            reloadSignal.clear()
+          } else if (st.loadId > 0L && st.requestedContextLen == AppSettings.CONTEXT_MAX && st.loadedModelPath != null) {
+            val modelId = _modelManagerState.value.installed
+              .firstOrNull { it.file.absolutePath == st.loadedModelPath }
+              ?.id
+              ?: File(st.loadedModelPath).name
+            settingsStore.setLastFitContext(modelId, st.contextLen)
+          }
+        }
+    }
     bench = BenchController(
       engine = NativeBenchEngine(this),
       probe = AndroidDeviceProbe(this),
@@ -366,6 +399,7 @@ class AegonChatApp : Application() {
         isAppInForeground = true
         idleReleaseJob?.cancel()
         idleReleaseJob = null
+        backgroundGraceController.onForeground()
         networkAddressMonitor.refresh()
         refreshModels(adoptExternal = true)
       }
@@ -376,7 +410,7 @@ class AegonChatApp : Application() {
         idleReleaseJob = null
         bench.onBackground()
         when (LocalServerLifecyclePolicy.onAppBackground(localServerController.isRunningOrStarting)) {
-          LocalServerLifecyclePolicy.OnStopAction.RELEASE_ENGINE -> chatController.releaseEngine()
+          LocalServerLifecyclePolicy.OnStopAction.RELEASE_ENGINE -> backgroundGraceController.onBackground()
           LocalServerLifecyclePolicy.OnStopAction.KEEP_ENGINE_STOP_CHAT -> chatController.stopGeneration()
         }
       }
@@ -429,12 +463,16 @@ class AegonChatApp : Application() {
       }
     }
     if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
-      appScope.launch {
-        LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(
-          serverActive = localServerController.isRunningOrStarting,
-          gate = engineGate,
-          engine = engine,
-        )
+      if (!isAppInForeground && !localServerController.isRunningOrStarting) {
+        backgroundGraceController.onImmediateMemoryPressure()
+      } else {
+        appScope.launch {
+          LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(
+            serverActive = localServerController.isRunningOrStarting,
+            gate = engineGate,
+            engine = engine,
+          )
+        }
       }
     }
   }
@@ -448,12 +486,16 @@ class AegonChatApp : Application() {
     if (freed > 0L) {
       Log.i(TAG, "onLowMemory: freed ${freed / (1024L * 1024L)} MiB T2 expert RAM")
     }
-    appScope.launch {
-      LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(
-        serverActive = localServerController.isRunningOrStarting,
-        gate = engineGate,
-        engine = engine,
-      )
+    if (!isAppInForeground && !localServerController.isRunningOrStarting) {
+      backgroundGraceController.onImmediateMemoryPressure()
+    } else {
+      appScope.launch {
+        LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(
+          serverActive = localServerController.isRunningOrStarting,
+          gate = engineGate,
+          engine = engine,
+        )
+      }
     }
   }
 
@@ -470,6 +512,7 @@ class AegonChatApp : Application() {
 
   private suspend fun makeRoomForBench(): Boolean {
     idleReleaseJob?.cancel()
+    backgroundGraceController.cancel()
     chatController.releaseEngine().join()
     if (!_modelManagerState.value.isTransferActive) return true
     pauseActiveTransfer()
@@ -579,6 +622,7 @@ class AegonChatApp : Application() {
       withContext(Dispatchers.IO) {
         modelStore.deleteModel(modelId)
       }
+      settingsStore.clearModelContextSettings(modelId)
       val installed = withContext(Dispatchers.IO) { modelStore.listInstalled() }
       val nextActive = modelStore.activeModel(installed)
       if (wasActive) {
@@ -913,6 +957,14 @@ class AegonChatApp : Application() {
     appScope.launch { settingsStore.setContextSize(value) }
   }
 
+  fun updateModelContextSize(modelId: String, value: Int?) {
+    appScope.launch { settingsStore.setModelContextSize(modelId, value) }
+  }
+
+  fun requestContextReload(modelPath: String) {
+    reloadSignal.request(modelPath)
+  }
+
   fun updateSpeculativeDecoding(enabled: Boolean) {
     appScope.launch { settingsStore.setSpeculativeDecoding(enabled) }
   }
@@ -1101,6 +1153,7 @@ class AegonChatApp : Application() {
   private fun startLocalServerServiceNow(port: Int, access: LocalServerAccess): String? {
     idleReleaseJob?.cancel()
     idleReleaseJob = null
+    backgroundGraceController.cancel()
     pendingServerStartJob?.cancel()
     pendingServerStartJob = null
     serverStartPending.set(true)
@@ -1119,6 +1172,7 @@ class AegonChatApp : Application() {
     if (_modelManagerState.value.installed.isEmpty()) return
     idleReleaseJob?.cancel()
     idleReleaseJob = null
+    backgroundGraceController.cancel()
     pendingServerStartJob?.cancel()
     pendingServerStartJob = null
     if (access != LocalServerAccess.LOOPBACK) {
@@ -1249,6 +1303,10 @@ class AegonChatApp : Application() {
 
   private fun scheduleIdleRelease() {
     idleReleaseJob?.cancel()
+    if (!isAppInForeground && !localServerController.isRunningOrStarting) {
+      backgroundGraceController.onTurnCompletedInBackground()
+      return
+    }
     idleReleaseJob = appScope.launch {
       delay(IDLE_RELEASE_TIMEOUT_MS)
       if (LocalServerLifecyclePolicy.shouldReleaseOnIdleTimeout(

@@ -41,6 +41,7 @@ import dev.aegon.chat.ui.BenchActions
 import dev.aegon.chat.ui.BenchRunningDialog
 import dev.aegon.chat.ui.BenchScreen
 import dev.aegon.chat.ui.ChatScreen
+import dev.aegon.chat.ui.ContextSheetContent
 import dev.aegon.chat.ui.FirstRunPane
 import dev.aegon.chat.ui.KeepScreenOn
 import dev.aegon.chat.ui.LocalServerActions
@@ -105,12 +106,14 @@ class MainActivity : ComponentActivity() {
         val localServerState by chatApp.localServerController.state.collectAsStateWithLifecycle()
         val reachableAddresses by chatApp.reachableAddresses.collectAsStateWithLifecycle()
         val gateOwner by chatApp.engineGate.owner.collectAsStateWithLifecycle()
+        val reloadPendingPath by chatApp.reloadSignal.pendingPath.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
         var showLocalServer by rememberSaveable { mutableStateOf(requestedLocalServer) }
         var showBenchRunning by remember { mutableStateOf(false) }
         var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
         var showBackends by rememberSaveable { mutableStateOf(false) }
+        var contextSheetModelId by rememberSaveable { mutableStateOf<String?>(null) }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
         var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -226,6 +229,7 @@ class MainActivity : ComponentActivity() {
           onRefreshCatalog = { chatApp.refreshCatalog(force = true) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
+          onOpenContext = { contextSheetModelId = it.id },
         )
 
         LaunchedEffect(tab, modelsPage) {
@@ -289,6 +293,9 @@ class MainActivity : ComponentActivity() {
               actions = modelsActions,
               contextSize = settings.contextSize,
               backend = settings.backend,
+              contextOverrides = settings.contextOverrides,
+              lastFitContexts = settings.lastFitContexts,
+              engineState = engineState,
             )
 
             AppTab.SETTINGS -> if (showLocalServer) {
@@ -368,6 +375,7 @@ class MainActivity : ComponentActivity() {
                 waitingForLocalServer = waitingForLocalServer,
                 onOpenModels = { tab = AppTab.MODELS },
                 onOpenBackends = { showBackends = true },
+                onOpenContext = { active?.let { contextSheetModelId = it.id } },
                 canAttachImages = canAttachImages,
                 attachedImages = pendingImages,
                 attachmentError = attachmentError,
@@ -417,6 +425,20 @@ class MainActivity : ComponentActivity() {
                 chatApp.updateBackend(it)
                 showBackends = false
               },
+            )
+          }
+        }
+
+        val sheetModel = contextSheetModelId?.let { id -> modelState.installed.firstOrNull { it.id == id } }
+        if (sheetModel != null) {
+          AegonSheet(onDismiss = { contextSheetModelId = null }) {
+            ContextSheetContent(
+              model = sheetModel,
+              settings = settings,
+              engineState = engineState,
+              reloadPending = reloadPendingPath == sheetModel.file.absolutePath,
+              onSetOverride = { choice -> chatApp.updateModelContextSize(sheetModel.id, choice) },
+              onReload = { chatApp.requestContextReload(sheetModel.file.absolutePath) },
             )
           }
         }

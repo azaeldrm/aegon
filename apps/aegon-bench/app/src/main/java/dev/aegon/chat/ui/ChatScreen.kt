@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,22 +67,30 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.R
 import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ChatEngineStatus
+import dev.aegon.chat.chat.ChatErrorKind
 import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.chat.TurnStatsFormatter
+import dev.aegon.chat.engine.AegonEngine
+import dev.aegon.chat.engine.ContextLimit
 import dev.aegon.chat.engine.EngineState
+import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.UserText
 import dev.aegon.chat.models.shortLabel
@@ -91,6 +100,7 @@ import dev.aegon.chat.scroll.ScrollFollowAction
 import dev.aegon.chat.scroll.ScrollFollowEvent
 import dev.aegon.chat.scroll.ScrollFollowState
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.contextLabel
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonIcon
 import dev.aegon.chat.ui.components.AegonIconButton
@@ -158,9 +168,19 @@ fun ChatScreen(
   canSendNow: () -> Boolean = { true },
   waitingForLocalServer: Boolean = false,
   engineState: EngineState = EngineState(),
+  onOpenContext: () -> Unit = {},
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   var showAttachSheet by rememberSaveable { mutableStateOf(false) }
+  var dismissedMemoryLoadId by rememberSaveable { mutableLongStateOf(-1L) }
+  val modelChoice = settings.contextChoice(activeModel?.id)
+  val activeMatchesLoaded = activeModel != null &&
+    engineState.isLoaded &&
+    engineState.loadedModelPath == activeModel.file.absolutePath
+  val loadedMatchesChoice = activeMatchesLoaded && engineState.requestedContextLen == modelChoice
+  val isFixedMemoryReduced = loadedMatchesChoice &&
+    engineState.contextLimit == ContextLimit.MEMORY &&
+    modelChoice != AppSettings.CONTEXT_MAX
   val isBusy = waitingForLocalServer ||
     engineStatus is ChatEngineStatus.Loading ||
     engineStatus is ChatEngineStatus.Generating
@@ -378,7 +398,12 @@ fun ChatScreen(
       EmptyChatPane(
         canSend = activeModel != null && !isBusy,
         modifier = Modifier.weight(1f),
-        onSuggestion = { prompt -> if (!isBusy && canSendNow()) onSend(prompt) },
+        onSuggestion = { prompt ->
+          if (!isBusy && canSendNow()) {
+            if (isFixedMemoryReduced) dismissedMemoryLoadId = engineState.loadId
+            onSend(prompt)
+          }
+        },
       )
     } else {
       Box(
@@ -403,6 +428,7 @@ fun ChatScreen(
                 isLoadingModel = msg.isStreaming && engineStatus is ChatEngineStatus.Loading,
                 isWaitingForServer = msg.isStreaming && waitingForLocalServer,
                 onRegenerate = onRegenerate.takeIf { msg.id == lastMsg?.id && !isBusy && activeModel != null },
+                onOpenModels = onOpenModels,
               )
               ChatRole.SYSTEM -> Unit
             }
@@ -431,39 +457,46 @@ fun ChatScreen(
 
     Column(
       modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      if (hasUnsupportedImages) {
-        UnsupportedImagesBanner(
-          modelName = activeModel.shortName,
-          onClear = onClearImages,
-        )
-      }
-      if (attachmentError != null) {
-        NoticeRow(
-          text = attachmentError,
-          color = Aegon.colors.err,
-          onDismiss = onDismissAttachmentError,
-        )
-      }
-      val activeMatchesLoaded = activeModel != null &&
-        engineState.isLoaded &&
-        engineState.loadedModelPath == activeModel.file.absolutePath
-      val displayedContextSize = if (activeMatchesLoaded) engineState.contextLen else settings.contextSize
-      val contextLimitNote = if (activeMatchesLoaded) engineState.contextLimitNote() else null
-      if (contextLimitNote != null) {
-        Text(
-          text = contextLimitNote,
-          style = AegonType.caption,
-          color = Aegon.colors.textMuted,
-          modifier = Modifier.padding(horizontal = 4.dp),
-        )
+      val showMemoryNote = isFixedMemoryReduced && engineState.loadId != dismissedMemoryLoadId
+      if (hasUnsupportedImages || attachmentError != null || showMemoryNote) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (hasUnsupportedImages) {
+            UnsupportedImagesBanner(
+              modelName = activeModel.shortName,
+              onClear = onClearImages,
+            )
+          }
+          if (attachmentError != null) {
+            NoticeRow(
+              text = attachmentError,
+              color = Aegon.colors.err,
+              onDismiss = onDismissAttachmentError,
+            )
+          }
+          if (showMemoryNote) {
+            Text(
+              text = "Running at ${engineState.contextLen} instead of ${contextLabel(modelChoice)} to fit free memory.",
+              style = AegonType.caption,
+              color = Aegon.colors.textMuted,
+              modifier = Modifier.padding(horizontal = 4.dp),
+            )
+          }
+        }
       }
       TelemetryLine(
         messages = messages,
         engineStatus = engineStatus,
-        contextSize = displayedContextSize,
+        hasActiveModel = activeModel != null,
+        modelChoice = modelChoice,
+        loadedMatchesChoice = loadedMatchesChoice,
+        loadedContextLen = engineState.contextLen,
+        isFixedMemoryReduced = isFixedMemoryReduced,
         waitingForLocalServer = waitingForLocalServer,
+        onOpenContext = {
+          if (isFixedMemoryReduced) dismissedMemoryLoadId = engineState.loadId
+          onOpenContext()
+        },
       )
       ChatComposerBar(
         value = draft,
@@ -483,6 +516,7 @@ fun ChatScreen(
             if (attachedImages.isNotEmpty()) ChatController.DEFAULT_IMAGE_PROMPT else ""
           }
           if (text.isNotEmpty() && !isBusy && activeModel != null && !hasUnsupportedImages && canSendNow()) {
+            if (isFixedMemoryReduced) dismissedMemoryLoadId = engineState.loadId
             draft = ""
             onSend(text)
           }
@@ -531,10 +565,14 @@ private fun ChatTopBar(
     titleClickLabel = "Open models",
   ) {
     if (waitingForLocalServer) {
+      val pillBackend = (engineStatus as? ChatEngineStatus.Ready)?.backend
+        ?: activeModel?.let { DeviceFit.resolveChatBackend(it.vulkanOnly, settings.backend) }
+        ?: settings.backend
       BackendPill(
-        backend = (engineStatus as? ChatEngineStatus.Ready)?.backend?.name ?: settings.backend.name,
+        backend = pillBackend.name,
         note = "waiting",
         active = true,
+        dotBackend = pillBackend,
         onClick = onOpenBackends,
       )
     } else {
@@ -547,12 +585,14 @@ private fun ChatTopBar(
           backend = engineStatus.backend.name,
           note = "loading",
           active = true,
+          dotBackend = engineStatus.backend,
           onClick = onOpenBackends,
         )
         is ChatEngineStatus.Ready -> BackendPill(
           backend = engineStatus.backend.name,
           rate = lastRate,
           active = true,
+          dotBackend = engineStatus.backend,
           onClick = onOpenBackends,
         )
         is ChatEngineStatus.Generating -> BackendPill(
@@ -560,6 +600,7 @@ private fun ChatTopBar(
           rate = engineStatus.tokensPerSec,
           rateLive = true,
           active = true,
+          dotBackend = engineStatus.backend,
           onClick = onOpenBackends,
         )
         is ChatEngineStatus.Error -> BackendPill(
@@ -577,9 +618,15 @@ private fun ChatTopBar(
 private fun TelemetryLine(
   messages: List<ChatUiMessage>,
   engineStatus: ChatEngineStatus,
-  contextSize: Int,
+  hasActiveModel: Boolean,
+  modelChoice: Int,
+  loadedMatchesChoice: Boolean,
+  loadedContextLen: Int,
+  isFixedMemoryReduced: Boolean,
   waitingForLocalServer: Boolean = false,
+  onOpenContext: () -> Unit = {},
 ) {
+  val c = Aegon.colors
   val stats = messages.lastOrNull { it.stats != null }?.stats
   val left = when {
     waitingForLocalServer -> "Waiting for the local server"
@@ -596,30 +643,72 @@ private fun TelemetryLine(
     }
   }
   val used = when {
+    !loadedMatchesChoice -> "0"
     engineStatus is ChatEngineStatus.Generating -> "—"
     stats?.contextTokensEstimated == true -> "~${stats.contextTokens ?: 0}"
     else -> "${stats?.contextTokens ?: 0}"
+  }
+  val totalText = when {
+    loadedMatchesChoice -> "$loadedContextLen"
+    modelChoice == AppSettings.CONTEXT_MAX -> "max"
+    else -> "$modelChoice"
   }
   Row(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = 4.dp),
     horizontalArrangement = Arrangement.spacedBy(12.dp),
+    verticalAlignment = Alignment.CenterVertically,
   ) {
     Text(
       text = left,
       style = AegonType.monoTag,
-      color = Aegon.colors.textMuted,
+      color = c.textMuted,
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,
       modifier = Modifier.weight(1f),
     )
-    Text(
-      text = "ctx $used / $contextSize",
-      style = AegonType.monoTag,
-      color = Aegon.colors.textMuted,
-      maxLines = 1,
-    )
+    if (hasActiveModel) {
+      val totalSpoken = when {
+        loadedMatchesChoice -> "$loadedContextLen"
+        modelChoice == AppSettings.CONTEXT_MAX -> "maximum"
+        else -> "$modelChoice"
+      }
+      val reducedSuffix = if (isFixedMemoryReduced) {
+        ", reduced from ${contextLabel(modelChoice)} to fit free memory"
+      } else {
+        ""
+      }
+      val spoken = "Context, $used of $totalSpoken tokens used$reducedSuffix. Change context length"
+      Row(
+        modifier = Modifier
+          .clickable(role = Role.Button, onClick = onOpenContext)
+          .heightIn(min = 32.dp)
+          .clearAndSetSemantics { contentDescription = spoken },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+      ) {
+        Text(
+          text = buildAnnotatedString {
+            if (isFixedMemoryReduced) {
+              withStyle(SpanStyle(color = c.warn)) { append("↓ ") }
+            }
+            withStyle(SpanStyle(color = c.text)) { append("ctx $used / $totalText") }
+          },
+          style = AegonType.monoTag,
+          maxLines = 1,
+          softWrap = false,
+        )
+        AegonIcon(R.drawable.ic_chevron, null, size = 12.dp, tint = c.textMuted)
+      }
+    } else {
+      Text(
+        text = "ctx 0 / $totalText",
+        style = AegonType.monoTag,
+        color = c.textMuted,
+        maxLines = 1,
+      )
+    }
   }
 }
 
@@ -840,14 +929,17 @@ private fun AttachSheetRow(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AssistantMessageRow(
   message: ChatUiMessage,
   isLoadingModel: Boolean,
   isWaitingForServer: Boolean = false,
   onRegenerate: (() -> Unit)?,
+  onOpenModels: () -> Unit,
 ) {
   val colors = Aegon.colors
+  val isLowMemoryError = message.error != null && message.errorKind == ChatErrorKind.LOW_MEMORY
   Row(
     modifier = Modifier.fillMaxWidth(),
     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -887,11 +979,42 @@ private fun AssistantMessageRow(
         }
       }
 
-      if (message.error != null) {
+      if (isLowMemoryError) {
+        var showDetails by rememberSaveable(message.id) { mutableStateOf(false) }
+        val minLabel = contextLabel(message.errorMinContextLen ?: AegonEngine.MIN_STEP_DOWN_CONTEXT)
+        StateText("Not enough free memory for this model", colors.err, style = AegonType.small)
+        Text(
+          "Even $minLabel of context did not fit. Close other apps and try again, or use a smaller model.",
+          style = AegonType.small,
+          color = colors.textMuted,
+        )
+        if (showDetails) {
+          SelectionContainer {
+            Text(UserText.plain(message.error), style = AegonType.monoMeta, color = colors.textMuted)
+          }
+        }
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (onRegenerate != null) {
+            AegonButton("Try again", onRegenerate, small = true)
+          }
+          AegonButton("Open Models", onOpenModels, small = true)
+          AegonButton(
+            if (showDetails) "Hide details" else "Details",
+            { showDetails = !showDetails },
+            kind = ButtonKind.GHOST,
+            small = true,
+          )
+        }
+      } else if (message.error != null && message.errorKind == ChatErrorKind.CANCELLED) {
+        StateText(UserText.plain(message.error), colors.textMuted, style = AegonType.monoMeta)
+      } else if (message.error != null) {
         StateText(UserText.plain(message.error), colors.err, style = AegonType.monoValue)
       }
 
-      if (!message.isStreaming) {
+      if (!message.isStreaming && !isLowMemoryError) {
         AnswerFooter(message = message, onRegenerate = onRegenerate)
       }
     }

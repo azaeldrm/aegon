@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import dev.aegon.chat.R
+import dev.aegon.chat.engine.Backend
 
 @Immutable
 data class AegonColors(
@@ -56,7 +57,28 @@ data class AegonColors(
   val shade: Color,
   val stopFill: Color,
   val stopInk: Color,
+  val cpu: Color,
 )
+
+@Immutable
+data class BackendInk(
+  val line: Color,
+  val fill: Color,
+  val edge: Color?,
+)
+
+val Backend.ink: BackendInk
+  @Composable
+  @ReadOnlyComposable
+  get() {
+    val c = Aegon.colors
+    return when (this) {
+      Backend.HEXAGON -> BackendInk(c.signalText, c.signal, if (c.isDark) null else c.signalText)
+      Backend.VULKAN -> BackendInk(c.text, c.text, null)
+      Backend.CPU -> BackendInk(c.cpu, c.cpu, null)
+      Backend.AUTO -> BackendInk(c.line, c.line, null)
+    }
+  }
 
 private val Ink = Color(0xFF101113)
 private val Paper = Color(0xFFF2F1EB)
@@ -80,6 +102,7 @@ val AegonDarkColors = AegonColors(
   shade = Color(0x8C000000),
   stopFill = Paper,
   stopInk = Ink,
+  cpu = Color(0xFF85888B),
 )
 
 val AegonLightColors = AegonColors(
@@ -99,6 +122,7 @@ val AegonLightColors = AegonColors(
   shade = Color(0x47101113),
   stopFill = Color(0xFFDEDDD5),
   stopInk = Ink,
+  cpu = Color(0xFF85867F),
 )
 
 @OptIn(ExperimentalTextApi::class)

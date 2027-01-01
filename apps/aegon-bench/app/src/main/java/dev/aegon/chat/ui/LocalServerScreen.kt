@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.R
 import dev.aegon.chat.engine.EngineState
+import dev.aegon.chat.engine.queryModelContextLimit
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.ModelNaming
 import dev.aegon.chat.models.shortLabel
@@ -69,8 +70,10 @@ import dev.aegon.chat.ui.components.bottomHairline
 import dev.aegon.chat.ui.components.topHairline
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal class LocalServerActions(
   val onBack: () -> Unit,
@@ -162,13 +165,29 @@ internal fun LocalServerScreen(
   val loadedLabel = loadedModel?.shortLabel
     ?: engineState.loadedModelPath?.let { ModelNaming.transferNameForFile(it) }
   val activeModel = models.activeModel ?: models.installed.firstOrNull()
+  val piModel = loadedModel ?: activeModel
   val resolvedBackend = engineState.activeBackend
-    ?: activeModel?.let { DeviceFit.resolveChatBackend(it.vulkanOnly, settings.backend) }
+    ?: piModel?.let { DeviceFit.resolveChatBackend(it.vulkanOnly, settings.backend) }
     ?: settings.backend
+  val configuredChoice = settings.contextChoice(piModel?.id)
+  var queriedModelLimit by remember(piModel?.file?.absolutePath, resolvedBackend) {
+    mutableStateOf<Int?>(null)
+  }
+  LaunchedEffect(piModel?.file?.absolutePath, resolvedBackend, engineState.isLoaded) {
+    queriedModelLimit = if (!engineState.isLoaded && piModel != null) {
+      withContext(Dispatchers.IO) {
+        queryModelContextLimit(piModel.file.absolutePath, resolvedBackend).limit
+      }
+    } else {
+      null
+    }
+  }
   val contextLimitNote = LocalServerSnippets.contextLimitNote(engineState)
+  val modelContextLine = LocalServerSnippets.modelContextLine(configuredChoice, engineState)
   val effectiveContext = LocalServerSnippets.effectiveContextTokens(
-    configuredContext = settings.contextSize,
+    configuredContext = configuredChoice,
     engineState = engineState,
+    modelLimit = queriedModelLimit,
   )
 
   val baseUrl = LocalServerSnippets.baseUrl(activePort, primaryHost)
@@ -178,7 +197,6 @@ internal fun LocalServerScreen(
   } else {
     curlSnippet
   }
-  val piModel = loadedModel ?: activeModel
   val piSnippet = LocalServerSnippets.piConfig(
     port = activePort,
     modelId = piModel?.id,
@@ -294,7 +312,7 @@ internal fun LocalServerScreen(
           }
           Text(modelText, style = AegonType.monoName, color = c.text)
           Text(
-            "Context up to $effectiveContext tokens",
+            modelContextLine,
             style = AegonType.monoMeta,
             color = c.textMuted,
           )

@@ -69,6 +69,46 @@ class SettingsScreensTest {
   }
 
   @Test
+  fun contextLengthShowsSixChoicesAndInstalledOverrideCount() {
+    val oneOverride = AppSettings(
+      contextOverrides = mapOf(
+        SampleData.gemma.id to 8192,
+        "deleted-model.aegon" to 32768,
+      ),
+    )
+    harness.each("settings-one-override", Look.ALL) {
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(oneOverride, SampleData.models, SampleData.device.name, actions)
+      }
+    }
+    harness.assertClean()
+
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(oneOverride, SampleData.models, SampleData.device.name, actions)
+      }
+    }) {
+      rule.onNodeWithText("1 model uses its own, set in Models").performScrollTo().assertIsDisplayed()
+      rule.onNodeWithText("Max").performScrollTo().assertIsDisplayed()
+    }
+
+    val twoOverrides = AppSettings(
+      contextOverrides = mapOf(
+        SampleData.gemma.id to 8192,
+        SampleData.qwen.id to AppSettings.CONTEXT_MAX,
+        "deleted-model.aegon" to 4096,
+      ),
+    )
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(twoOverrides, SampleData.models, SampleData.device.name, actions)
+      }
+    }) {
+      rule.onNodeWithText("2 models use their own, set in Models").performScrollTo().assertIsDisplayed()
+    }
+  }
+
+  @Test
   fun legacyAuthPrefsAreDeletedOnUpgrade() {
     val ctx = ApplicationProvider.getApplicationContext<Application>()
     val legacy = ctx.getSharedPreferences("aegon_hf_auth", Context.MODE_PRIVATE)

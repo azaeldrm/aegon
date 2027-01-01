@@ -11,17 +11,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import dev.aegon.chat.chat.ChatEngineStatus
+import dev.aegon.chat.chat.ChatErrorKind
 import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ContextLimit
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.theme.Aegon
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -67,6 +77,10 @@ class ChatScreensTest {
     attachedImages: List<ChatImageAttachment> = emptyList(),
     settings: AppSettings = AppSettings(),
     engineState: EngineState = EngineState(),
+    onOpenContext: () -> Unit = {},
+    onOpenModels: () -> Unit = {},
+    onRegenerate: () -> Unit = {},
+    onSend: (String) -> Unit = {},
   ) = AppShell(tab = AppTab.CHAT, onTabChange = {}) {
     ChatScreen(
       messages = messages,
@@ -74,12 +88,13 @@ class ChatScreensTest {
       activeModel = model,
       settings = settings,
       engineState = engineState,
-      onSend = {},
+      onSend = onSend,
       onStop = {},
       onNewChat = {},
-      onRegenerate = {},
-      onOpenModels = {},
+      onRegenerate = onRegenerate,
+      onOpenModels = onOpenModels,
       onOpenBackends = {},
+      onOpenContext = onOpenContext,
       attachedImages = attachedImages,
       noModelContent = { modifier -> FirstRunPane(SampleData.device, {}, {}, modifier) },
     )
@@ -168,13 +183,16 @@ class ChatScreensTest {
   }
 
   @Test
-  fun reducedContextDisplaysLoadedLimitAndPlainWordsNote() {
+  fun reducedContextDisplaysLoadedLimitWithoutPermanentChatNote() {
     val reducedState = EngineState(
       loadedModelPath = SampleData.gemma.file.absolutePath,
       requestedBackend = Backend.HEXAGON,
       activeBackend = Backend.HEXAGON,
       contextLen = 9472,
       requestedContextLen = 16384,
+      contextLimit = ContextLimit.MODEL,
+      modelContextLimit = 9472,
+      loadId = 1L,
     )
     harness.interact({
       Chat(
@@ -185,8 +203,192 @@ class ChatScreensTest {
         engineState = reducedState,
       )
     }) {
-      rule.onNodeWithText("This model reads at most 9472 tokens on Hexagon.").assertIsDisplayed()
-      rule.onNodeWithText("ctx 92 / 9472").assertIsDisplayed()
+      assertTrue(
+        rule.onAllNodesWithText("This model reads at most 9472 tokens on Hexagon.")
+          .fetchSemanticsNodes().isEmpty(),
+      )
+      rule.onNodeWithText("ctx 92 / 9472", useUnmergedTree = true).assertIsDisplayed()
+    }
+  }
+
+  @Test
+  fun contextReadoutStatesAndOneTimeMemoryNote() {
+    val fixedMemoryState = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 8192,
+      requestedContextLen = 32768,
+      contextLimit = ContextLimit.MEMORY,
+      modelContextLimit = 32768,
+      loadId = 5L,
+    )
+    harness.each("chat-stepped", Look.ALL) {
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 32768),
+        engineState = fixedMemoryState,
+      )
+    }
+
+    val maxMemoryState = fixedMemoryState.copy(requestedContextLen = AppSettings.CONTEXT_MAX)
+    harness.each("chat-max-reduced", Look.ALL) {
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = AppSettings.CONTEXT_MAX),
+        engineState = maxMemoryState,
+      )
+    }
+
+    harness.each("chat-max-unloaded", Look.ALL) {
+      Chat(
+        messages = SampleData.done,
+        status = ChatEngineStatus.Idle,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = AppSettings.CONTEXT_MAX),
+        engineState = EngineState(),
+      )
+    }
+    harness.assertClean()
+
+    var opened = 0
+    harness.interact({
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 32768),
+        engineState = fixedMemoryState,
+        onOpenContext = { opened++ },
+      )
+    }) {
+      rule.onNodeWithText("↓ ctx 92 / 8192", useUnmergedTree = true).assertIsDisplayed()
+      rule.onNodeWithText("Running at 8192 instead of 32K to fit free memory.").assertIsDisplayed()
+      rule.onNodeWithContentDescription(
+        "Context, 92 of 8192 tokens used, reduced from 32K to fit free memory. Change context length",
+      ).performClick()
+      rule.runOnIdle { assertEquals(1, opened) }
+      assertTrue(
+        rule.onAllNodesWithText("Running at 8192 instead of 32K to fit free memory.")
+          .fetchSemanticsNodes().isEmpty(),
+      )
+      rule.onNodeWithText("↓ ctx 92 / 8192", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    var sent = 0
+    harness.interact({
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 32768),
+        engineState = fixedMemoryState,
+        onSend = { sent++ },
+      )
+    }) {
+      rule.onNodeWithText("Running at 8192 instead of 32K to fit free memory.").assertIsDisplayed()
+      rule.onNodeWithTag("chat_input").performTextInput("next turn")
+      rule.onNodeWithContentDescription("Send").performClick()
+      rule.runOnIdle { assertEquals(1, sent) }
+      assertTrue(
+        rule.onAllNodesWithText("Running at 8192 instead of 32K to fit free memory.")
+          .fetchSemanticsNodes().isEmpty(),
+      )
+    }
+
+    harness.interact({
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = AppSettings.CONTEXT_MAX),
+        engineState = maxMemoryState,
+      )
+    }) {
+      rule.onNodeWithText("ctx 92 / 8192", useUnmergedTree = true).assertIsDisplayed()
+      assertTrue(
+        rule.onAllNodesWithText("Running at 8192 instead of", substring = true)
+          .fetchSemanticsNodes().isEmpty(),
+      )
+    }
+
+    harness.interact({
+      Chat(
+        messages = SampleData.done,
+        status = ChatEngineStatus.Idle,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = AppSettings.CONTEXT_MAX),
+        engineState = EngineState(),
+      )
+    }) {
+      rule.onNodeWithText("ctx 0 / max", useUnmergedTree = true).assertIsDisplayed()
+    }
+  }
+
+  @Test
+  fun lowMemoryAndCancelledErrorsRenderWithExpectedActions() {
+    val lowMem = listOf(
+      SampleData.question,
+      ChatUiMessage(
+        id = 2,
+        role = ChatRole.ASSISTANT,
+        content = "",
+        error = "insufficient pinned headroom for MoE expert cache",
+        errorKind = ChatErrorKind.LOW_MEMORY,
+        errorMinContextLen = 2048,
+      ),
+    )
+    harness.each("chat-lowram", Look.ALL) { Chat(messages = lowMem, status = ready) }
+
+    val cancelled = listOf(
+      SampleData.question,
+      ChatUiMessage(
+        id = 2,
+        role = ChatRole.ASSISTANT,
+        content = "",
+        error = "Stopped when the app left the screen",
+        errorKind = ChatErrorKind.CANCELLED,
+      ),
+    )
+    harness.each("chat-cancelled", Look.ALL) { Chat(messages = cancelled, status = ready) }
+    harness.assertClean()
+
+    var retried = 0
+    var openedModels = 0
+    harness.interact({
+      Chat(
+        messages = lowMem,
+        status = ready,
+        onRegenerate = { retried++ },
+        onOpenModels = { openedModels++ },
+      )
+    }) {
+      rule.onNodeWithText("Not enough free memory for this model").assertIsDisplayed()
+      rule.onNodeWithText(
+        "Even 2K of context did not fit. Close other apps and try again, or use a smaller model.",
+      ).assertIsDisplayed()
+      assertTrue(
+        rule.onAllNodesWithContentDescription("Regenerate answer").fetchSemanticsNodes().isEmpty(),
+      )
+      rule.onNodeWithText("Details").performClick()
+      rule.onNodeWithText("insufficient pinned headroom for MoE expert cache").assertIsDisplayed()
+      rule.onNodeWithText("Hide details").assertIsDisplayed()
+      rule.onNodeWithText("Try again").performClick()
+      rule.onNodeWithText("Open Models").performClick()
+      rule.runOnIdle {
+        assertEquals(1, retried)
+        assertEquals(1, openedModels)
+      }
+    }
+
+    harness.interact({ Chat(messages = cancelled, status = ready, onRegenerate = { retried++ }) }) {
+      rule.onNodeWithText("Stopped when the app left the screen").assertIsDisplayed()
+      rule.onNodeWithContentDescription("Regenerate answer").performClick()
+      rule.runOnIdle { assertEquals(2, retried) }
     }
   }
 }

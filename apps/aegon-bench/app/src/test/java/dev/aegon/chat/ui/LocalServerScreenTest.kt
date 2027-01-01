@@ -27,6 +27,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ContextLimit
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.models.MiniJson
 import dev.aegon.chat.models.MiniJsonValue
@@ -459,12 +460,80 @@ class LocalServerScreenTest {
       activeBackend = Backend.HEXAGON,
       contextLen = 9472,
       requestedContextLen = 16384,
+      contextLimit = ContextLimit.MODEL,
+      modelContextLimit = 9472,
     )
     assertEquals(9472, LocalServerSnippets.effectiveContextTokens(16384, reducedHexagon))
     assertEquals(
       "This model reads at most 9472 tokens on Hexagon.",
       LocalServerSnippets.contextLimitNote(reducedHexagon),
     )
+
+    assertEquals(32768, LocalServerSnippets.effectiveContextTokens(AppSettings.CONTEXT_MAX, EngineState()))
+    assertEquals(65536, LocalServerSnippets.effectiveContextTokens(AppSettings.CONTEXT_MAX, EngineState(), 65536))
+    assertEquals(9472, LocalServerSnippets.effectiveContextTokens(16384, EngineState(), 9472))
+    assertEquals(
+      "Context set when the model loads",
+      LocalServerSnippets.modelContextLine(AppSettings.CONTEXT_MAX, EngineState()),
+    )
+    assertEquals(
+      "Context up to 8192 tokens",
+      LocalServerSnippets.modelContextLine(8192, EngineState()),
+    )
+
+    val memoryReducedFixed = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 8192,
+      requestedContextLen = 32768,
+      contextLimit = ContextLimit.MEMORY,
+      modelContextLimit = 32768,
+    )
+    assertEquals(
+      "Running at 8192 instead of 32K to fit free memory.",
+      LocalServerSnippets.contextLimitNote(memoryReducedFixed),
+    )
+    val memoryReducedMax = memoryReducedFixed.copy(requestedContextLen = AppSettings.CONTEXT_MAX)
+    assertNull(LocalServerSnippets.contextLimitNote(memoryReducedMax))
+
+    harness.each("local-server-memory-reduced", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 32768),
+        engineState = memoryReducedFixed,
+      )
+    }
+    harness.each("local-server-model-limit", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+        engineState = reducedHexagon,
+      )
+    }
+    harness.each("local-server-next-max", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Stopped,
+        settings = AppSettings(
+          backend = Backend.HEXAGON,
+          contextSize = 16384,
+          contextOverrides = mapOf(SampleData.gemma.id to AppSettings.CONTEXT_MAX),
+        ),
+        engineState = EngineState(),
+      )
+    }
+    harness.each("local-server-next-override", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Stopped,
+        settings = AppSettings(
+          backend = Backend.HEXAGON,
+          contextSize = 16384,
+          contextOverrides = mapOf(SampleData.gemma.id to 8192),
+        ),
+        engineState = EngineState(),
+      )
+    }
+    harness.assertClean()
 
     harness.interact({
       ServerScreen(
@@ -477,6 +546,42 @@ class LocalServerScreenTest {
       rule.onNodeWithText("This model reads at most 9472 tokens on Hexagon.")
         .performScrollTo()
         .assertIsDisplayed()
+    }
+
+    harness.interact({
+      ServerScreen(
+        serverState = LocalServerState.Stopped,
+        settings = AppSettings(
+          backend = Backend.HEXAGON,
+          contextSize = 16384,
+          contextOverrides = mapOf(SampleData.gemma.id to AppSettings.CONTEXT_MAX),
+        ),
+      )
+    }) {
+      rule.onNodeWithText("Context set when the model loads").performScrollTo().assertIsDisplayed()
+      val ctx = ApplicationProvider.getApplicationContext<Application>()
+      val clipboard = ctx.getSystemService(ClipboardManager::class.java)
+      rule.onNodeWithContentDescription("Copy pi config").performScrollTo().performClick()
+      val piText = clipboard.primaryClip!!.getItemAt(0).text.toString()
+      assertTrue(piText.contains("\"contextWindow\": 32768"))
+    }
+
+    harness.interact({
+      ServerScreen(
+        serverState = LocalServerState.Stopped,
+        settings = AppSettings(
+          backend = Backend.HEXAGON,
+          contextSize = 16384,
+          contextOverrides = mapOf(SampleData.gemma.id to 8192),
+        ),
+      )
+    }) {
+      rule.onNodeWithText("Context up to 8192 tokens").performScrollTo().assertIsDisplayed()
+      val ctx = ApplicationProvider.getApplicationContext<Application>()
+      val clipboard = ctx.getSystemService(ClipboardManager::class.java)
+      rule.onNodeWithContentDescription("Copy pi config").performScrollTo().performClick()
+      val piText = clipboard.primaryClip!!.getItemAt(0).text.toString()
+      assertTrue(piText.contains("\"contextWindow\": 8192"))
     }
   }
 }

@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -77,18 +78,18 @@ import dev.aegon.chat.ui.components.HexDot
 import dev.aegon.chat.ui.components.topHairline
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
+import dev.aegon.chat.ui.theme.BackendInk
 import dev.aegon.chat.ui.theme.LocalReducedMotion
 import dev.aegon.chat.ui.theme.MonoFamily
+import dev.aegon.chat.ui.theme.ink
 import java.util.Locale
 
 private val GrowEase = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f)
 
-val BenchProcessor.color: Color
-  @Composable get() = when (this) {
-    BenchProcessor.VULKAN -> Aegon.colors.text
-    BenchProcessor.HEXAGON -> if (Aegon.colors.isDark) Color(0xFF85888B) else Color(0xFF85867F)
-    BenchProcessor.CPU -> if (Aegon.colors.isDark) Color(0xFF5FA8E0) else Color(0xFF2468A0)
-  }
+val BenchProcessor.ink: BackendInk
+  @Composable
+  @ReadOnlyComposable
+  get() = backend.ink
 
 internal object BenchType {
   val big = number(34.sp, (-0.04).em)
@@ -251,7 +252,7 @@ internal fun speedLines(entries: List<BenchEntry>): List<SpeedLine> =
 internal fun SpeedChart(lines: List<SpeedLine>, height: Dp, modifier: Modifier = Modifier) {
   val c = Aegon.colors
   val axis = remember(lines) { BenchMath.speedAxis(lines.map { it.points }) }
-  val colors = lines.map { it.processor.color }
+  val colors = lines.map { it.processor.ink.line }
   val labels = with(LocalDensity.current) { AegonType.monoTag.lineHeight.toDp() } * 3.2f
   val chartHeight = maxOf(height, labels)
   Row(modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = describe(lines) }) {
@@ -373,7 +374,7 @@ internal fun WaitBars(
   )
   Column(modifier) {
     rows.forEachIndexed { i, row ->
-      val color = row.processor.color
+      val ink = row.processor.ink
       val canOpen = onOpen != null && (row.loadSeconds != null || row.failed)
       Row(
         modifier = Modifier
@@ -389,7 +390,14 @@ internal fun WaitBars(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Box(Modifier.size(10.dp).background(color, RoundedCornerShape(2.dp)))
+          Box(
+            Modifier
+              .size(10.dp)
+              .background(ink.fill, RoundedCornerShape(2.dp))
+              .then(
+                if (ink.edge != null) Modifier.border(1.dp, ink.edge, RoundedCornerShape(2.dp)) else Modifier,
+              ),
+          )
           Text(
             row.processor.label,
             style = AegonType.monoMeta,
@@ -402,9 +410,20 @@ internal fun WaitBars(
           Canvas(Modifier.weight(1f).height(12.dp)) {
             val end = (row.totalSeconds / scale).toFloat().coerceIn(0f, 1f) * size.width
             val split = (row.loadSeconds / scale).toFloat().coerceIn(0f, 1f) * size.width
-            drawRect(color.copy(alpha = 0.45f), size = Size(split, size.height))
+            drawRect(ink.fill.copy(alpha = 0.45f), size = Size(split, size.height))
+            val edge = ink.edge
+            val strokePx = 1.dp.toPx()
+            if (edge != null && split > strokePx && size.height > strokePx) {
+              val inset = 0.5.dp.toPx()
+              drawRect(
+                color = edge.copy(alpha = 0.45f),
+                topLeft = Offset(inset, inset),
+                size = Size(split - strokePx, size.height - strokePx),
+                style = Stroke(strokePx),
+              )
+            }
             val from = split + 2.dp.toPx()
-            if (end > from) drawEndRounded(color, from, end)
+            if (end > from) drawEndRounded(ink.fill, from, end, edge = edge)
           }
           Text(
             values[i].orEmpty(),
@@ -440,12 +459,29 @@ private fun describe(row: WaitRow): String {
   }
 }
 
-private fun DrawScope.drawEndRounded(color: Color, from: Float, to: Float) {
+private fun DrawScope.drawEndRounded(color: Color, from: Float, to: Float, edge: Color? = null) {
   val r = CornerRadius(4.dp.toPx().coerceAtMost((to - from) / 2))
   val path = Path().apply {
     addRoundRect(RoundRect(Rect(from, 0f, to, size.height), topRight = r, bottomRight = r))
   }
   drawPath(path, color)
+  val strokePx = 1.dp.toPx()
+  if (edge != null && to - from > strokePx && size.height > strokePx) {
+    val inset = 0.5.dp.toPx()
+    val innerW = to - from - strokePx
+    val innerH = size.height - strokePx
+    val innerR = CornerRadius((4.dp.toPx() - inset).coerceAtLeast(0f).coerceAtMost(minOf(innerW / 2, innerH / 2)))
+    val edgePath = Path().apply {
+      addRoundRect(
+        RoundRect(
+          Rect(from + inset, inset, to - inset, size.height - inset),
+          topRight = innerR,
+          bottomRight = innerR,
+        ),
+      )
+    }
+    drawPath(edgePath, edge, style = Stroke(strokePx))
+  }
 }
 
 internal enum class BenchMetric(
@@ -476,7 +512,7 @@ internal fun MetricBars(metric: BenchMetric, done: List<BenchEntry>, onOpen: (Be
   Column(Modifier.fillMaxWidth().topHairline(c.line).padding(top = 9.dp)) {
     ChartTitle(metric.title, metric.unit, Modifier.padding(bottom = 5.dp), AegonType.sheetTitle.copy(fontSize = 14.sp))
     rows.forEachIndexed { i, (processor, value) ->
-      val color = processor.color
+      val ink = processor.ink
       BoxWithConstraints(
         Modifier
           .fillMaxWidth()
@@ -491,7 +527,9 @@ internal fun MetricBars(metric: BenchMetric, done: List<BenchEntry>, onOpen: (Be
         val room = (maxWidth - textWidth - 8.dp).coerceAtLeast(0.dp)
         val share = if (value != null && max > 0.0) (value / max).toFloat() else 0f
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          Canvas(Modifier.width(room * share).height(14.dp)) { drawEndRounded(color, 0f, size.width * grow.value) }
+          Canvas(Modifier.width(room * share).height(14.dp)) {
+            drawEndRounded(ink.fill, 0f, size.width * grow.value, edge = ink.edge)
+          }
           Text(texts[i], style = BenchType.value, color = c.text, maxLines = 1, softWrap = false)
           if (processor == BenchProcessor.CPU) {
             Text("CPU", style = AegonType.monoTag, color = c.textMuted, maxLines = 1, softWrap = false)

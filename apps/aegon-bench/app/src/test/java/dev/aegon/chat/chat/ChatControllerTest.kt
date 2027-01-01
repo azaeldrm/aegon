@@ -1,11 +1,15 @@
 package dev.aegon.chat.chat
 
+import dev.aegon.chat.engine.AegonNative
+import dev.aegon.chat.engine.AegonNativeException
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineReloadSignal
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.EngineStats
 import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.engine.ImagePixels
+import dev.aegon.chat.engine.LowMemoryLoadException
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelFormat
 import dev.aegon.chat.server.EngineGate
@@ -856,5 +860,161 @@ class ChatControllerTest {
     assertTrue("Expected history to be re-read: $secondPrompt", secondPrompt.contains("Remember the word mango."))
     assertTrue("Expected prior answer in re-read history: $secondPrompt", secondPrompt.contains("Hello world"))
     assertTrue("Expected new user turn in prompt: $secondPrompt", secondPrompt.contains("What word did I say?"))
+  }
+
+  @Test
+  fun changingContextDuringAnswerDoesNotCancelAndUsesOverrideOnNextTurn() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    val tokGate = CompletableDeferred<Unit>()
+    val finishGate = CompletableDeferred<Unit>()
+    var turn = 0
+    engine.generator = { _, emit ->
+      turn++
+      emit(GenerationEvent.Token("answer-$turn"))
+      if (turn == 1) {
+        tokGate.complete(Unit)
+        finishGate.await()
+      }
+      emit(GenerationEvent.Done(EngineStats(Backend.HEXAGON, 10, 5.0, 1, 5.0, outputTokens = 1)))
+    }
+
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel("Qwen3.5-4B-q4.aegon", ChatTemplateFamily.QWEN35)
+    val initial = AppSettings(contextSize = 16384)
+    val updated = initial.copy(contextOverrides = mapOf(model.id to 8192))
+
+    val job1 = controller.sendMessage("First", model, initial)!!
+    tokGate.await()
+    assertNull(controller.onSettingsChanged(initial, updated))
+    assertEquals(0, engine.cancelCount)
+    assertEquals(0, engine.releaseCount)
+    finishGate.complete(Unit)
+    job1.join()
+
+    assertEquals("answer-1", controller.messages.value.last().content)
+    assertEquals(16384, engine.loadCalls.single().contextLen)
+
+    controller.sendMessage("Second", model, updated)!!.join()
+    assertEquals(2, engine.loadCalls.size)
+    assertEquals(8192, engine.loadCalls.last().contextLen)
+  }
+
+  @Test
+  fun reloadSignalForcesOneReloadAndClears() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    val reloadSignal = EngineReloadSignal()
+    val controller = ChatController(engine = engine, scope = this, reloadSignal = reloadSignal)
+    val model = sampleModel()
+    val settings = AppSettings(contextSize = 8192)
+
+    controller.sendMessage("One", model, settings)!!.join()
+    assertEquals(1, engine.loadCalls.size)
+
+    controller.sendMessage("Two", model, settings)!!.join()
+    assertEquals(1, engine.loadCalls.size)
+
+    reloadSignal.request(model.file.absolutePath)
+    controller.sendMessage("Three", model, settings)!!.join()
+    assertEquals(2, engine.loadCalls.size)
+    assertNull(reloadSignal.pendingPath.value)
+
+    controller.sendMessage("Four", model, settings)!!.join()
+    assertEquals(2, engine.loadCalls.size)
+  }
+
+  @Test
+  fun lowMemoryAndBackgroundCancelSurfaceStructuredNotes() = runTest {
+    val oomEngine = FakeChatEngine()
+    oomEngine.loadError = LowMemoryLoadException(1536, "needs pinned memory")
+    val oomController = ChatController(engine = oomEngine, scope = this)
+    val model = sampleModel()
+
+    oomController.sendMessage("Try", model, AppSettings())!!.join()
+    val oomMsg = oomController.messages.value.last()
+    assertEquals(ChatErrorKind.LOW_MEMORY, oomMsg.errorKind)
+    assertEquals(1536, oomMsg.errorMinContextLen)
+    assertEquals("needs pinned memory", oomMsg.error)
+
+    val rawOomEngine = FakeChatEngine()
+    rawOomEngine.loadError = AegonNativeException(
+      AegonNative.STATUS_ERR_HARDWARE_FAILED,
+      "insufficient pinned headroom for MoE expert cache",
+    )
+    val rawOomController = ChatController(engine = rawOomEngine, scope = this)
+    rawOomController.sendMessage("Try raw", model, AppSettings(contextSize = 1024))!!.join()
+    val rawOomMsg = rawOomController.messages.value.last()
+    assertEquals(ChatErrorKind.LOW_MEMORY, rawOomMsg.errorKind)
+    assertEquals(1024, rawOomMsg.errorMinContextLen)
+
+    val bgEngine = FakeChatEngine()
+    val loadEntered = CompletableDeferred<Unit>()
+    val loadRelease = CompletableDeferred<Unit>()
+    bgEngine.onLoad = {
+      loadEntered.complete(Unit)
+      loadRelease.await()
+    }
+    val bgController = ChatController(engine = bgEngine, scope = this)
+    val bgJob = bgController.sendMessage("Before leaving", model, AppSettings())!!
+    loadEntered.await()
+    val releaseJob = bgController.releaseEngine(fromBackground = true)
+    loadRelease.complete(Unit)
+    bgJob.join()
+    releaseJob.join()
+
+    val bgMsg = bgController.messages.value.last()
+    assertFalse(bgMsg.isStreaming)
+    assertEquals(ChatErrorKind.CANCELLED, bgMsg.errorKind)
+    assertEquals("Stopped when the app left the screen", bgMsg.error)
+
+    val stopEngine = FakeChatEngine()
+    val stopEntered = CompletableDeferred<Unit>()
+    val stopRelease = CompletableDeferred<Unit>()
+    stopEngine.onLoad = {
+      stopEntered.complete(Unit)
+      stopRelease.await()
+    }
+    val stopController = ChatController(engine = stopEngine, scope = this)
+    val stopJob = stopController.sendMessage("Stop me", model, AppSettings())!!
+    stopEntered.await()
+    stopController.stopGeneration()
+    stopRelease.complete(Unit)
+    stopJob.join()
+
+    val stopMsg = stopController.messages.value.last()
+    assertFalse(stopMsg.isStreaming)
+    assertEquals(ChatErrorKind.CANCELLED, stopMsg.errorKind)
+    assertEquals("Stopped", stopMsg.error)
+  }
+
+  @Test
+  fun vulkanOnlyModelFallsBackToCpuOnMemoryGuardAndReusesCpuSession() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.CPU)
+    val vulkanOnly = sampleModel("granite-4.2-8b-q4.aegon", ChatTemplateFamily.GRANITE4).copy(vulkanOnly = true)
+    var failVulkan = true
+    val loadAttempts = mutableListOf<Backend>()
+    val fallbackEngine = object : ChatEngine by engine {
+      override suspend fun load(
+        path: String,
+        backend: Backend,
+        contextLen: Int,
+        speculative: Boolean,
+        numThreads: Int,
+      ): Backend {
+        loadAttempts += backend
+        if (backend == Backend.VULKAN && failVulkan) {
+          throw LowMemoryLoadException(2048, "pinned memory")
+        }
+        return engine.load(path, backend, contextLen, speculative, numThreads)
+      }
+    }
+    val controller = ChatController(engine = fallbackEngine, scope = this)
+    val settings = AppSettings(backend = Backend.AUTO)
+
+    controller.sendMessage("One", vulkanOnly, settings)!!.join()
+    assertEquals(listOf(Backend.VULKAN, Backend.CPU), loadAttempts)
+
+    failVulkan = false
+    controller.sendMessage("Two", vulkanOnly, settings)!!.join()
+    assertEquals(listOf(Backend.VULKAN, Backend.CPU), loadAttempts)
   }
 }

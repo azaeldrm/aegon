@@ -40,6 +40,12 @@ object LocalServerToken {
   }
 }
 
+fun contextLabel(choice: Int): String = when {
+  choice == AppSettings.CONTEXT_MAX -> "Max"
+  choice % 1024 == 0 -> "${choice / 1024}K"
+  else -> "$choice"
+}
+
 data class AppSettings(
   val theme: ThemeMode = ThemeMode.DARK,
   val backend: Backend = Backend.AUTO,
@@ -55,7 +61,15 @@ data class AppSettings(
   val localServerAccess: LocalServerAccess = LocalServerAccess.LOOPBACK,
   val localServerToken: String = "",
   val loops: Int = DEFAULT_LOOPS,
+  val contextOverrides: Map<String, Int> = emptyMap(),
+  val lastFitContexts: Map<String, Int> = emptyMap(),
 ) {
+  fun contextChoice(modelId: String?): Int = modelId?.let { contextOverrides[it] } ?: contextSize
+
+  fun hasContextOverride(modelId: String?): Boolean = modelId != null && modelId in contextOverrides
+
+  fun lastFitContext(modelId: String?): Int? = modelId?.let { lastFitContexts[it] }
+
   companion object {
     const val DEFAULT_TEMPERATURE = 0.7
     const val MIN_TEMPERATURE = 0.0
@@ -69,7 +83,12 @@ data class AppSettings(
     const val DEFAULT_CONTEXT_SIZE = AegonEngine.DEFAULT_CONTEXT_LEN
     const val MIN_CONTEXT_SIZE = 512
     const val MAX_CONTEXT_SIZE = 32768
+    const val CONTEXT_MAX = Int.MAX_VALUE
     val PRESET_CONTEXT_SIZES = listOf(2048, 4096, 8192, 16384, 32768)
+    val CONTEXT_CHOICES = PRESET_CONTEXT_SIZES + CONTEXT_MAX
+
+    fun normalizeContextChoice(value: Int): Int =
+      if (value == CONTEXT_MAX) CONTEXT_MAX else value.coerceIn(MIN_CONTEXT_SIZE, MAX_CONTEXT_SIZE)
 
     const val DEFAULT_SPECULATIVE = true
 
@@ -85,6 +104,9 @@ data class AppSettings(
 }
 
 object SettingsKeys {
+  const val CONTEXT_OVERRIDE_PREFIX = "context_size:"
+  const val LAST_FIT_CONTEXT_PREFIX = "last_fit_context:"
+
   val THEME = stringPreferencesKey("theme")
   val BACKEND = stringPreferencesKey("backend")
   val TEMPERATURE = doublePreferencesKey("temperature")
@@ -99,6 +121,9 @@ object SettingsKeys {
   val LOCAL_SERVER_ACCESS = stringPreferencesKey("local_server_access")
   val LOCAL_SERVER_TOKEN = stringPreferencesKey("local_server_token")
   val LOOPS = intPreferencesKey("loops")
+
+  fun contextOverrideKey(modelId: String) = intPreferencesKey("$CONTEXT_OVERRIDE_PREFIX$modelId")
+  fun lastFitContextKey(modelId: String) = intPreferencesKey("$LAST_FIT_CONTEXT_PREFIX$modelId")
 }
 
 object SettingsMapper {
@@ -119,8 +144,29 @@ object SettingsMapper {
     val maxOutputTokens = (prefs[SettingsKeys.MAX_OUTPUT_TOKENS] ?: AppSettings.DEFAULT_MAX_OUTPUT_TOKENS)
       .coerceIn(AppSettings.MIN_OUTPUT_TOKENS, AppSettings.MAX_OUTPUT_TOKENS)
 
-    val contextSize = (prefs[SettingsKeys.CONTEXT_SIZE] ?: AppSettings.DEFAULT_CONTEXT_SIZE)
-      .coerceIn(AppSettings.MIN_CONTEXT_SIZE, AppSettings.MAX_CONTEXT_SIZE)
+    val contextSize = AppSettings.normalizeContextChoice(
+      prefs[SettingsKeys.CONTEXT_SIZE] ?: AppSettings.DEFAULT_CONTEXT_SIZE,
+    )
+
+    val contextOverrides = LinkedHashMap<String, Int>()
+    val lastFitContexts = LinkedHashMap<String, Int>()
+    for ((key, value) in prefs.asMap()) {
+      if (value !is Int) continue
+      when {
+        key.name.startsWith(SettingsKeys.CONTEXT_OVERRIDE_PREFIX) -> {
+          val modelId = key.name.removePrefix(SettingsKeys.CONTEXT_OVERRIDE_PREFIX)
+          if (modelId.isNotBlank()) {
+            contextOverrides[modelId] = AppSettings.normalizeContextChoice(value)
+          }
+        }
+        key.name.startsWith(SettingsKeys.LAST_FIT_CONTEXT_PREFIX) -> {
+          val modelId = key.name.removePrefix(SettingsKeys.LAST_FIT_CONTEXT_PREFIX)
+          if (modelId.isNotBlank() && value > 0) {
+            lastFitContexts[modelId] = value
+          }
+        }
+      }
+    }
 
     val speculative = prefs[SettingsKeys.SPECULATIVE_DECODING] ?: AppSettings.DEFAULT_SPECULATIVE
 
@@ -156,12 +202,13 @@ object SettingsMapper {
       localServerAccess = localServerAccess,
       localServerToken = localServerToken,
       loops = loops,
+      contextOverrides = contextOverrides,
+      lastFitContexts = lastFitContexts,
     )
   }
 
   fun requiresEngineReload(previous: AppSettings, updated: AppSettings): Boolean =
     previous.backend != updated.backend ||
-      previous.contextSize != updated.contextSize ||
       previous.speculativeDecoding != updated.speculativeDecoding
 
   fun requiresSessionReset(previous: AppSettings, updated: AppSettings): Boolean =
@@ -202,8 +249,40 @@ class SettingsStore(
   }
 
   suspend fun setContextSize(value: Int) {
-    val clamped = value.coerceIn(AppSettings.MIN_CONTEXT_SIZE, AppSettings.MAX_CONTEXT_SIZE)
-    dataStore.edit { it[SettingsKeys.CONTEXT_SIZE] = clamped }
+    val normalized = AppSettings.normalizeContextChoice(value)
+    dataStore.edit { it[SettingsKeys.CONTEXT_SIZE] = normalized }
+  }
+
+  suspend fun setModelContextSize(modelId: String, value: Int?) {
+    if (modelId.isBlank()) return
+    val key = SettingsKeys.contextOverrideKey(modelId)
+    dataStore.edit { prefs ->
+      if (value == null) {
+        prefs.remove(key)
+      } else {
+        prefs[key] = AppSettings.normalizeContextChoice(value)
+      }
+    }
+  }
+
+  suspend fun setLastFitContext(modelId: String, tokens: Int?) {
+    if (modelId.isBlank()) return
+    val key = SettingsKeys.lastFitContextKey(modelId)
+    dataStore.edit { prefs ->
+      if (tokens == null || tokens <= 0) {
+        prefs.remove(key)
+      } else {
+        prefs[key] = tokens
+      }
+    }
+  }
+
+  suspend fun clearModelContextSettings(modelId: String) {
+    if (modelId.isBlank()) return
+    dataStore.edit { prefs ->
+      prefs.remove(SettingsKeys.contextOverrideKey(modelId))
+      prefs.remove(SettingsKeys.lastFitContextKey(modelId))
+    }
   }
 
   suspend fun setSpeculativeDecoding(enabled: Boolean) {
@@ -288,10 +367,24 @@ class SettingsStore(
         AppSettings.MIN_OUTPUT_TOKENS,
         AppSettings.MAX_OUTPUT_TOKENS,
       )
-      prefs[SettingsKeys.CONTEXT_SIZE] = settings.contextSize.coerceIn(
-        AppSettings.MIN_CONTEXT_SIZE,
-        AppSettings.MAX_CONTEXT_SIZE,
-      )
+      prefs[SettingsKeys.CONTEXT_SIZE] = AppSettings.normalizeContextChoice(settings.contextSize)
+      val staleKeys = prefs.asMap().keys.filter { key ->
+        key.name.startsWith(SettingsKeys.CONTEXT_OVERRIDE_PREFIX) ||
+          key.name.startsWith(SettingsKeys.LAST_FIT_CONTEXT_PREFIX)
+      }
+      for (key in staleKeys) {
+        prefs.remove(key)
+      }
+      for ((modelId, value) in settings.contextOverrides) {
+        if (modelId.isNotBlank()) {
+          prefs[SettingsKeys.contextOverrideKey(modelId)] = AppSettings.normalizeContextChoice(value)
+        }
+      }
+      for ((modelId, tokens) in settings.lastFitContexts) {
+        if (modelId.isNotBlank() && tokens > 0) {
+          prefs[SettingsKeys.lastFitContextKey(modelId)] = tokens
+        }
+      }
       prefs[SettingsKeys.SPECULATIVE_DECODING] = settings.speculativeDecoding
       prefs[SettingsKeys.CHAT_TEMPLATE] = settings.chatTemplate.name
       prefs[SettingsKeys.SYSTEM_PROMPT] = settings.systemPrompt

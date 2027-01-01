@@ -1,9 +1,13 @@
 package dev.aegon.chat.chat
 
+import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineMemoryGuard
+import dev.aegon.chat.engine.EngineReloadSignal
 import dev.aegon.chat.engine.EngineStats
 import dev.aegon.chat.engine.GenerationEvent
+import dev.aegon.chat.engine.LowMemoryLoadException
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.shortName
@@ -22,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface ChatEngineStatus {
   data object Idle : ChatEngineStatus
@@ -56,7 +61,13 @@ class ChatController internal constructor(
   private val imagePixelLoader: ImagePixelLoader = ImageDecoder.defaultPixelLoader(),
   private val onClearImages: (List<ChatImageAttachment>) -> Unit = { ImageDecoder.deleteAttachmentFiles(it) },
   private val gate: EngineGate = EngineGate(),
+  private val reloadSignal: EngineReloadSignal = EngineReloadSignal(),
 ) {
+  internal enum class CancelReason {
+    USER_STOP,
+    BACKGROUND_UNLOAD,
+  }
+
   private data class LoadedConfig(
     val modelPath: String,
     val backend: Backend,
@@ -130,7 +141,10 @@ class ChatController internal constructor(
   private var generationJob: Job? = null
 
   @Volatile private var activeTurnCancelFlag: AtomicBoolean? = null
+
+  @Volatile private var activeTurnCancelReason: AtomicReference<CancelReason?>? = null
   private var loadedConfig: LoadedConfig? = null
+  private var cpuFallbackFor: LoadedConfig? = null
   private var lastLoadMs: Long? = null
   private var kvSynced: Boolean = false
   private var hasSessionContent: Boolean = false
@@ -184,13 +198,20 @@ class ChatController internal constructor(
     _messages.update { it + userMsg + assistantPlaceholder }
 
     val turnCancelled = AtomicBoolean(false)
+    val turnCancelReason = AtomicReference<CancelReason?>(null)
     activeTurnCancelFlag = turnCancelled
+    activeTurnCancelReason = turnCancelReason
     val job = scope.launch(start = CoroutineStart.LAZY) {
       fun finishCancelledBeforeGenerate(resolvedBackend: Backend) {
         kvSynced = false
         lastKvSnapshot = null
+        val reason = turnCancelReason.get() ?: CancelReason.USER_STOP
         updateAssistantMessage(assistantId) { msg ->
-          msg.copy(isStreaming = false)
+          msg.copy(
+            isStreaming = false,
+            error = cancelledNote(reason),
+            errorKind = ChatErrorKind.CANCELLED,
+          )
         }
         _engineStatus.value = if (engine.isLoaded) {
           ChatEngineStatus.Ready(
@@ -385,12 +406,17 @@ class ChatController internal constructor(
                     contextEstimated = contextEstimated || stats.promptTokensEstimated
                     stats.copy(contextTokens = contextTokens, contextTokensEstimated = contextEstimated)
                   }
+                  val reason = turnCancelReason.get()
+                  val stoppedEmptyFromBackground = event.stats.cancelled &&
+                    accumulated.isEmpty() &&
+                    reason == CancelReason.BACKGROUND_UNLOAD
                   updateAssistantMessage(assistantId) { msg ->
                     msg.copy(
                       content = accumulated.toString(),
                       isStreaming = false,
                       stats = turnStats,
-                      error = null,
+                      error = if (stoppedEmptyFromBackground) cancelledNote(CancelReason.BACKGROUND_UNLOAD) else null,
+                      errorKind = if (stoppedEmptyFromBackground) ChatErrorKind.CANCELLED else null,
                     )
                   }
                   val hitTokenLimit = event.stats.outputTokens >= settings.maxOutputTokens
@@ -423,8 +449,17 @@ class ChatController internal constructor(
             if (!finished) {
               kvSynced = false
               lastKvSnapshot = null
+              val reason = turnCancelReason.get() ?: CancelReason.USER_STOP
               updateAssistantMessage(assistantId) { msg ->
-                msg.copy(isStreaming = false)
+                if (msg.content.isEmpty()) {
+                  msg.copy(
+                    isStreaming = false,
+                    error = cancelledNote(reason),
+                    errorKind = ChatErrorKind.CANCELLED,
+                  )
+                } else {
+                  msg.copy(isStreaming = false)
+                }
               }
               _engineStatus.value = if (engine.isLoaded) {
                 ChatEngineStatus.Ready(
@@ -445,18 +480,35 @@ class ChatController internal constructor(
       } catch (ce: CancellationException) {
         kvSynced = false
         lastKvSnapshot = null
+        val reason = turnCancelReason.get() ?: CancelReason.USER_STOP
         updateAssistantMessage(assistantId) { msg ->
-          msg.copy(isStreaming = false)
+          if (msg.content.isEmpty()) {
+            msg.copy(
+              isStreaming = false,
+              error = cancelledNote(reason),
+              errorKind = ChatErrorKind.CANCELLED,
+            )
+          } else {
+            msg.copy(isStreaming = false)
+          }
         }
         throw ce
       } catch (t: Throwable) {
         kvSynced = false
         lastKvSnapshot = null
         val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        val (kind, minCtx) = when {
+          t is LowMemoryLoadException -> ChatErrorKind.LOW_MEMORY to t.minimumContextLen
+          EngineMemoryGuard.isMemoryGuardError(t) ->
+            ChatErrorKind.LOW_MEMORY to minOf(AegonEngine.MIN_STEP_DOWN_CONTEXT, settings.contextChoice(model.id))
+          else -> null to null
+        }
         updateAssistantMessage(assistantId) { msg ->
           msg.copy(
             isStreaming = false,
             error = errMsg,
+            errorKind = kind,
+            errorMinContextLen = minCtx,
           )
         }
         _engineStatus.value = ChatEngineStatus.Error(errMsg)
@@ -467,6 +519,9 @@ class ChatController internal constructor(
         }
         if (activeTurnCancelFlag === turnCancelled) {
           activeTurnCancelFlag = null
+        }
+        if (activeTurnCancelReason === turnCancelReason) {
+          activeTurnCancelReason = null
         }
         if (generationJob === coroutineContext[Job]) {
           generationJob = null
@@ -492,6 +547,7 @@ class ChatController internal constructor(
   }
 
   fun stopGeneration() {
+    activeTurnCancelReason?.compareAndSet(null, CancelReason.USER_STOP)
     activeTurnCancelFlag?.set(true)
     val shouldCancelEngine: Boolean
     val jobToCancel: Job?
@@ -575,19 +631,22 @@ class ChatController internal constructor(
     return null
   }
 
-  fun releaseEngine(): Job = scope.launch {
-    releaseInternal()
+  fun releaseEngine(fromBackground: Boolean = false): Job = scope.launch {
+    releaseInternal(if (fromBackground) CancelReason.BACKGROUND_UNLOAD else CancelReason.USER_STOP)
   }
 
-  private suspend fun releaseInternal() {
+  private suspend fun releaseInternal(reason: CancelReason = CancelReason.USER_STOP) {
+    activeTurnCancelReason?.compareAndSet(null, reason)
     activeTurnCancelFlag?.set(true)
     engine.cancel()
     generationJob?.cancel()
     generationJob?.join()
     generationJob = null
     activeTurnCancelFlag = null
+    activeTurnCancelReason = null
     runCatching { engine.release() }
     loadedConfig = null
+    cpuFallbackFor = null
     lastLoadMs = null
     kvSynced = false
     hasSessionContent = false
@@ -601,14 +660,24 @@ class ChatController internal constructor(
     val desired = LoadedConfig(
       modelPath = model.file.absolutePath,
       backend = effectiveBackend,
-      contextSize = settings.contextSize,
+      contextSize = settings.contextChoice(model.id),
       speculative = settings.speculativeDecoding,
     )
+    val forceReload = reloadSignal.consumeIfMatching(desired.modelPath)
     val state = engine.state.value
     val existingBackend = state.activeBackend
-    val alreadyLoaded = state.isLoaded &&
+    val matchesBackend = state.requestedBackend == desired.backend ||
+      (
+        model.vulkanOnly &&
+          settings.backend == Backend.AUTO &&
+          cpuFallbackFor == desired &&
+          state.requestedBackend == Backend.CPU &&
+          state.activeBackend == Backend.CPU
+        )
+    val alreadyLoaded = !forceReload &&
+      state.isLoaded &&
       state.loadedModelPath == desired.modelPath &&
-      state.requestedBackend == desired.backend &&
+      matchesBackend &&
       state.requestedContextLen == desired.contextSize &&
       state.speculative == desired.speculative &&
       existingBackend != null
@@ -624,14 +693,37 @@ class ChatController internal constructor(
     kvSynced = false
     hasSessionContent = false
     lastKvSnapshot = null
+    cpuFallbackFor = null
 
     val startMs = clockMs()
-    val resolved = engine.load(
-      path = desired.modelPath,
-      backend = desired.backend,
-      contextLen = desired.contextSize,
-      speculative = desired.speculative,
-    )
+    val resolved = try {
+      engine.load(
+        path = desired.modelPath,
+        backend = desired.backend,
+        contextLen = desired.contextSize,
+        speculative = desired.speculative,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (t: Throwable) {
+      val allowCpuFallback = model.vulkanOnly &&
+        settings.backend == Backend.AUTO &&
+        desired.backend != Backend.CPU &&
+        EngineMemoryGuard.isMemoryGuardError(t)
+      if (!allowCpuFallback) throw t
+      _engineStatus.value = ChatEngineStatus.Loading(
+        modelName = model.displayName,
+        backend = Backend.CPU,
+      )
+      val cpuResolved = engine.load(
+        path = desired.modelPath,
+        backend = Backend.CPU,
+        contextLen = desired.contextSize,
+        speculative = desired.speculative,
+      )
+      cpuFallbackFor = desired
+      cpuResolved
+    }
     val elapsedMs = (clockMs() - startMs).coerceAtLeast(0L)
     loadedConfig = desired
     lastLoadMs = elapsedMs
@@ -698,5 +790,10 @@ class ChatController internal constructor(
     const val MAX_ATTACHED_IMAGES = 4
 
     private const val MIN_RATE_WINDOW_MS = 250L
+
+    internal fun cancelledNote(reason: CancelReason): String = when (reason) {
+      CancelReason.BACKGROUND_UNLOAD -> "Stopped when the app left the screen"
+      CancelReason.USER_STOP -> "Stopped"
+    }
   }
 }

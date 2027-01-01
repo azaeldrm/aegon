@@ -71,9 +71,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.R
+import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 import dev.aegon.chat.ui.theme.LocalReducedMotion
+import dev.aegon.chat.ui.theme.ink
 import java.util.Locale
 
 private val HexEase = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f)
@@ -254,6 +256,7 @@ fun BackendPill(
   rate: Double? = null,
   rateLive: Boolean = false,
   isError: Boolean = false,
+  dotBackend: Backend? = null,
 ) {
   val c = Aegon.colors
   val density = LocalDensity.current
@@ -297,8 +300,8 @@ fun BackendPill(
       HexDot(
         color = when {
           isError -> c.err
-          active -> c.signalText
-          else -> c.textMuted
+          active -> dotBackend?.ink?.line ?: c.signalText
+          else -> c.line
         },
       )
       Text(text = backend, style = AegonType.pill, color = c.text, maxLines = 1, softWrap = false)
@@ -508,7 +511,7 @@ fun <T> SegmentedChoice(
           .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
           .padding(vertical = 11.dp)
           .background(if (isOn) c.surface2 else Color.Transparent, RoundedCornerShape(5.dp))
-          .padding(horizontal = 11.dp, vertical = 5.dp),
+          .padding(horizontal = if (options.size >= 6) 4.dp else 11.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
       ) {
         Text(
