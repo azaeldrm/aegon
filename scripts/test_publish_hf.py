@@ -13,6 +13,33 @@ from unittest import mock
 import publish_hf
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "publish-hf.py"
+CATALOG_PATH = SCRIPT_PATH.parent.parent / "models.json"
+
+
+def _load_catalog_by_id() -> dict[str, dict]:
+    data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    return {m["id"]: m for m in data["models"]}
+
+
+def _parse_yaml_frontmatter(card: str) -> tuple[dict[str, str], list[str]]:
+    lines = card.splitlines()
+    assert lines[0] == "---"
+    end = lines.index("---", 1)
+    scalars: dict[str, str] = {}
+    tags: list[str] = []
+    in_tags = False
+    for line in lines[1:end]:
+        if line == "tags:":
+            in_tags = True
+            continue
+        if in_tags:
+            if line.startswith("  - "):
+                tags.append(line[4:])
+                continue
+            in_tags = False
+        key, value = line.split(": ", 1)
+        scalars[key] = value
+    return scalars, tags
 
 
 def build_synthetic_aegon(
@@ -324,104 +351,240 @@ class PublishHfValidationTest(unittest.TestCase):
                     p_bad_dtype, expected_arch_id=3, profile="q4", expect_vision=False
                 )
 
-    def test_lfm3_dspark_registry_manifest_and_section_t_card(self) -> None:
-        entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]
-        self.assertIsNotNone(entry.drafter)
-        assert entry.drafter is not None
-        self.assertEqual(entry.drafter.kind, "lfm3_dspark")
-        self.assertEqual(entry.drafter.config_relpath, "drafter/config.json")
-        self.assertEqual(entry.drafter.weights_relpath, "drafter/model.safetensors")
-        self.assertEqual(entry.drafter.upstream_repo, "LiquidAI/LFM3-1.7B-DSpark")
-        self.assertIsNotNone(entry.drafter_benchmark)
-        assert entry.drafter_benchmark is not None
-        self.assertEqual(entry.drafter_benchmark.section_kind, "t1")
+    def test_select_models_defaults_to_all_16_and_matches_catalog(self) -> None:
+        all_models = publish_hf.select_models()
+        self.assertEqual(len(all_models), 16)
+        self.assertEqual(all_models, list(publish_hf.MODEL_REGISTRY))
 
-        bench_md = SCRIPT_PATH.parent.parent / "BENCHMARKS.md"
-        o1_hdr, o1_rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.benchmark)
-        t1_hdr, t1_rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.drafter_benchmark)
-        self.assertEqual([r[0] for r in o1_rows], ["Vulkan", "Hexagon"])
-        self.assertGreaterEqual(len(t1_rows), 10)
-        self.assertIn("DSpark", t1_hdr)
+        catalog = _load_catalog_by_id()
+        self.assertEqual(set(catalog), {m.id for m in all_models})
 
-        catalog = json.loads((SCRIPT_PATH.parent.parent / "models.json").read_text(encoding="utf-8"))
-        model = next(m for m in catalog["models"] if m["id"] == "lfm3-1.7b")
-        config, weights = model["drafter"]["files"]
-        vfiles = [
-            publish_hf.ValidatedFile(
-                relpath="LFM3-1.7B-S.aegon",
-                local_path=Path("LFM3-1.7B-S.aegon"),
-                size=model["sizeBytes"],
-                sha256=model["sha256"],
-                git_blob_sha1="0" * 40,
-                kind="model",
-                profile="q4",
-            ),
-            publish_hf.ValidatedFile(
-                relpath="drafter/config.json",
-                local_path=Path("drafter/config.json"),
-                size=config["sizeBytes"],
-                sha256=config["sha256"],
-                git_blob_sha1="1" * 40,
-                kind="drafter_config",
-            ),
-            publish_hf.ValidatedFile(
-                relpath="drafter/model.safetensors",
-                local_path=Path("drafter/model.safetensors"),
-                size=weights["sizeBytes"],
-                sha256=weights["sha256"],
-                git_blob_sha1="2" * 40,
-                kind="drafter_weights",
-            ),
-        ]
+        for entry in all_models:
+            model = catalog[entry.id]
+            self.assertEqual(entry.tier, model["tier"], entry.id)
+            self.assertEqual(entry.family, model["family"], entry.id)
+            self.assertEqual(entry.min_ram_gb, model["minRamGb"], entry.id)
+            self.assertEqual(entry.is_moe, model["isMoE"], entry.id)
+            self.assertEqual(entry.supports_loops, model["supportsLoops"], entry.id)
+            self.assertEqual(entry.vision is not None, model["hasVision"], entry.id)
+            self.assertEqual(entry.backends == ("vulkan",), model["vulkanOnly"], entry.id)
+            drafter = model.get("drafter")
+            if drafter is None:
+                self.assertIsNone(entry.drafter, entry.id)
+            else:
+                assert entry.drafter is not None
+                self.assertEqual(entry.drafter.kind, drafter["kind"], entry.id)
+                self.assertEqual(
+                    [entry.drafter.config_relpath, entry.drafter.weights_relpath],
+                    [f"{drafter['dirName']}/{f['name']}" for f in drafter["files"]],
+                    entry.id,
+                )
+
+    def test_all_16_model_cards_are_uniform_concise_and_clean(self) -> None:
+        catalog = _load_catalog_by_id()
+        forbidden = (
+            "hybrid",
+            "github.com/azaeldrm/aegon",
+            "benchmarks.md",
+            "wave 1",
+            "wave 2",
+            "aegon-cli",
+            "qwen3_5",
+            "§",
+        )
+        vision_count = 0
+        text_count = 0
+        for entry in publish_hf.MODEL_REGISTRY:
+            model = catalog[entry.id]
+            vfiles = publish_hf.validated_files_from_catalog(entry, model)
+            card = publish_hf.render_model_card(
+                entry=entry,
+                full_repo_id=f"{publish_hf.DEFAULT_ORG}/{entry.repo_name}",
+                validated_files=vfiles,
+                has_license_file=entry.has_upstream_license_file or entry.license.hf_id == "apache-2.0",
+                has_notice_file=False,
+                upstream_revision=entry.upstream_revision,
+            )
+            line_count = len(card.splitlines())
+            self.assertGreaterEqual(line_count, 35, f"{entry.id}: {line_count} lines")
+            self.assertLessEqual(line_count, 55, f"{entry.id}: {line_count} lines")
+
+            expected_title = f"# {publish_hf.clean_model_name(entry.display_name)} — Tier {entry.tier} (Aegon)"
+            self.assertIn(expected_title, card.splitlines(), entry.id)
+
+            scalars, tags = _parse_yaml_frontmatter(card)
+            if entry.vision is not None:
+                self.assertEqual(scalars["pipeline_tag"], "image-text-to-text", entry.id)
+                vision_count += 1
+            else:
+                self.assertEqual(scalars["pipeline_tag"], "text-generation", entry.id)
+                text_count += 1
+
+            lower_card = card.lower()
+            for term in forbidden:
+                self.assertNotIn(term, lower_card, f"{entry.id} contains {term!r}")
+
+            self.assertIn("https://aegoninfer.dev", card, entry.id)
+            self.assertIn("manifest.json", card, entry.id)
+
+            quant_tag = next(iter(entry.files))
+            for required in (
+                "aegon",
+                "on-device",
+                "android",
+                "quantized",
+                "cpu",
+                "vulkan",
+                quant_tag,
+                f"tier-{entry.tier.lower()}",
+            ):
+                self.assertIn(required, tags, f"{entry.id} missing tag {required!r}")
+
+            if entry.family == "qwen35":
+                self.assertIn("qwen3.5", tags, entry.id)
+            if entry.repo_name == "Granite-4.2-8B-L-aegon":
+                self.assertNotIn("hexagon", tags, entry.id)
+            else:
+                self.assertIn("hexagon", tags, entry.id)
+            self.assertEqual("vision" in tags, entry.vision is not None, entry.id)
+            self.assertEqual("moe" in tags, entry.is_moe, entry.id)
+            self.assertEqual("looped" in tags, entry.supports_loops, entry.id)
+            self.assertEqual("speculative" in tags, entry.drafter is not None, entry.id)
+
+        self.assertEqual(vision_count, 7)
+        self.assertEqual(text_count, 9)
+
+    def test_granite_3b_dflash_drafter_documented_in_card_and_manifest(self) -> None:
+        entry = publish_hf.select_models(["granite-4.2-3b"])[0]
+        model = _load_catalog_by_id()["granite-4.2-3b"]
+        vfiles = publish_hf.validated_files_from_catalog(entry, model)
+        cfg_meta, wt_meta = model["drafter"]["files"]
+
+        card = publish_hf.render_model_card(
+            entry=entry,
+            full_repo_id=f"{publish_hf.DEFAULT_ORG}/{entry.repo_name}",
+            validated_files=vfiles,
+            has_license_file=True,
+            has_notice_file=False,
+            upstream_revision=entry.upstream_revision,
+        )
+        for expected in (
+            "drafter/config.json",
+            "drafter/model.safetensors",
+            str(cfg_meta["sizeBytes"]),
+            cfg_meta["sha256"],
+            str(wt_meta["sizeBytes"]),
+            wt_meta["sha256"],
+            "intel-ai/granite-4.2-3b-speculator.dflash",
+        ):
+            self.assertIn(expected, card)
+
         manifest = publish_hf.build_manifest(
             entry=entry,
-            full_repo_id="AegonInfer/LFM3-1.7B-S-aegon",
+            full_repo_id=f"{publish_hf.DEFAULT_ORG}/{entry.repo_name}",
             validated_files=vfiles,
             upstream_revision=entry.upstream_revision,
         )
         self.assertEqual(
             manifest["drafter"],
             {
-                "kind": "lfm3_dspark",
+                "kind": "dflash",
                 "dir": "drafter",
-                "upstream_repo": "LiquidAI/LFM3-1.7B-DSpark",
+                "upstream_repo": "intel-ai/granite-4.2-3b-speculator.dflash",
                 "config": "drafter/config.json",
                 "weights": "drafter/model.safetensors",
             },
         )
-        self.assertEqual(len(manifest["files"]), 3)
+        by_path = {f["path"]: f for f in manifest["files"]}
+        self.assertEqual(by_path["drafter/config.json"]["bytes"], cfg_meta["sizeBytes"])
+        self.assertEqual(by_path["drafter/config.json"]["sha256"], cfg_meta["sha256"])
+        self.assertEqual(by_path["drafter/model.safetensors"]["bytes"], wt_meta["sizeBytes"])
+        self.assertEqual(by_path["drafter/model.safetensors"]["sha256"], wt_meta["sha256"])
 
-        card = publish_hf.render_model_card(
-            entry=entry,
-            full_repo_id="AegonInfer/LFM3-1.7B-S-aegon",
-            validated_files=vfiles,
-            bench_header=o1_hdr,
-            bench_rows=o1_rows,
-            has_license_file=True,
-            license_origin="upstream",
-            has_notice_file=False,
-            upstream_revision=entry.upstream_revision,
-            drafter_bench_header=t1_hdr,
-            drafter_bench_rows=t1_rows,
-        )
-        self.assertIn("LiquidAI/LFM3-1.7B-DSpark", card)
-        self.assertIn("lfm3_dspark", card)
-        self.assertIn("BENCHMARKS.md` §T1", card)
-        self.assertIn("3.38×", card)
-        self.assertIn("+344 MiB", card)
-        self.assertIn("skipping it on Hexagon to save", card)
-
-    def test_cards_never_quote_the_retired_hybrid_backend(self) -> None:
-        bench_md = SCRIPT_PATH.parent.parent / "BENCHMARKS.md"
+    def test_sibling_links_are_exact_case_and_bidirectional(self) -> None:
+        by_repo = {m.repo_name: m for m in publish_hf.MODEL_REGISTRY}
+        catalog = _load_catalog_by_id()
+        pair_edges = 0
         for entry in publish_hf.MODEL_REGISTRY:
-            header, rows = publish_hf.parse_benchmarks_for_model(bench_md, entry.benchmark)
-            self.assertTrue(rows, entry.id)
-            self.assertNotIn("Handoff", header)
-            self.assertNotIn("Hybrid", str(rows), entry.id)
-            self.assertNotIn("hybrid", entry.backends)
+            vfiles = publish_hf.validated_files_from_catalog(entry, catalog[entry.id])
+            card = publish_hf.render_model_card(
+                entry=entry,
+                full_repo_id=f"{publish_hf.DEFAULT_ORG}/{entry.repo_name}",
+                validated_files=vfiles,
+                has_license_file=True,
+                has_notice_file=False,
+                upstream_revision=entry.upstream_revision,
+            )
+            for sib in entry.siblings:
+                self.assertIn(sib.repo_name, by_repo, f"{entry.id} -> {sib.repo_name}")
+                target = by_repo[sib.repo_name]
+                self.assertEqual(sib.tier, target.tier, f"{entry.id} -> {sib.repo_name}")
+                self.assertIn(
+                    entry.repo_name,
+                    [s.repo_name for s in target.siblings],
+                    f"{entry.id} <-> {target.id} not symmetric",
+                )
+                self.assertIn(
+                    f"https://huggingface.co/AegonInfer/{sib.repo_name}",
+                    card,
+                    f"{entry.id} card missing sibling link",
+                )
+                pair_edges += 1
+        self.assertEqual(pair_edges, 12)
+
+    def test_all_16_manifests_have_rich_schema_and_exact_catalog_hashes(self) -> None:
+        catalog = _load_catalog_by_id()
+        required_keys = {
+            "schema",
+            "repo",
+            "tier",
+            "family",
+            "min_ram_gb",
+            "is_moe",
+            "supports_loops",
+            "vision",
+            "backends",
+            "upstream",
+            "files",
+            "drafter",
+            "generated_by",
+        }
+        for entry in publish_hf.MODEL_REGISTRY:
+            model = catalog[entry.id]
+            vfiles = publish_hf.validated_files_from_catalog(entry, model)
+            manifest = publish_hf.build_manifest(
+                entry=entry,
+                full_repo_id=f"{publish_hf.DEFAULT_ORG}/{entry.repo_name}",
+                validated_files=vfiles,
+                upstream_revision=entry.upstream_revision,
+            )
+            self.assertEqual(set(manifest), required_keys, entry.id)
+            self.assertEqual(manifest["schema"], 1, entry.id)
+            self.assertEqual(manifest["repo"], model["repo"], entry.id)
+            self.assertEqual(manifest["tier"], model["tier"], entry.id)
+            self.assertEqual(manifest["family"], model["family"], entry.id)
+            self.assertEqual(manifest["min_ram_gb"], model["minRamGb"], entry.id)
+            self.assertEqual(manifest["is_moe"], model["isMoE"], entry.id)
+            self.assertEqual(manifest["supports_loops"], model["supportsLoops"], entry.id)
+            self.assertEqual(manifest["vision"], model["hasVision"], entry.id)
+            self.assertNotIn("hybrid", manifest["backends"], entry.id)
+            if entry.repo_name == "Granite-4.2-8B-L-aegon":
+                self.assertEqual(manifest["backends"], ["vulkan", "cpu"], entry.id)
+            else:
+                self.assertEqual(manifest["backends"], ["hexagon", "vulkan", "cpu"], entry.id)
+
+            by_path = {f["path"]: f for f in manifest["files"]}
+            self.assertEqual(by_path[model["fileName"]]["bytes"], model["sizeBytes"], entry.id)
+            self.assertEqual(by_path[model["fileName"]]["sha256"], model["sha256"], entry.id)
+            drafter = model.get("drafter")
+            if drafter is not None:
+                for df in drafter["files"]:
+                    rel = f"{drafter['dirName']}/{df['name']}"
+                    self.assertEqual(by_path[rel]["bytes"], df["sizeBytes"], entry.id)
+                    self.assertEqual(by_path[rel]["sha256"], df["sha256"], entry.id)
 
     def test_upload_order_is_metadata_then_drafter_then_models_and_defaults_private(self) -> None:
-        entry = publish_hf.select_models(["lfm3-1.7b"], include_wave2=False)[0]
+        entry = publish_hf.select_models(["lfm3-1.7b"])[0]
         vfiles = [
             publish_hf.ValidatedFile(
                 relpath="LFM3-1.7B-S.aegon",
@@ -507,7 +670,7 @@ class PublishHfValidationTest(unittest.TestCase):
             self.assertEqual(env["AEGON_VK_DEVICE"], "1")
 
     def test_resolve_legal_files_allows_external_other_license_link(self) -> None:
-        entry = publish_hf.select_models(["nemotron-dory2.0-4b"], include_wave2=True)[0]
+        entry = publish_hf.select_models(["nemotron-dory2.0-4b"])[0]
         with tempfile.TemporaryDirectory() as tmp:
             lic_path, origin, notice_path = publish_hf.resolve_legal_files(
                 entry,

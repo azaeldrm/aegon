@@ -14,7 +14,6 @@ from .card import (
     build_manifest,
     format_markdown_table,
     load_upstream_revisions,
-    parse_benchmarks_for_model,
     render_model_card,
     resolve_legal_files,
 )
@@ -46,10 +45,7 @@ from .validate import (
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    repo_root = detect_repo_roots()[0]
-    default_bench = str(repo_root / "BENCHMARKS.md")
-    wave1_ids = ", ".join(m.id for m in MODEL_REGISTRY if m.wave == 1)
-    wave2_ids = ", ".join(m.id for m in MODEL_REGISTRY if m.wave == 2)
+    model_ids = ", ".join(m.id for m in MODEL_REGISTRY)
 
     p = argparse.ArgumentParser(
         description=(
@@ -57,10 +53,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "models to Hugging Face."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            f"Wave 1 model ids (default): {wave1_ids}\n"
-            f"Wave 2 model ids (excluded by default): {wave2_ids}\n"
-        ),
+        epilog=f"Registered model ids (default: all): {model_ids}\n",
     )
     p.add_argument(
         "--dry-run",
@@ -72,7 +65,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         metavar="ID",
-        help="Model id(s) or repo name(s) to process (default: all Wave 1 dense models).",
+        help="Model id(s) or repo name(s) to process (default: all registered models).",
     )
     p.add_argument(
         "--org",
@@ -123,12 +116,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Path to host `aegon-cli` binary (default: {DEFAULT_AEGON_CLI}).",
     )
     p.add_argument(
-        "--bench-md",
-        type=Path,
-        default=Path(default_bench),
-        help=f"Path to BENCHMARKS.md for S24 Ultra numbers (default: {default_bench}).",
-    )
-    p.add_argument(
         "--hf-bin",
         default=DEFAULT_HF_BIN,
         help=f"Path to Hugging Face CLI binary (default: {DEFAULT_HF_BIN}).",
@@ -158,13 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    selected = select_models(args.models, include_wave2=False)
-    for m in selected:
-        if m.wave > 1:
-            print(
-                f"[warn] '{m.id}' is a Wave {m.wave} MoE model (excluded from Wave 1 default).",
-                file=sys.stderr,
-            )
+    selected = select_models(args.models)
 
     artifacts_dir: Path = args.artifacts_dir
     out_root: Path = args.out_dir if args.out_dir is not None else artifacts_dir
@@ -198,15 +179,6 @@ def main(argv: list[str] | None = None) -> int:
         for mpath in missing:
             print(f"  - {mpath}", file=sys.stderr)
         return 1
-
-    bench_tables: dict[str, tuple[list[str], list[list[str]]]] = {}
-    drafter_bench_tables: dict[str, tuple[list[str], list[list[str]]]] = {}
-    for entry in selected:
-        bench_tables[entry.id] = parse_benchmarks_for_model(args.bench_md, entry.benchmark)
-        if entry.drafter_benchmark is not None:
-            drafter_bench_tables[entry.id] = parse_benchmarks_for_model(
-                args.bench_md, entry.drafter_benchmark
-            )
 
     cache_path = args.sha_cache if args.sha_cache is not None else (out_root / ".sha256-cache.json")
     hash_cache = HashCache(cache_path)
@@ -369,20 +341,13 @@ def main(argv: list[str] | None = None) -> int:
             generated.append(("NOTICE", notice_dst))
             has_notice_file = True
 
-        b_hdr, b_rows = bench_tables[prep.entry.id]
-        db_hdr, db_rows = drafter_bench_tables.get(prep.entry.id, (None, None))
         readme_text = render_model_card(
             entry=prep.entry,
             full_repo_id=prep.full_repo_id,
             validated_files=prep.validated_files,
-            bench_header=b_hdr,
-            bench_rows=b_rows,
             has_license_file=has_license_file,
-            license_origin=prep.license_origin,
             has_notice_file=has_notice_file,
             upstream_revision=prep.upstream_revision,
-            drafter_bench_header=db_hdr,
-            drafter_bench_rows=db_rows,
         )
         readme_path = prep.out_repo_dir / "README.md"
         readme_path.write_text(readme_text, encoding="utf-8")
