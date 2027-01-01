@@ -210,8 +210,9 @@ class MainActivity : ComponentActivity() {
           },
           onDiscard = { chatApp.discardTransfer() },
           onResumeDownload = { pending ->
-            val spec = ModelCatalog.downloadSpecByUrl(pending.url)
-              ?: ModelCatalog.downloadSpecByFileName(pending.fileName)
+            val catalog = modelState.catalogState.presets
+            val spec = ModelCatalog.downloadSpecByUrl(pending.url, catalog)
+              ?: ModelCatalog.downloadSpecByFileName(pending.fileName, catalog)
               ?: DownloadSpec(
                 url = pending.url,
                 fileName = pending.fileName,
@@ -222,10 +223,16 @@ class MainActivity : ComponentActivity() {
             }
           },
           onDiscardDownload = { chatApp.clearPendingDownload(it) },
-          onProfileChange = { chatApp.updateProfile(it) },
+          onRefreshCatalog = { chatApp.refreshCatalog(force = true) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
         )
+
+        LaunchedEffect(tab, modelsPage) {
+          if (tab == AppTab.MODELS && modelsPage == ModelsPage.BROWSE) {
+            chatApp.onBrowseOpened()
+          }
+        }
 
         LaunchedEffect(requestedTab, requestedLocalServer) {
           requestedTab?.let { tab = it }
@@ -316,7 +323,6 @@ class MainActivity : ComponentActivity() {
                 localServerValue = LocalServerSnippets.settingsRowValue(localServerState),
                 actions = SettingsActions(
                   onThemeChange = { chatApp.updateTheme(it) },
-                  onProfileChange = modelsActions.onProfileChange,
                   onImportFile = {
                     importFile()
                     openModels(ModelsPage.INSTALLED)

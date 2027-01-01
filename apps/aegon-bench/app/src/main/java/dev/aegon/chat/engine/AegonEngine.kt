@@ -2,6 +2,9 @@ package dev.aegon.chat.engine
 
 import android.content.Context
 import android.util.Log
+import dev.aegon.chat.AegonChatApp
+import dev.aegon.chat.models.ModelCatalog
+import dev.aegon.chat.models.ModelPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
@@ -212,6 +215,7 @@ class AegonEngine internal constructor(
   private val dspExtractor: (Backend) -> File?,
   private val native: AegonNativeBridge = DefaultAegonNativeBridge,
   private val warnLog: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
+  private val catalogProvider: () -> List<ModelPreset> = { ModelCatalog.presets },
 ) : ChatEngine {
 
   constructor(context: Context) : this(
@@ -221,6 +225,11 @@ class AegonEngine internal constructor(
       if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appCtx) else null
     },
     native = DefaultAegonNativeBridge,
+    catalogProvider = {
+      val app = (context.applicationContext ?: context) as? AegonChatApp
+      app?.let { runCatching { it.catalogRepository.state.value.presets }.getOrNull() }
+        ?: ModelCatalog.presets
+    },
   )
 
   companion object {
@@ -719,6 +728,7 @@ class AegonEngine internal constructor(
       modelFile = modelFile,
       speculative = currentState.speculative,
       backend = currentState.activeBackend ?: currentState.requestedBackend,
+      catalog = catalogProvider(),
       attacher = { ptr, dir -> native.setDraftModel(ptr, dir) },
       lastErrorProvider = { native.getLastError() },
       warnLog = warnLog,

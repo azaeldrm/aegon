@@ -36,7 +36,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.chat.ChatTemplateFamily
-import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.ThemeMode
@@ -60,7 +59,6 @@ import kotlin.math.roundToInt
 
 class SettingsActions(
   val onThemeChange: (ThemeMode) -> Unit,
-  val onProfileChange: (PackProfile) -> Unit,
   val onImportFile: () -> Unit,
   val onOpenBackends: () -> Unit,
   val onOpenModels: () -> Unit,
@@ -83,7 +81,6 @@ fun SettingsScreen(
   modifier: Modifier = Modifier,
   localServerValue: String = "Off",
 ) {
-  var showProfiles by rememberSaveable { mutableStateOf(false) }
   var showTemplates by rememberSaveable { mutableStateOf(false) }
 
   Column(modifier.fillMaxSize()) {
@@ -107,13 +104,6 @@ fun SettingsScreen(
 
       GroupLabel("Models")
       AegonNavRow(
-        title = "Model profile",
-        subtitle = "Chooses which version to download when more than one is available",
-        value = settings.profile.tag,
-        onClick = { showProfiles = true },
-      )
-      AegonNavRow(
-        modifier = Modifier.topHairline(Aegon.colors.line),
         title = "Import local file",
         subtitle = "Your original file is left untouched",
         onClick = actions.onImportFile,
@@ -198,17 +188,6 @@ fun SettingsScreen(
     }
   }
 
-  if (showProfiles) {
-    AegonSheet(onDismiss = { showProfiles = false }) {
-      ProfileSheetContent(
-        selected = settings.profile,
-        onSelect = {
-          actions.onProfileChange(it)
-          showProfiles = false
-        },
-      )
-    }
-  }
   if (showTemplates) {
     AegonSheet(onDismiss = { showTemplates = false }) {
       SheetBody(title = "Chat template", subtitle = null) {

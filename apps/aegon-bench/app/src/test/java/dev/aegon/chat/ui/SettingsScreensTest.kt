@@ -53,7 +53,7 @@ class SettingsScreensTest {
   val rule = createEmptyComposeRule()
 
   private val harness = ScreenHarness(rule)
-  private val actions = SettingsActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+  private val actions = SettingsActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {})
 
   @Composable
   private fun Settings() = AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
@@ -90,6 +90,15 @@ class SettingsScreensTest {
   }
 
   @Test
+  fun settingsScreenHasNoModelProfilePicker() {
+    harness.interact({ Settings() }) {
+      val nodes = rule.onAllNodesWithText("Model profile", substring = true, ignoreCase = true)
+        .fetchSemanticsNodes()
+      assertTrue("Expected no Model profile row in Settings", nodes.isEmpty())
+    }
+  }
+
+  @Test
   fun loopsSettingShownOnlyForDory2Model() {
     harness.interact({ Settings() }) {
       val hidden = rule.onAllNodesWithText("More loops think harder but run slower").fetchSemanticsNodes()
@@ -115,7 +124,6 @@ class SettingsScreensTest {
     var chosenLoops = -1
     val dory2Actions = SettingsActions(
       onThemeChange = {},
-      onProfileChange = {},
       onImportFile = {},
       onOpenBackends = {},
       onOpenModels = {},

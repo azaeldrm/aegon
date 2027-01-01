@@ -42,7 +42,7 @@ data class TransferView(
 
   companion object {
     fun ofProgress(progress: PipelineProgress, origin: TransferOrigin): TransferView = TransferView(
-      name = ModelNaming.shortNameForFile(progress.sourceFileName),
+      name = ModelNaming.transferNameForFile(progress.sourceFileName),
       status = TransferStatus.RUNNING,
       firstStage = firstStageName(origin),
       fraction = progress.fraction?.coerceIn(0f, 1f),
@@ -61,7 +61,7 @@ data class TransferView(
 
     fun ofCopy(fileName: String, fraction: Float?, bytesCopied: Long, totalBytes: Long?, bytesPerSec: Long): TransferView =
       TransferView(
-        name = ModelNaming.shortNameForFile(fileName),
+        name = ModelNaming.transferNameForFile(fileName),
         status = TransferStatus.RUNNING,
         firstStage = firstStageName(TransferOrigin.IMPORT),
         fraction = fraction?.coerceIn(0f, 1f),
@@ -79,7 +79,7 @@ data class TransferView(
         0f
       }
       return TransferView(
-        name = ModelNaming.shortNameForFile(pending.fileName),
+        name = ModelNaming.transferNameForFile(pending.fileName),
         status = TransferStatus.PAUSED,
         firstStage = firstStageName(TransferOrigin.DOWNLOAD),
         fraction = frac,
@@ -94,7 +94,7 @@ data class TransferView(
       message: String,
       origin: TransferOrigin,
     ): TransferView = TransferView(
-      name = ModelNaming.shortNameForFile(fileName),
+      name = ModelNaming.transferNameForFile(fileName),
       status = TransferStatus.FAILED,
       firstStage = firstStageName(origin),
       fraction = null,

@@ -22,7 +22,7 @@ import dev.aegon.chat.MainActivity
 import dev.aegon.chat.R
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.ModelNaming
-import dev.aegon.chat.models.shortName
+import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.server.LocalServerNotificationPolicy
 import dev.aegon.chat.server.LocalServerState
 import dev.aegon.chat.server.NetworkAddresses
@@ -133,8 +133,8 @@ class LocalServerService : Service() {
         chatApp.reachableAddresses,
       ) { serverState, engineState, models, settings, addresses ->
         val loadedName = engineState.loadedModelPath?.let { path ->
-          models.installed.firstOrNull { it.file.absolutePath == path }?.shortName
-            ?: ModelNaming.shortNameForFile(path)
+          models.installed.firstOrNull { it.file.absolutePath == path }?.shortLabel
+            ?: ModelNaming.transferNameForFile(path)
         }
         val fallbackModel = models.activeModel
         val fallbackBackend = if (fallbackModel != null) {
@@ -148,7 +148,7 @@ class LocalServerService : Service() {
           configuredPort = activePort,
           loadedModelName = loadedName,
           loadedBackend = engineState.activeBackend?.badgeLabel,
-          fallbackModelName = fallbackModel?.shortName,
+          fallbackModelName = fallbackModel?.shortLabel,
           fallbackBackend = fallbackBackend,
           access = displayAccess,
           displayHost = resolveDisplayHost(displayAccess, addresses),

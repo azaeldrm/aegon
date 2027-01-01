@@ -160,7 +160,7 @@ internal fun LocalServerScreen(
     models.installed.firstOrNull { it.file.absolutePath == path }
   }
   val loadedLabel = loadedModel?.shortLabel
-    ?: engineState.loadedModelPath?.let { ModelNaming.shortNameForFile(it) }
+    ?: engineState.loadedModelPath?.let { ModelNaming.transferNameForFile(it) }
   val activeModel = models.activeModel ?: models.installed.firstOrNull()
   val resolvedBackend = engineState.activeBackend
     ?: activeModel?.let { DeviceFit.resolveChatBackend(it.vulkanOnly, settings.backend) }

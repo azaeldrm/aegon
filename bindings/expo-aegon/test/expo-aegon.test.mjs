@@ -506,7 +506,7 @@ describe('expo-aegon bindings', () => {
       aegon.formatChatMessages(messages, { template: 'gemma4' })
     );
 
-    assert.equal(aegon.AEGON_MODELS.length, 12);
+    assert.equal(aegon.AEGON_MODELS.length, 16);
     for (const spec of aegon.AEGON_MODELS) {
       assert.ok(spec.repo.endsWith(`-${spec.tier}-aegon`), spec.id);
       assert.ok(spec.fileName.endsWith(`-${spec.tier}.aegon`), spec.id);
@@ -516,6 +516,40 @@ describe('expo-aegon bindings', () => {
         spec.id
       );
     }
+
+    const qwen35_4bS = aegon.findModel('qwen3.5-4b-s');
+    assert.ok(qwen35_4bS);
+    assert.equal(qwen35_4bS.quant, 'fitq');
+    assert.equal(qwen35_4bS.tier, 'S');
+    assert.equal(qwen35_4bS.repo, 'AegonInfer/Qwen3.5-4B-S-aegon');
+    assert.equal(qwen35_4bS.fileName, 'Qwen3.5-4B-S.aegon');
+    assert.equal(qwen35_4bS.hasVision, true);
+
+    const gemmaE2bS = aegon.findModel('gemma-4-e2b-s');
+    assert.ok(gemmaE2bS);
+    assert.equal(gemmaE2bS.quant, 'fitq');
+    assert.equal(gemmaE2bS.tier, 'S');
+    assert.equal(gemmaE2bS.repo, 'AegonInfer/Gemma-4-E2B-S-aegon');
+    assert.equal(gemmaE2bS.fileName, 'Gemma-4-E2B-S.aegon');
+    assert.equal(gemmaE2bS.hasVision, true);
+
+    const dory2S = aegon.findModel('nemotron-dory2.0-4b-s');
+    assert.ok(dory2S);
+    assert.equal(dory2S.quant, 'fitq');
+    assert.equal(dory2S.tier, 'S');
+    assert.equal(dory2S.repo, 'AegonInfer/Nemotron-Dory2.0-4B-S-aegon');
+    assert.equal(dory2S.fileName, 'Nemotron-Dory2.0-4B-S.aegon');
+    assert.equal(dory2S.archId, 5);
+    assert.equal(dory2S.supportsLoops, true);
+
+    const gemmaE4bM = aegon.findModel('gemma-4-e4b-m');
+    assert.ok(gemmaE4bM);
+    assert.equal(gemmaE4bM.quant, 'fitq');
+    assert.equal(gemmaE4bM.tier, 'M');
+    assert.equal(gemmaE4bM.repo, 'AegonInfer/Gemma-4-E4B-M-aegon');
+    assert.equal(gemmaE4bM.fileName, 'Gemma-4-E4B-M.aegon');
+    assert.equal(gemmaE4bM.minRamGb, 8);
+    assert.equal(gemmaE4bM.hasVision, true);
 
     const dory2 = aegon.findModel('nemotron-dory2.0-4b');
     assert.ok(dory2);
@@ -550,8 +584,8 @@ describe('expo-aegon bindings', () => {
     assert.equal(qwen4.isMoE, true);
 
     assert.equal(aegon.recommendedModel(4 * 850_000_000, true).id, 'lfm3-1.7b');
-    assert.equal(aegon.recommendedModel(8 * 850_000_000, true).id, 'qwen3.5-2b');
-    assert.equal(aegon.recommendedModel(12 * 850_000_000, true).id, 'qwen3.5-4b');
+    assert.equal(aegon.recommendedModel(8 * 850_000_000, true).id, 'gemma-4-e2b-s');
+    assert.equal(aegon.recommendedModel(12 * 850_000_000, true).id, 'gemma-4-e4b-m');
     assert.equal(aegon.recommendedModel(16 * 850_000_000, true).id, 'gemma-4-e4b');
   });
 });

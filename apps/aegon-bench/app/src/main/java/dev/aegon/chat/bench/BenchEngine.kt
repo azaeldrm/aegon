@@ -2,11 +2,14 @@ package dev.aegon.chat.bench
 
 import android.content.Context
 import android.util.Log
+import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonNative
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DraftModelAttachment
 import dev.aegon.chat.engine.DspAssets
+import dev.aegon.chat.models.ModelCatalog
+import dev.aegon.chat.models.ModelPreset
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -47,7 +50,10 @@ class NativeBenchEngine(context: Context) : BenchEngine {
     if (!modelFile.isFile) throw FileNotFoundException("Model file not found")
     val backend = processor.backend
     val dspDir = if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appContext) else null
-    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile, backend) != null
+    val catalog: List<ModelPreset> = runCatching {
+      (appContext as? AegonChatApp)?.catalogRepository?.state?.value?.presets
+    }.getOrNull() ?: ModelCatalog.presets
+    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile, backend, catalog) != null
     val vkCachePath = AegonEngine.vkCachePath(appContext)
 
     var engine = 0L
@@ -78,7 +84,15 @@ class NativeBenchEngine(context: Context) : BenchEngine {
             speculativeMode = AegonEngine.speculativeMode(speculative),
           )
         },
-        attach = { DraftModelAttachment.attachIfAvailable(it, modelFile, speculative = true, backend = backend) },
+        attach = {
+          DraftModelAttachment.attachIfAvailable(
+            sessionPtr = it,
+            modelFile = modelFile,
+            speculative = true,
+            backend = backend,
+            catalog = catalog,
+          )
+        },
         destroy = AegonNative::nativeDestroySession,
       )
       session = opened.handle

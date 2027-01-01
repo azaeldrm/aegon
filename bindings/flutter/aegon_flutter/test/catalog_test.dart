@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   group('catalog', () {
     test('exposes models and published subset consistently', () {
-      expect(aegonModels.length, 12);
+      expect(aegonModels.length, 16);
       expect(aegonModels, isNotEmpty);
       expect(
         publishedModels,
@@ -35,6 +35,40 @@ void main() {
       expect(granite8b, isNotNull);
       expect(granite8b!.vulkanOnly, isTrue);
       expect(granite8b.drafter, isNull);
+
+      final AegonModelSpec? qwen35_4bS = findModel('qwen3.5-4b-s');
+      expect(qwen35_4bS, isNotNull);
+      expect(qwen35_4bS!.quant, 'fitq');
+      expect(qwen35_4bS.tier, 'S');
+      expect(qwen35_4bS.repo, 'AegonInfer/Qwen3.5-4B-S-aegon');
+      expect(qwen35_4bS.fileName, 'Qwen3.5-4B-S.aegon');
+      expect(qwen35_4bS.hasVision, isTrue);
+
+      final AegonModelSpec? gemmaE2bS = findModel('gemma-4-e2b-s');
+      expect(gemmaE2bS, isNotNull);
+      expect(gemmaE2bS!.quant, 'fitq');
+      expect(gemmaE2bS.tier, 'S');
+      expect(gemmaE2bS.repo, 'AegonInfer/Gemma-4-E2B-S-aegon');
+      expect(gemmaE2bS.fileName, 'Gemma-4-E2B-S.aegon');
+      expect(gemmaE2bS.hasVision, isTrue);
+
+      final AegonModelSpec? dory2S = findModel('nemotron-dory2.0-4b-s');
+      expect(dory2S, isNotNull);
+      expect(dory2S!.quant, 'fitq');
+      expect(dory2S.tier, 'S');
+      expect(dory2S.repo, 'AegonInfer/Nemotron-Dory2.0-4B-S-aegon');
+      expect(dory2S.fileName, 'Nemotron-Dory2.0-4B-S.aegon');
+      expect(dory2S.archId, 5);
+      expect(dory2S.supportsLoops, isTrue);
+
+      final AegonModelSpec? gemmaE4bM = findModel('gemma-4-e4b-m');
+      expect(gemmaE4bM, isNotNull);
+      expect(gemmaE4bM!.quant, 'fitq');
+      expect(gemmaE4bM.tier, 'M');
+      expect(gemmaE4bM.repo, 'AegonInfer/Gemma-4-E4B-M-aegon');
+      expect(gemmaE4bM.fileName, 'Gemma-4-E4B-M.aegon');
+      expect(gemmaE4bM.minRamGb, 8);
+      expect(gemmaE4bM.hasVision, isTrue);
 
       final AegonModelSpec? dory2 = findModel('nemotron-dory2.0-4b');
       expect(dory2, isNotNull);
@@ -76,15 +110,18 @@ void main() {
         const int gib = 1024 * 1024 * 1024;
         expect(recommendedModel(0).id, 'lfm3-1.7b');
         expect(recommendedModel(4 * gib).id, 'lfm3-1.7b');
-        expect(recommendedModel(6 * gib).id, 'lfm3-1.7b');
-        expect(recommendedModel(8 * gib).id, 'qwen3.5-2b');
-        expect(recommendedModel(12 * gib).id, 'qwen3.5-4b');
+        expect(recommendedModel(6 * gib).id, 'gemma-4-e2b-s');
+        expect(recommendedModel(8 * gib).id, 'gemma-4-e2b-s');
+        expect(recommendedModel(12 * gib).id, 'gemma-4-e4b-m');
         expect(recommendedModel(16 * gib).id, 'gemma-4-e4b');
         expect(recommendedModel(24 * gib).id, 'gemma-4-e4b');
 
         expect(recommendedModel(0, hasHexagon: false).id, 'lfm3-1.7b');
-        expect(recommendedModel(8 * gib, hasHexagon: false).id, 'qwen3.5-2b');
-        expect(recommendedModel(12 * gib, hasHexagon: false).id, 'qwen3.5-4b');
+        expect(recommendedModel(8 * gib, hasHexagon: false).id, 'gemma-4-e2b-s');
+        expect(
+          recommendedModel(12 * gib, hasHexagon: false).id,
+          'gemma-4-e4b-m',
+        );
         expect(recommendedModel(16 * gib, hasHexagon: false).id, 'gemma-4-e4b');
 
         for (int gb = 0; gb <= 32; gb += 2) {

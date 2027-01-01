@@ -27,6 +27,8 @@ import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DspAssets
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
+import dev.aegon.chat.models.CatalogRepository
+import dev.aegon.chat.models.CatalogState
 import dev.aegon.chat.models.DownloadPackPipeline
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.DownloadStart
@@ -129,6 +131,7 @@ data class ModelManagerUiState(
   val isScanning: Boolean = false,
   val hasScanned: Boolean = false,
   val benchModelId: String? = null,
+  val catalogState: CatalogState = CatalogState(),
 ) {
   val isTransferActive: Boolean
     get() = activeTransfer != null || importProgress != null
@@ -171,6 +174,8 @@ class AegonChatApp : Application() {
   lateinit var settings: StateFlow<AppSettings>
     private set
   lateinit var activeModelPreference: CachedActiveModelPreference
+    private set
+  lateinit var catalogRepository: CatalogRepository
     private set
   lateinit var modelStore: ModelStore
     private set
@@ -240,11 +245,34 @@ class AegonChatApp : Application() {
         appScope.launch { settingsStore.setActiveModelId(id) }
       },
     )
+    catalogRepository = CatalogRepository(
+      cacheFile = File(filesDir, CatalogRepository.CACHE_FILE_NAME),
+    )
     modelStore = ModelStore(
       modelsDir = modelsDir,
       externalDevDir = externalDevDir,
       activePreference = activeModelPreference,
+      catalogProvider = { catalogRepository.state.value.presets },
     )
+    appScope.launch {
+      var previousPresets = catalogRepository.state.value.presets
+      catalogRepository.state.collect { updated ->
+        val presetsChanged = updated.presets != previousPresets
+        previousPresets = updated.presets
+        _modelManagerState.update { it.copy(catalogState = updated) }
+        if (presetsChanged && _modelManagerState.value.hasScanned) {
+          val (installed, active) = withContext(Dispatchers.IO) {
+            val list = modelStore.listInstalled()
+            list to modelStore.activeModel(list)
+          }
+          _modelManagerState.update { it.copy(installed = installed, activeModel = active) }
+        }
+      }
+    }
+    appScope.launch(Dispatchers.IO) {
+      catalogRepository.loadCache()
+      catalogRepository.refresh(force = false)
+    }
     downloader = ModelDownloader(
       modelsDir = modelsDir,
       httpClient = HttpUrlConnectionFetchClient(),
@@ -456,6 +484,13 @@ class AegonChatApp : Application() {
     return true
   }
 
+  fun refreshCatalog(force: Boolean = true): Job =
+    appScope.launch(Dispatchers.IO) { catalogRepository.refresh(force = force) }
+
+  fun onBrowseOpened() {
+    refreshCatalog(force = false)
+  }
+
   fun refreshModels(adoptExternal: Boolean = true): Job =
     appScope.launch {
       _modelManagerState.update { it.copy(isScanning = true) }
@@ -501,10 +536,10 @@ class AegonChatApp : Application() {
     }
 
   private fun listCombinedPendingDownloads(): List<PendingDownload> =
-    downloader.listCombinedPendingDownloads()
+    downloader.listCombinedPendingDownloads(catalog = catalogRepository.state.value.presets)
 
   private fun clearCompanionDownloads(fileName: String) {
-    downloader.clearCompanionDownload(fileName)
+    downloader.clearCompanionDownload(fileName, catalog = catalogRepository.state.value.presets)
   }
 
   fun selectActiveModel(modelId: String) {

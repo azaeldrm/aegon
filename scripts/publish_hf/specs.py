@@ -381,6 +381,50 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         extra_tags=("qwen3.5", "vision", "mtp"),
     ),
     ModelEntry(
+        id="qwen3.5-4b-s",
+        wave=2,
+        repo_name="Qwen3.5-4B-S-aegon",
+        display_name="Qwen3.5-4B (S)",
+        upstream_repo="Qwen/Qwen3.5-4B",
+        upstream_revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        weights_source=WeightsSource(
+            kind="bf16_gguf",
+            repo="unsloth/Qwen3.5-4B-GGUF",
+            file="Qwen3.5-4B-BF16.gguf",
+            revision="e87f176479d0855a907a41277aca2f8ee7a09523",
+            sha256="9e6e2841a75f503ccb330831832fd7861266e187e0dbf149a954219ccb8c197a",
+            description=(
+                "unsloth's unquantized `Qwen3.5-4B-BF16.gguf` "
+                "(`unsloth/Qwen3.5-4B-GGUF`, lossless BF16 copy of `Qwen/Qwen3.5-4B` weights)"
+            ),
+        ),
+        local_hf_dirs=("Qwen3.5-4B",),
+        license=APACHE_2_0,
+        has_upstream_license_file=True,
+        arch_blurb=(
+            "32-layer 3:1 Gated DeltaNet + GQA hybrid decoder (hidden size 2560, "
+            "intermediate size 9216) with embedded vision encoder packed with FITQ."
+        ),
+        expected_arch_id=2,
+        files={"fitq": "Qwen3.5-4B-S.aegon"},
+        drafter=None,
+        vision=VisionSpec(
+            mmproj_upstream_repo="unsloth/Qwen3.5-4B-GGUF",
+            mmproj_file="mmproj-F16.gguf",
+            mmproj_sha256="cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+        ),
+        backends=("hexagon", "vulkan"),
+        backend_notes=None,
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Qwen3.5-4B",
+            gguf_origin_note=True,
+        ),
+        extra_tags=("qwen3.5", "vision", "fitq"),
+        in_app_catalog=False,
+    ),
+    ModelEntry(
         id="qwen3.5-4b",
         wave=1,
         repo_name="Qwen3.5-4B-M-aegon",
@@ -433,6 +477,48 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             gguf_origin_note=True,
         ),
         extra_tags=("qwen3.5", "vision", "mtp"),
+    ),
+    ModelEntry(
+        id="gemma-4-e2b-s",
+        wave=2,
+        repo_name="Gemma-4-E2B-S-aegon",
+        display_name="Gemma 4 E2B (S)",
+        upstream_repo="google/gemma-4-E2B-it",
+        upstream_revision="4adf15748de9e1a0097b6274cee9c15836c41c37",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="google/gemma-4-E2B-it-qat-q4_0-unquantized",
+            description=(
+                "official Google 4-bit QAT safetensors "
+                "(`google/gemma-4-E2B-it-qat-q4_0-unquantized`, Apache-2.0)"
+            ),
+            revision="6befbaca7398925921802abd1f277b495b78b738",
+        ),
+        local_hf_dirs=("gemma-4-E2B-it-qat-q4_0-unquantized", "gemma-4-E2B-it"),
+        license=APACHE_2_0,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "35-layer sliding + full attention decoder with Double-Wide MLP, Per-Layer "
+            "Embeddings (PLE), and embedded vision encoder packed with FITQ."
+        ),
+        expected_arch_id=1,
+        files={"fitq": "Gemma-4-E2B-S.aegon"},
+        drafter=None,
+        vision=VisionSpec(
+            mmproj_upstream_repo="google/gemma-4-E2B-it-qat-q4_0-gguf",
+            mmproj_file="gemma-4-E2B-it-mmproj.gguf",
+            mmproj_sha256="021059cce659fe7f9170d5599761d7bbaf644b798dab9503aca30dc43e6beb14",
+        ),
+        backends=("hexagon", "vulkan"),
+        backend_notes=None,
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Gemma 4 E2B",
+            gguf_origin_note=True,
+        ),
+        extra_tags=("gemma4", "vision", "fitq"),
+        in_app_catalog=False,
     ),
     ModelEntry(
         id="gemma-4-e2b",
@@ -488,6 +574,48 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         extra_tags=("gemma4", "vision", "speculative"),
     ),
     ModelEntry(
+        id="gemma-4-e4b-m",
+        wave=2,
+        repo_name="Gemma-4-E4B-M-aegon",
+        display_name="Gemma 4 E4B (M)",
+        upstream_repo="google/gemma-4-E4B-it",
+        upstream_revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="google/gemma-4-E4B-it-qat-q4_0-unquantized",
+            description=(
+                "official Google 4-bit QAT safetensors "
+                "(`google/gemma-4-E4B-it-qat-q4_0-unquantized`, Apache-2.0)"
+            ),
+            revision="476025a01dbf99361c062bbeca3d6a76bb4c4566",
+        ),
+        local_hf_dirs=("gemma-4-E4B-it-qat-q4_0-unquantized", "gemma-4-E4B-it"),
+        license=APACHE_2_0,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "42-layer sliding + full attention decoder with Per-Layer Embeddings (PLE), "
+            "KV-sharing, and embedded vision encoder packed with FITQ."
+        ),
+        expected_arch_id=1,
+        files={"fitq": "Gemma-4-E4B-M.aegon"},
+        drafter=None,
+        vision=VisionSpec(
+            mmproj_upstream_repo="google/gemma-4-E4B-it-qat-q4_0-gguf",
+            mmproj_file="gemma-4-E4B-it-mmproj.gguf",
+            mmproj_sha256="7498a37cb619e55f2fcf87eb931f56e99389ed6d432e4c5c66110694c0d65578",
+        ),
+        backends=("hexagon", "vulkan"),
+        backend_notes=None,
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Gemma 4 E4B",
+            gguf_origin_note=True,
+        ),
+        extra_tags=("gemma4", "vision", "fitq"),
+        in_app_catalog=False,
+    ),
+    ModelEntry(
         id="gemma-4-e4b",
         wave=1,
         repo_name="Gemma-4-E4B-L-aegon",
@@ -539,6 +667,45 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             gguf_origin_note=True,
         ),
         extra_tags=("gemma4", "vision", "speculative"),
+    ),
+    ModelEntry(
+        id="nemotron-dory2.0-4b-s",
+        wave=2,
+        repo_name="Nemotron-Dory2.0-4B-S-aegon",
+        display_name="Nemotron-Dory2.0-4B (S)",
+        upstream_repo="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+        upstream_revision="d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+            description="official upstream BF16 safetensors (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`)",
+            revision="d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be",
+        ),
+        local_hf_dirs=("Nemotron-Dory2.0-4B", "nemotron-dory2-4b-bf16"),
+        license=OPENMDW_1_1,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "52-layer elastic looped hybrid decoder (14 input + 24 recurrent layers run "
+            "1 to 4 times per token, 2 by default + 14 output; Gated DeltaProduct + "
+            "Attention + ReLU² MLP) packed with FITQ."
+        ),
+        expected_arch_id=5,
+        files={"fitq": "Nemotron-Dory2.0-4B-S.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=(
+            "Runs 1 to 4 loops over the middle 24 layers per token (`--loops`, default `2`). "
+            "More loops increase compute and state memory while weights stay fixed."
+        ),
+        benchmark=BenchmarkQuoteSpec(
+            section_kind="scoreboard",
+            section_ref="§0",
+            lookup_key="Nemotron-Dory2.0-4B",
+            gguf_origin_note=False,
+        ),
+        extra_tags=("dory2", "nemotron", "looped", "fitq"),
+        in_app_catalog=False,
     ),
     ModelEntry(
         id="nemotron-dory2.0-4b",
