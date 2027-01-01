@@ -594,7 +594,7 @@ internal object OpenAiJson {
     null, MiniJsonValue.Null -> MiniJsonValue.Obj(emptyMap())
     is MiniJsonValue.Obj -> raw
     is MiniJsonValue.Str -> {
-      if (raw.value.isEmpty()) {
+      if (raw.value.isBlank()) {
         MiniJsonValue.Obj(emptyMap())
       } else {
         val parsed = try {

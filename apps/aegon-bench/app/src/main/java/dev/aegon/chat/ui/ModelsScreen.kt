@@ -1,9 +1,7 @@
 package dev.aegon.chat.ui
 
 import android.content.ClipData
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -11,11 +9,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.BasicAlertDialog
@@ -32,31 +30,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.R
+import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
+import dev.aegon.chat.models.CatalogState
+import dev.aegon.chat.models.CatalogSyncErrorKind
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.ModelNaming
 import dev.aegon.chat.models.ModelPreset
+import dev.aegon.chat.models.ModelTier
 import dev.aegon.chat.models.ModelUrlValidator
 import dev.aegon.chat.models.OptimizedSizes
 import dev.aegon.chat.models.PendingDownload
 import dev.aegon.chat.models.TransferStatus
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UrlValidationResult
+import dev.aegon.chat.models.baseShortName
 import dev.aegon.chat.models.profileLabel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.models.shortName
@@ -67,25 +71,24 @@ import dev.aegon.chat.ui.components.AegonDialog
 import dev.aegon.chat.ui.components.AegonDialogCard
 import dev.aegon.chat.ui.components.AegonIcon
 import dev.aegon.chat.ui.components.AegonIconButton
-import dev.aegon.chat.ui.components.AegonInlineSwitch
 import dev.aegon.chat.ui.components.AegonNavRow
-import dev.aegon.chat.ui.components.AegonSheet
+import dev.aegon.chat.ui.components.AegonSwitchRow
 import dev.aegon.chat.ui.components.AegonTag
 import dev.aegon.chat.ui.components.AegonTextField
 import dev.aegon.chat.ui.components.AegonTopBar
 import dev.aegon.chat.ui.components.ButtonKind
+import dev.aegon.chat.ui.components.GroupLabel
 import dev.aegon.chat.ui.components.HexBadge
 import dev.aegon.chat.ui.components.HexBadgeText
-import dev.aegon.chat.ui.components.HexDot
 import dev.aegon.chat.ui.components.NoticeRow
-import dev.aegon.chat.ui.components.OptionGroup
-import dev.aegon.chat.ui.components.OptionRow
 import dev.aegon.chat.ui.components.SegmentedChoice
-import dev.aegon.chat.ui.components.SheetBody
 import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class ModelsPage { INSTALLED, BROWSE }
 
@@ -102,7 +105,7 @@ class ModelsActions(
   val onDiscard: () -> Unit,
   val onResumeDownload: (PendingDownload) -> Unit,
   val onDiscardDownload: (String) -> Unit,
-  val onProfileChange: (PackProfile) -> Unit,
+  val onRefreshCatalog: () -> Unit,
   val onRescan: () -> Unit,
   val onDismissNotice: () -> Unit,
 )
@@ -124,17 +127,26 @@ fun ModelsScreen(
   modifier: Modifier = Modifier,
   contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
   backend: Backend? = null,
+  nowMs: Long = System.currentTimeMillis(),
 ) {
   var confirm by remember { mutableStateOf<Confirm?>(null) }
   var showLinkDialog by rememberSaveable { mutableStateOf(false) }
-  var showProfiles by rememberSaveable { mutableStateOf(false) }
   var query by rememberSaveable { mutableStateOf("") }
   var onlyFitting by rememberSaveable { mutableStateOf(true) }
+  var selectedTierCode by rememberSaveable { mutableStateOf<String?>(null) }
+  val selectedTier = ModelTier.fromCode(selectedTierCode)
+
+  val subtitle = when {
+    page == ModelsPage.BROWSE -> catalogSubtitle(state.catalogState, nowMs)
+    state.hasScanned -> "${ByteFormat.formatModelSize(state.availableFreeBytes)} free"
+    else -> "On this phone"
+  }
 
   Column(modifier.fillMaxSize()) {
     AegonTopBar(
       title = if (page == ModelsPage.BROWSE) "Browse" else "Models",
-      subtitle = "profile · ${profile.tag}",
+      subtitle = subtitle,
+      subtitleLiveRegion = page == ModelsPage.BROWSE,
     ) {
       if (page == ModelsPage.INSTALLED) {
         AegonIconButton(
@@ -142,6 +154,13 @@ fun ModelsScreen(
           contentDescription = "Look for new models on this device",
           onClick = actions.onRescan,
           enabled = !state.isScanning,
+        )
+      } else {
+        AegonIconButton(
+          icon = R.drawable.ic_regenerate,
+          contentDescription = "Refresh models from Hugging Face",
+          onClick = actions.onRefreshCatalog,
+          enabled = !state.catalogState.isSyncing,
         )
       }
     }
@@ -183,7 +202,8 @@ fun ModelsScreen(
           onQueryChange = { query = it },
           onlyFitting = onlyFitting,
           onOnlyFittingChange = { onlyFitting = it },
-          onOpenProfiles = { showProfiles = true },
+          selectedTier = selectedTier,
+          onSelectTier = { selectedTierCode = it?.code },
           onOpenLink = { showLinkDialog = true },
           actions = actions,
         )
@@ -194,23 +214,13 @@ fun ModelsScreen(
   confirm?.let { ConfirmDialog(it, actions, onDismiss = { confirm = null }) }
   if (showLinkDialog) {
     LinkDialog(
+      catalog = state.catalogState.presets,
       onGet = {
         showLinkDialog = false
         actions.onGetLink(it)
       },
       onDismiss = { showLinkDialog = false },
     )
-  }
-  if (showProfiles) {
-    AegonSheet(onDismiss = { showProfiles = false }) {
-      ProfileSheetContent(
-        selected = profile,
-        onSelect = {
-          actions.onProfileChange(it)
-          showProfiles = false
-        },
-      )
-    }
   }
 }
 
@@ -376,6 +386,35 @@ private fun NoModels(onBrowse: () -> Unit, onImport: () -> Unit) {
   }
 }
 
+internal fun catalogSubtitle(catalog: CatalogState, nowMs: Long): String {
+  val lastSyncedMs = catalog.lastSyncedMs
+  return when {
+    catalog.isSyncing -> "Checking Hugging Face"
+    catalog.lastErrorKind == CatalogSyncErrorKind.OFFLINE && !catalog.hasSyncedSuccessfully -> "Offline · built-in list"
+    catalog.lastErrorKind == CatalogSyncErrorKind.OFFLINE && lastSyncedMs != null ->
+      "Offline · list from ${formatShortDate(lastSyncedMs)}"
+    catalog.lastErrorKind == CatalogSyncErrorKind.UNAVAILABLE -> "Hugging Face unavailable"
+    catalog.hasSyncedSuccessfully && catalog.newRepoIds.isNotEmpty() ->
+      "Hugging Face · ${catalog.newRepoIds.size} new"
+    catalog.hasSyncedSuccessfully && lastSyncedMs != null ->
+      "Hugging Face · ${formatSyncAge(lastSyncedMs, nowMs)}"
+    else -> "Built-in list"
+  }
+}
+
+private fun formatSyncAge(syncedAtMs: Long, nowMs: Long): String {
+  val ageMs = (nowMs - syncedAtMs).coerceAtLeast(0L)
+  return when {
+    ageMs < 60_000L -> "just now"
+    ageMs < 3_600_000L -> "${ageMs / 60_000L} min ago"
+    ageMs < 86_400_000L -> "${ageMs / 3_600_000L} h ago"
+    else -> formatShortDate(syncedAtMs)
+  }
+}
+
+private fun formatShortDate(timestampMs: Long): String =
+  SimpleDateFormat("MMM d", Locale.US).format(Date(timestampMs))
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InstalledCard(
@@ -389,8 +428,15 @@ private fun InstalledCard(
   AegonCard(selected = isActive) {
     ModelHeading(
       name = model.shortName,
-      detail = "${ByteFormat.formatModelSize(model.sizeBytes)} · ${model.profileLabel}",
+      detail = if (model.tier != null) {
+        ByteFormat.formatModelSize(model.sizeBytes)
+      } else {
+        "${ByteFormat.formatModelSize(model.sizeBytes)} · ${model.profileLabel}"
+      },
       highlighted = isActive,
+      badge = model.tier?.code,
+      badgeStyle = if (model.tier != null) AegonType.backend else AegonType.badge,
+      badgeDescription = model.tier?.let { "Size ${it.code}" },
     ) {
       if (isActive) StateText("Active", c.signalText)
     }
@@ -418,23 +464,36 @@ private fun ModelHeading(
   name: String,
   detail: String,
   highlighted: Boolean = false,
+  badge: String? = null,
+  badgeStyle: TextStyle = AegonType.badge,
+  badgeDescription: String? = null,
   trailing: @Composable () -> Unit,
 ) {
   val c = Aegon.colors
   Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-    HexBadge(highlighted = highlighted) { ink ->
-      val size = ModelNaming.badge(name)
-      if (size != null) HexBadgeText(size, ink) else AegonIcon(R.drawable.ic_models, null, size = 16.dp, tint = ink)
+    val badgeModifier = if (badgeDescription != null) {
+      Modifier.clearAndSetSemantics { contentDescription = badgeDescription }
+    } else {
+      Modifier
+    }
+    HexBadge(modifier = badgeModifier, highlighted = highlighted) { ink ->
+      val text = badge ?: ModelNaming.badge(name)
+      if (text != null) {
+        HexBadgeText(text, ink, style = badgeStyle)
+      } else {
+        AegonIcon(R.drawable.ic_models, null, size = 16.dp, tint = ink)
+      }
     }
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
       Text(name, style = AegonType.monoName, color = c.text)
-      Text(detail, style = AegonType.caption, color = c.textMuted)
+      if (detail.isNotBlank()) {
+        Text(detail, style = AegonType.caption, color = c.textMuted)
+      }
     }
     trailing()
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 private fun LazyListScope.browse(
   state: ModelManagerUiState,
   device: DeviceProfile,
@@ -445,69 +504,95 @@ private fun LazyListScope.browse(
   onQueryChange: (String) -> Unit,
   onlyFitting: Boolean,
   onOnlyFittingChange: (Boolean) -> Unit,
-  onOpenProfiles: () -> Unit,
+  selectedTier: ModelTier?,
+  onSelectTier: (ModelTier?) -> Unit,
   onOpenLink: () -> Unit,
   actions: ModelsActions,
 ) {
-  item(key = "device") { DeviceStrip(device) }
+  item(key = "device") {
+    AegonSwitchRow(
+      title = "Fits this phone",
+      subtitle = listOfNotNull(device.shortName, device.ramLabel, device.chipLabel).joinToString(" · "),
+      checked = onlyFitting,
+      onCheckedChange = onOnlyFittingChange,
+    )
+  }
   item(key = "search") {
-    BoxWithConstraints {
-      val sideBySide = maxWidth / LocalDensity.current.fontScale >= 340.dp
-      if (sideBySide) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-          SearchField(query, onQueryChange, Modifier.weight(1f))
-          AegonInlineSwitch("Fits in RAM", onlyFitting, onOnlyFittingChange)
+    SearchField(query, onQueryChange, Modifier.fillMaxWidth())
+  }
+  item(key = "tiers") {
+    SegmentedChoice(
+      options = listOf(null, ModelTier.S, ModelTier.M, ModelTier.L),
+      selected = selectedTier,
+      onSelect = onSelectTier,
+      label = { it?.code ?: "All" },
+      description = {
+        when (it) {
+          null -> "All sizes"
+          ModelTier.S -> "S, 6 to 8 GB phones"
+          ModelTier.M -> "M, 12 GB phones"
+          ModelTier.L -> "L, flagship phones"
         }
-      } else {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          SearchField(query, onQueryChange)
-          AegonInlineSwitch("Fits in RAM", onlyFitting, onOnlyFittingChange)
-        }
-      }
+      },
+      modifier = Modifier.fillMaxWidth(),
+      fill = true,
+    )
+  }
+
+  val all = browseEntries(state.catalogState, device, profile, contextSize, backend)
+  val inTier = if (selectedTier == null) all else all.filter { it.preset.tier == selectedTier }
+  val matchedInTier = inTier.filter { it.matches(query) }
+  val matchedAnyTier = if (selectedTier == null) matchedInTier else all.filter { it.matches(query) }
+  val shown = matchedInTier.filter { !onlyFitting || it.fits }
+  val hiddenCount = matchedInTier.size - shown.size
+
+  for (tier in ModelTier.entries) {
+    val tierEntries = shown
+      .filter { it.preset.tier == tier }
+      .sortedBy { it.sizeBytes }
+    if (tierEntries.isEmpty()) continue
+    item(key = "tier-${tier.code}") {
+      GroupLabel(tierHeader(tier))
+    }
+    items(tierEntries, key = { it.preset.repo.ifBlank { it.preset.fileName } }) { entry ->
+      BrowseCard(
+        entry = entry,
+        isInstalled = ModelCatalog.isInstalled(entry.preset, state.installed),
+        isDownloading = state.activeTransfer?.sourceFileName.equals(entry.preset.fileName, ignoreCase = true),
+        canGet = !state.isTransferActive,
+        onGet = { actions.onGetPreset(entry.preset) },
+      )
     }
   }
 
-  val all = browseEntries(device, profile, contextSize, backend)
-  val shown = all.filter { it.matches(query) && (!onlyFitting || it.fits) }
-  items(shown, key = { it.preset.id }) { entry ->
-    BrowseCard(
-      entry = entry,
-      selectedProfile = profile,
-      isInstalled = state.installed.any {
-        it.shortName == entry.preset.shortName &&
-          it.quantTag.equals(entry.effectiveProfile.tag, ignoreCase = true)
-      },
-      canGet = !state.isTransferActive,
-      onGet = { actions.onGetPreset(entry.preset) },
-    )
-  }
-  if (shown.isEmpty()) {
-    item(key = "none") {
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-          text = if (all.any { it.matches(query) }) {
-            "Nothing here fits in this phone's RAM."
-          } else {
-            "No model matches “${query.trim()}”."
-          },
-          style = AegonType.row,
-          color = Aegon.colors.textMuted,
-        )
-        if (onlyFitting && all.any { it.matches(query) }) {
-          AegonButton("Show all sizes", onClick = { onOnlyFittingChange(false) }, small = true)
-        }
+  val trimmedQuery = query.trim()
+  val note = when {
+    trimmedQuery.isNotEmpty() && matchedAnyTier.isEmpty() ->
+      BrowseNoteSpec("No model matches “$trimmedQuery”.")
+    trimmedQuery.isNotEmpty() && selectedTier != null && matchedInTier.isEmpty() ->
+      BrowseNoteSpec("“$trimmedQuery” is not in ${selectedTier.code}.", "Search all") { onSelectTier(null) }
+    trimmedQuery.isNotEmpty() && shown.isEmpty() && hiddenCount > 0 ->
+      BrowseNoteSpec("“$trimmedQuery” needs more RAM than this phone has.", "Show") { onOnlyFittingChange(false) }
+    selectedTier != null && shown.isEmpty() && hiddenCount > 0 ->
+      BrowseNoteSpec("No ${selectedTier.code} model fits this phone.", "Show") { onOnlyFittingChange(false) }
+    selectedTier != null && shown.isEmpty() && trimmedQuery.isEmpty() && hiddenCount == 0 ->
+      BrowseNoteSpec("No ${selectedTier.code} models available.")
+    shown.isEmpty() && hiddenCount > 0 ->
+      BrowseNoteSpec("No model fits this phone.", "Show") { onOnlyFittingChange(false) }
+    onlyFitting && hiddenCount > 0 -> {
+      val text = if (hiddenCount == 1) {
+        "1 more model needs more RAM."
+      } else {
+        "$hiddenCount more models need more RAM."
       }
+      BrowseNoteSpec(text, "Show") { onOnlyFittingChange(false) }
     }
+    else -> null
   }
-  item(key = "profile") {
-    AegonNavRow(
-      title = "Model profile",
-      subtitle = "Chooses which version to download when more than one is available",
-      value = profile.tag,
-      onClick = onOpenProfiles,
-      modifier = Modifier.padding(top = 4.dp),
-    )
+  if (note != null) {
+    item(key = "note") { BrowseNote(note) }
   }
+
   item(key = "import") {
     AegonNavRow(
       title = "Import local file",
@@ -519,10 +604,37 @@ private fun LazyListScope.browse(
   item(key = "link") {
     AegonNavRow(
       title = "Add from a link",
-      subtitle = "A model file on the web, over https",
+      subtitle = "A direct link to an AegonInfer model file",
       onClick = onOpenLink,
       enabled = !state.isTransferActive,
     )
+  }
+}
+
+private data class BrowseNoteSpec(
+  val text: String,
+  val buttonLabel: String? = null,
+  val onClick: (() -> Unit)? = null,
+)
+
+@Composable
+private fun BrowseNote(spec: BrowseNoteSpec) {
+  Row(
+    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Text(
+      text = spec.text,
+      style = AegonType.small,
+      color = Aegon.colors.textMuted,
+      modifier = Modifier.weight(1f),
+    )
+    val label = spec.buttonLabel
+    val onClick = spec.onClick
+    if (label != null && onClick != null) {
+      AegonButton(label, onClick = onClick, small = true)
+    }
   }
 }
 
@@ -550,97 +662,164 @@ private data class BrowseEntry(
   val effectiveProfile: PackProfile,
   val about: String,
   val sizeBytes: Long,
-  val sizeLabel: String,
-  val downloadBytes: Long,
   val fits: Boolean,
+  val requiredRamLabel: String,
+  val contextCapLabel: String?,
+  val isNew: Boolean,
 ) {
   fun matches(query: String): Boolean {
-    val words = query.trim().lowercase().split(' ').filter { it.isNotEmpty() }
+    val words = query.trim().lowercase(Locale.US).split(Regex("""\s+""")).filter { it.isNotEmpty() }
+    if (words.isEmpty()) return true
     val tags = buildString {
       if (preset.vulkanOnly) append(" gpu only vulkan")
       if (preset.supportsVision) append(" vision image")
+      if (preset.isMoE) append(" moe")
+      if (preset.drafter != null) append(" drafter")
     }
-    val text = "${preset.shortName} ${preset.displayName} $about$tags".lowercase()
-    return words.all { it in text }
+    val text = "${preset.baseShortName} ${preset.displayName} $about$tags".lowercase(Locale.US)
+    val tierCode = preset.tier.code.lowercase(Locale.US)
+    return words.all { word ->
+      if (word == "s" || word == "m" || word == "l") {
+        word == tierCode
+      } else {
+        word in text
+      }
+    }
+  }
+}
+
+private fun tierHeader(tier: ModelTier): String = when (tier) {
+  ModelTier.S -> "S · 6–8 GB phones"
+  ModelTier.M -> "M · 12 GB phones"
+  ModelTier.L -> "L · Flagship 12–16 GB+"
+}
+
+private fun browseDescription(preset: ModelPreset): String = when (preset.id) {
+  "lfm3-1.7b" -> "Liquid LFM3 · fastest replies"
+  "minicpm5-2b" -> "OpenBMB MiniCPM5 · compact"
+  "qwen3.5-2b" -> "Qwen 3.5 · fast"
+  "granite-4.2-3b" -> "IBM Granite 4.2 · crisp and capable"
+  "nemotron-dory2.0-4b-s" -> "NVIDIA Nemotron · smaller build"
+  "nemotron-dory2.0-4b" -> "NVIDIA Nemotron · higher precision"
+  "qwen3.5-4b-s" -> "Qwen 3.5 · smaller build"
+  "qwen3.5-4b" -> "Qwen 3.5 · higher precision"
+  "gemma-4-e2b-s" -> "Google Gemma 4 · smaller build"
+  "gemma-4-e2b" -> "Google Gemma 4 · higher precision"
+  "gemma-4-e4b-m" -> "Google Gemma 4 · smaller build"
+  "gemma-4-e4b" -> "Google Gemma 4 · higher precision"
+  "granite-4.2-8b-m" -> "IBM Granite 4.2 · smaller build"
+  "granite-4.2-8b" -> "IBM Granite 4.2 · higher precision"
+  "qwen4-35b-a3b-m" -> "Qwen 4 · smaller build"
+  "qwen4-35b-a3b" -> "Qwen 4 · higher precision"
+  else -> familyDisplayName(preset.family)
+}
+
+private fun familyDisplayName(family: ChatTemplateFamily): String = when (family) {
+  ChatTemplateFamily.GEMMA4 -> "Google Gemma 4"
+  ChatTemplateFamily.QWEN35 -> "Qwen 3.5"
+  ChatTemplateFamily.QWEN4 -> "Qwen 4"
+  ChatTemplateFamily.LFM3 -> "Liquid LFM3"
+  ChatTemplateFamily.MINICPM5 -> "OpenBMB MiniCPM5"
+  ChatTemplateFamily.GRANITE4 -> "IBM Granite 4.2"
+  ChatTemplateFamily.DORY2 -> "NVIDIA Nemotron"
+  ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> ""
+}
+
+private fun contextLabel(tokens: Int): String =
+  if (tokens % 1024 == 0) "${tokens / 1024}K" else tokens.toString()
+
+private fun browseSizeText(entry: BrowseEntry): String {
+  val preset = entry.preset
+  val drafter = preset.drafter
+  return when {
+    preset.isMoE -> {
+      val activeRamBytes = preset.activeRamBytes
+      if (activeRamBytes != null) {
+        val ramText = String.format(Locale.US, "%.1f GB", activeRamBytes / 1_000_000_000.0)
+        "${ByteFormat.formatModelSize(entry.sizeBytes)} storage · $ramText RAM"
+      } else {
+        "${ByteFormat.formatModelSize(entry.sizeBytes)} storage"
+      }
+    }
+    drafter != null ->
+      "${ByteFormat.formatModelSize(entry.sizeBytes)} + ${ByteFormat.formatModelSize(drafter.expectedBytes)} drafter"
+    else -> ByteFormat.formatModelSize(entry.sizeBytes)
   }
 }
 
 private fun browseEntries(
+  catalog: CatalogState,
   device: DeviceProfile,
   profile: PackProfile,
   contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
   backend: Backend? = null,
 ): List<BrowseEntry> =
-  ModelCatalog.presets
-    .map { preset ->
-      val effectiveProfile = preset.resolveProfile(profile)
-      val size = OptimizedSizes.of(preset, effectiveProfile)
-      BrowseEntry(
+  catalog.presets.map { preset ->
+    val effectiveProfile = preset.resolveProfile(profile)
+    val size = OptimizedSizes.of(preset, effectiveProfile)
+    val fits = DeviceFit.fitsInRam(
+      preset = preset,
+      profile = effectiveProfile,
+      totalRamBytes = device.totalRamBytes,
+      contextSize = DeviceFit.BASE_CONTEXT_TOKENS,
+      backend = backend,
+    )
+    val contextCapLabel = if (
+      fits &&
+      !preset.isMoE &&
+      !DeviceFit.fitsInRam(preset, effectiveProfile, device.totalRamBytes, contextSize, backend)
+    ) {
+      DeviceFit.maxFittingContext(
         preset = preset,
-        effectiveProfile = effectiveProfile,
-        about = when (preset.id) {
-          ModelCatalog.LFM3_1_7B.id -> "Liquid LFM3 · fastest replies"
-          ModelCatalog.MINICPM5_2B.id -> "OpenBMB MiniCPM5 · quick and compact"
-          ModelCatalog.QWEN_35_2B.id -> "Qwen 3.5 · fast · vision"
-          ModelCatalog.GRANITE_42_3B.id -> "IBM Granite 4.2 · crisp and capable"
-          ModelCatalog.GEMMA_4_E2B.id -> "Google Gemma 4 · everyday chat · vision"
-          ModelCatalog.QWEN_35_4B.id -> "Qwen 3.5 · balanced · vision"
-          ModelCatalog.GEMMA_4_E4B.id -> "Google Gemma 4 · stronger · vision"
-          ModelCatalog.GRANITE_42_8B.id -> "IBM Granite 4.2 · largest dense"
-          else -> preset.displayName
-        },
-        sizeBytes = size.bytes,
-        sizeLabel = size.label,
-        downloadBytes = preset.totalDownloadBytes(effectiveProfile),
-        fits = DeviceFit.fitsInRam(
-          preset = preset,
-          profile = effectiveProfile,
-          totalRamBytes = device.totalRamBytes,
-          contextSize = contextSize,
-          backend = backend,
-        ),
-      )
+        profile = effectiveProfile,
+        totalRamBytes = device.totalRamBytes,
+        contextSizes = AppSettings.PRESET_CONTEXT_SIZES,
+        backend = backend,
+      )?.let { "Up to ${contextLabel(it)} context" }
+    } else {
+      null
     }
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DeviceStrip(device: DeviceProfile) {
-  val c = Aegon.colors
-  FlowRow(
-    modifier = Modifier
-      .fillMaxWidth()
-      .border(1.dp, c.line, RoundedCornerShape(7.dp))
-      .padding(horizontal = 10.dp, vertical = 7.dp)
-      .semantics(mergeDescendants = true) {},
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalArrangement = Arrangement.spacedBy(2.dp),
-    itemVerticalAlignment = Alignment.CenterVertically,
-  ) {
-    AegonIcon(R.drawable.ic_memory, null, size = 15.dp, tint = c.textMuted)
-    val parts = listOfNotNull(device.shortName, device.ramLabel, device.chipLabel)
-    parts.forEachIndexed { index, part ->
-      Text(part, style = AegonType.monoTag, color = if (index == 0) c.text else c.textMuted)
-      if (index < parts.lastIndex) HexDot(c.textMuted, width = 4.dp, height = 5.dp)
+    val requiredRamLabel = if (!fits) {
+      DeviceFit.requiredRamLabel(preset, effectiveProfile, backend)
+    } else {
+      ""
     }
+    val normalizedRepo = preset.repo.trim().lowercase(Locale.US)
+    BrowseEntry(
+      preset = preset,
+      effectiveProfile = effectiveProfile,
+      about = browseDescription(preset),
+      sizeBytes = size.bytes,
+      fits = fits,
+      requiredRamLabel = requiredRamLabel,
+      contextCapLabel = contextCapLabel,
+      isNew = normalizedRepo.isNotEmpty() && normalizedRepo in catalog.newRepoIds,
+    )
   }
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BrowseCard(
   entry: BrowseEntry,
-  selectedProfile: PackProfile,
   isInstalled: Boolean,
+  isDownloading: Boolean,
   canGet: Boolean,
   onGet: () -> Unit,
 ) {
   val c = Aegon.colors
   AegonCard {
-    ModelHeading(name = entry.preset.shortName, detail = entry.about) {
-      if (isInstalled) {
-        StateText("On device", c.ok)
-      } else {
-        AegonButton("Get", onGet, small = true, enabled = canGet, icon = R.drawable.ic_download)
+    ModelHeading(
+      name = entry.preset.baseShortName,
+      detail = entry.about,
+      badge = entry.preset.tier.code,
+      badgeStyle = AegonType.backend,
+      badgeDescription = "Size ${entry.preset.tier.code}",
+    ) {
+      when {
+        isInstalled -> StateText("On device", c.ok)
+        isDownloading -> StateText("Downloading", c.signalText)
+        !entry.preset.isSupportedFamily -> StateText("Needs app update", c.textMuted)
+        else -> AegonButton("Get", onGet, small = true, enabled = canGet, icon = R.drawable.ic_download)
       }
     }
     FlowRow(
@@ -648,16 +827,13 @@ private fun BrowseCard(
       verticalArrangement = Arrangement.spacedBy(6.dp),
       itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-      Text(entry.sizeLabel, style = AegonType.monoValue, color = c.text)
-      if (entry.fits) AegonTag("Fits in RAM", color = c.ok) else AegonTag("Needs more RAM", color = c.warn)
+      Text(browseSizeText(entry), style = AegonType.monoValue, color = c.text)
+      if (!entry.fits) AegonTag(entry.requiredRamLabel, color = c.text)
+      if (entry.fits && entry.contextCapLabel != null) AegonTag(entry.contextCapLabel)
+      if (entry.isNew) AegonTag("New", color = c.signalText)
+      if (entry.preset.supportsVision) AegonTag("Vision")
+      if (entry.preset.isMoE) AegonTag("MoE")
       if (entry.preset.vulkanOnly) AegonTag("GPU only")
-      entry.preset.minFreeRamBytes?.let { minFree ->
-        AegonTag("≥ ${ByteFormat.formatModelSize(minFree)} free", color = c.warn)
-      }
-      if (entry.effectiveProfile != selectedProfile) {
-        AegonTag(entry.effectiveProfile.tag)
-      }
-      AegonTag("${ByteFormat.formatModelSize(entry.downloadBytes)} download")
     }
   }
 }
@@ -667,7 +843,7 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
   val c = Aegon.colors
   when (confirm) {
     is Confirm.Delete -> AegonDialog(
-      title = "Delete ${confirm.model.shortName}?",
+      title = "Delete ${if (confirm.model.tier != null) confirm.model.shortLabel else confirm.model.shortName}?",
       confirmLabel = "Delete",
       dismissLabel = "Keep",
       onConfirm = {
@@ -719,20 +895,28 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LinkDialog(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit) {
+internal fun LinkDialog(
+  onGet: (DownloadSpec) -> Unit,
+  onDismiss: () -> Unit,
+  catalog: List<ModelPreset> = ModelCatalog.presets,
+) {
   BasicAlertDialog(onDismissRequest = onDismiss) {
-    LinkDialogCard(onGet = onGet, onDismiss = onDismiss)
+    LinkDialogCard(onGet = onGet, onDismiss = onDismiss, catalog = catalog)
   }
 }
 
 @Composable
-internal fun LinkDialogCard(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit) {
+internal fun LinkDialogCard(
+  onGet: (DownloadSpec) -> Unit,
+  onDismiss: () -> Unit,
+  catalog: List<ModelPreset> = ModelCatalog.presets,
+) {
   var url by rememberSaveable { mutableStateOf("") }
   val problem = when (val result = ModelUrlValidator.validate(url)) {
     is UrlValidationResult.Invalid -> result.reason
     is UrlValidationResult.Valid -> null
   }
-  val submit = { ModelUrlValidator.resolveDownloadSpec(url)?.let(onGet) ?: Unit }
+  val submit = { ModelUrlValidator.resolveDownloadSpec(url, catalog)?.let(onGet) ?: Unit }
   AegonDialogCard(
     title = "Add from a link",
     confirmLabel = "Get",
@@ -758,29 +942,5 @@ internal fun LinkDialogCard(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit
       keyboardActions = KeyboardActions(onDone = { if (problem == null) submit() }),
     )
     if (url.isNotBlank() && problem != null) StateText(problem, Aegon.colors.err, style = AegonType.caption)
-  }
-}
-
-@Composable
-internal fun ProfileSheetContent(selected: PackProfile, onSelect: (PackProfile) -> Unit) {
-  SheetBody(title = "Model profile", subtitle = null) {
-    OptionGroup {
-      PackProfile.entries.forEach { option ->
-        OptionRow(
-          name = option.tag,
-          tag = "Default".takeIf { option == PackProfile.DEFAULT },
-          description = option.description,
-          selected = option == selected,
-          onClick = { onSelect(option) },
-          nameStyle = AegonType.monoName,
-        )
-      }
-    }
-    Text(
-      "Used for the next model you get. Models already on this device do not change.",
-      style = AegonType.caption,
-      color = Aegon.colors.textMuted,
-      modifier = Modifier.padding(top = 6.dp),
-    )
   }
 }

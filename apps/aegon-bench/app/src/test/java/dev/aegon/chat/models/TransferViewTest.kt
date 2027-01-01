@@ -21,7 +21,9 @@ class TransferViewTest {
   fun singleStageDownloadAndCopyUseTheWholeBar() {
     assertEquals(50, TransferView.ofProgress(download(50, 100), TransferOrigin.DOWNLOAD).percent)
     assertEquals(100, TransferView.ofProgress(download(100, 100), TransferOrigin.DOWNLOAD).percent)
-    assertEquals(40, TransferView.ofCopy("x-2B-q4.aegon", 0.4f, 40, 100, 0).percent)
+    val copy = TransferView.ofCopy("x-2B-q4.aegon", 0.4f, 40, 100, 0)
+    assertEquals(40, copy.percent)
+    assertEquals("x-2b", copy.name)
   }
 
   @Test
@@ -54,14 +56,14 @@ class TransferViewTest {
         v.notificationText,
       ).joinToString("\n")
       assertFalse(text, banned.containsMatchIn(text))
-      assertEquals("qwen3.5-2b", v.name)
+      assertEquals("qwen3.5-2b · S", v.name)
     }
   }
 
   @Test
   fun theNotificationShowsTheSameProgressAsTheApp() {
     val view = TransferView.ofProgress(download(50_000_000L, 100_000_000L), TransferOrigin.DOWNLOAD)
-    assertEquals("qwen3.5-2b · 50 %", view.notificationTitle)
+    assertEquals("qwen3.5-2b · S · 50 %", view.notificationTitle)
     assertEquals("Downloading · 50 / 100 MB", view.notificationText)
   }
 

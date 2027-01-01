@@ -80,7 +80,10 @@ class ModelTransferService : Service() {
         } else {
           val fileName = intent.getStringExtra(EXTRA_FILE_NAME)
           if (!fileName.isNullOrBlank()) {
-            chatApp.downloader.clearCompanionDownload(fileName)
+            chatApp.downloader.clearCompanionDownload(
+              fileName,
+              catalog = chatApp.catalogRepository.state.value.presets,
+            )
           }
           chatApp.onTransferFinished(PipelineResult.Cancelled)
           stopSelf(startId)

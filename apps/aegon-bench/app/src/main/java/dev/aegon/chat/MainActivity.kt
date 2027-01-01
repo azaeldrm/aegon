@@ -65,6 +65,10 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    if (BuildConfig.DEBUG) {
+      setShowWhenLocked(true)
+      setTurnScreenOn(true)
+    }
     enableEdgeToEdge()
     if (savedInstanceState == null) {
       requestedTab = tabIn(intent)
@@ -99,6 +103,7 @@ class MainActivity : ComponentActivity() {
 
         val bench by chatApp.bench.state.collectAsStateWithLifecycle()
         val localServerState by chatApp.localServerController.state.collectAsStateWithLifecycle()
+        val reachableAddresses by chatApp.reachableAddresses.collectAsStateWithLifecycle()
         val gateOwner by chatApp.engineGate.owner.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
@@ -205,8 +210,9 @@ class MainActivity : ComponentActivity() {
           },
           onDiscard = { chatApp.discardTransfer() },
           onResumeDownload = { pending ->
-            val spec = ModelCatalog.downloadSpecByUrl(pending.url)
-              ?: ModelCatalog.downloadSpecByFileName(pending.fileName)
+            val catalog = modelState.catalogState.presets
+            val spec = ModelCatalog.downloadSpecByUrl(pending.url, catalog)
+              ?: ModelCatalog.downloadSpecByFileName(pending.fileName, catalog)
               ?: DownloadSpec(
                 url = pending.url,
                 fileName = pending.fileName,
@@ -217,10 +223,16 @@ class MainActivity : ComponentActivity() {
             }
           },
           onDiscardDownload = { chatApp.clearPendingDownload(it) },
-          onProfileChange = { chatApp.updateProfile(it) },
+          onRefreshCatalog = { chatApp.refreshCatalog(force = true) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
         )
+
+        LaunchedEffect(tab, modelsPage) {
+          if (tab == AppTab.MODELS && modelsPage == ModelsPage.BROWSE) {
+            chatApp.onBrowseOpened()
+          }
+        }
 
         LaunchedEffect(requestedTab, requestedLocalServer) {
           requestedTab?.let { tab = it }
@@ -285,11 +297,12 @@ class MainActivity : ComponentActivity() {
                 settings = settings,
                 models = modelState,
                 engineState = engineState,
+                addresses = reachableAddresses,
                 actions = LocalServerActions(
                   onBack = { showLocalServer = false },
                   onStart = { port ->
                     runWithNotificationPermissionCheck {
-                      chatApp.startLocalServer(port)
+                      chatApp.startLocalServer(port, settings.localServerAccess)
                     }
                   },
                   onStop = { chatApp.stopLocalServer() },
@@ -298,6 +311,8 @@ class MainActivity : ComponentActivity() {
                     showLocalServer = false
                     openModels(if (modelState.installed.isEmpty()) ModelsPage.BROWSE else ModelsPage.INSTALLED)
                   },
+                  onAccessChange = { chatApp.updateLocalServerAccess(it) },
+                  onRegenerateKey = { chatApp.regenerateLocalServerToken() },
                 ),
               )
             } else {
@@ -308,7 +323,6 @@ class MainActivity : ComponentActivity() {
                 localServerValue = LocalServerSnippets.settingsRowValue(localServerState),
                 actions = SettingsActions(
                   onThemeChange = { chatApp.updateTheme(it) },
-                  onProfileChange = modelsActions.onProfileChange,
                   onImportFile = {
                     importFile()
                     openModels(ModelsPage.INSTALLED)
@@ -422,6 +436,7 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     chatApp.refreshModels(adoptExternal = true)
+    chatApp.refreshNetworkAddresses()
   }
 
   private fun tabIn(intent: Intent?): AppTab? =

@@ -1,5 +1,6 @@
 package dev.aegon.chat.server
 
+import dev.aegon.chat.settings.LocalServerAccess
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -333,7 +334,99 @@ class HttpProtocolTest {
     assertFalse(sseText.contains("Transfer-Encoding", ignoreCase = true))
     assertTrue(sseText.contains("data: {\"a\":1}\n\n"))
     assertTrue(sseText.endsWith(": ping\n\n"))
+    assertEquals("Unauthorized", HttpProtocol.statusReason(401))
     assertEquals("Not Implemented", HttpProtocol.statusReason(501))
+  }
+
+  @Test
+  fun validatesHostAndOriginForTailscaleAndLanModes() {
+    fun check(access: LocalServerAccess, headers: String) {
+      val head = HttpProtocol.readRequestHead(
+        ByteArrayInputStream("GET /health HTTP/1.1\r\n$headers\r\n".toByteArray(Charsets.US_ASCII)),
+      )!!
+      HttpProtocol.validateHostAndOrigin(head, access)
+    }
+
+    check(LocalServerAccess.TAILSCALE, "Host: 127.0.0.1:8080\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: localhost\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: [::1]:8080\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: 100.64.0.1:8080\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: 100.127.255.255\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: [fd7a:115c:a1e0::1]:8080\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: [::ffff:100.64.1.2]:8080\r\n")
+    check(LocalServerAccess.TAILSCALE, "Host: s24-ultra.tail12345.ts.net:8080\r\n")
+
+    val rejectedTailscale = listOf(
+      "Host: 192.168.1.20:8080\r\n",
+      "Host: 10.0.0.5:8080\r\n",
+      "Host: 8.8.8.8:8080\r\n",
+      "Host: 127.0.0.2:8080\r\n",
+      "Host: [::ffff:127.0.0.2]:8080\r\n",
+      "Host: evil.com\r\n",
+      "Host: evil.ts.net.attacker.com\r\n",
+      "Host: ts.net\r\n",
+      "Host: .ts.net\r\n",
+      "Host: 100.64.0.1:0\r\n",
+      "Host: 100.64.0.1:99999\r\n",
+      "Host: fd7a:115c:a1e0::1\r\n",
+      "Host: 100.64.0.1:8080\r\nOrigin: http://100.64.0.1:8080\r\n",
+    )
+    for (h in rejectedTailscale) {
+      expectStatus(403) { check(LocalServerAccess.TAILSCALE, h) }
+    }
+
+    check(LocalServerAccess.LAN, "Host: 192.168.1.20:8080\r\n")
+    check(LocalServerAccess.LAN, "Host: 10.0.0.5\r\n")
+    check(LocalServerAccess.LAN, "Host: 172.16.0.9:8080\r\n")
+    check(LocalServerAccess.LAN, "Host: [fd00::1]:8080\r\n")
+    check(LocalServerAccess.LAN, "Host: [fe80::1]:8080\r\n")
+    check(LocalServerAccess.LAN, "Host: [::ffff:192.168.1.10]:8080\r\n")
+    check(LocalServerAccess.LAN, "Host: 100.64.0.1:8080\r\n")
+    check(LocalServerAccess.LAN, "Host: phone.tailnet.ts.net\r\n")
+
+    val rejectedLan = listOf(
+      "Host: 8.8.8.8:8080\r\n",
+      "Host: 172.32.0.1:8080\r\n",
+      "Host: 127.0.0.2\r\n",
+      "Host: [::ffff:8.8.8.8]\r\n",
+      "Host: 192.168.1.20:8080\r\nOrigin: http://192.168.1.20:3000\r\n",
+    )
+    for (h in rejectedLan) {
+      expectStatus(403) { check(LocalServerAccess.LAN, h) }
+    }
+  }
+
+  @Test
+  fun validatesBearerAuthorizationForNonLoopbackPeers() {
+    val secret = "aegon_test_token_123456"
+    fun headOf(headers: String): HttpRequestHead = HttpProtocol.readRequestHead(
+      ByteArrayInputStream("GET /health HTTP/1.1\r\nHost: 100.64.0.1:8080\r\n$headers\r\n".toByteArray(Charsets.US_ASCII)),
+    )!!
+
+    HttpProtocol.validateAuthorization(headOf(""), isLoopbackPeer = true, expectedToken = "")
+    HttpProtocol.validateAuthorization(headOf(""), isLoopbackPeer = true, expectedToken = secret)
+    HttpProtocol.validateAuthorization(headOf("Authorization: Bearer $secret\r\n"), isLoopbackPeer = false, expectedToken = secret)
+    HttpProtocol.validateAuthorization(headOf("Authorization: bearer   $secret\r\n"), isLoopbackPeer = false, expectedToken = secret)
+    HttpProtocol.validateAuthorization(headOf("Authorization: BEARER $secret\r\n"), isLoopbackPeer = false, expectedToken = secret)
+
+    val rejected = listOf(
+      "" to secret,
+      "Authorization: Bearer $secret\r\n" to "",
+      "Authorization: Basic $secret\r\n" to secret,
+      "Authorization: Bearer\r\n" to secret,
+      "Authorization: Bearer   \r\n" to secret,
+      "Authorization: Bearer wrong_token\r\n" to secret,
+      "Authorization: Bearer $secret extra\r\n" to secret,
+      "Authorization: Bearer $secret\r\nAuthorization: Bearer $secret\r\n" to secret,
+    )
+    for ((headers, expected) in rejected) {
+      val err = expectStatus(401) {
+        HttpProtocol.validateAuthorization(headOf(headers), isLoopbackPeer = false, expectedToken = expected)
+      }
+      assertEquals("authentication_error", err.type)
+      assertEquals("invalid_api_key", err.code)
+      assertEquals("Bearer realm=\"aegon-bench\"", err.wwwAuthenticate)
+    }
   }
 
   @Test

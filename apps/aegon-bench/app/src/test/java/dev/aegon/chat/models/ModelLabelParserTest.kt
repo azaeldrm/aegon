@@ -96,7 +96,7 @@ class ModelLabelParserTest {
 
     val graniteM = ModelLabelParser.parse("Granite-4.2-8B-M.aegon")
     assertEquals("Granite 4.2 8B", graniteM.familyLabel)
-    assertEquals("M", graniteM.quantTag)
+    assertEquals("fitq", graniteM.quantTag)
     assertEquals(ChatTemplateFamily.GRANITE4, graniteM.templateFamily)
 
     val graniteL = ModelLabelParser.parse("Granite-4.2-8B-L.aegon")
@@ -106,12 +106,16 @@ class ModelLabelParserTest {
 
     val qwen4M = ModelLabelParser.parse("Qwen4-35B-A3B-M.aegon")
     assertEquals("Qwen4-35B-A3B", qwen4M.familyLabel)
-    assertEquals("M", qwen4M.quantTag)
+    assertEquals("fitq", qwen4M.quantTag)
     assertEquals(ChatTemplateFamily.QWEN4, qwen4M.templateFamily)
 
     val dory2 = ModelLabelParser.parse("Nemotron-Dory2.0-4B-M.aegon")
     assertEquals("Nemotron-Dory2.0-4B", dory2.familyLabel)
-    assertEquals("M", dory2.quantTag)
+    assertEquals("q4", dory2.quantTag)
     assertEquals(ChatTemplateFamily.DORY2, dory2.templateFamily)
+
+    val unknownTiered = ModelLabelParser.parse("Custom-7B-M.aegon")
+    assertEquals("Custom-7B", unknownTiered.familyLabel)
+    assertEquals("M", unknownTiered.quantTag)
   }
 }

@@ -16,6 +16,8 @@ import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ActiveModelPreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicReference
 
 private val Context.aegonSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -23,6 +25,20 @@ private val Context.aegonSettingsDataStore: DataStore<Preferences> by preference
 )
 
 enum class ThemeMode { DARK, LIGHT }
+
+enum class LocalServerAccess { LOOPBACK, TAILSCALE, LAN }
+
+object LocalServerToken {
+  const val PREFIX = "aegon_"
+  private const val RANDOM_BYTES = 32
+  private val secureRandom = SecureRandom()
+
+  fun generate(): String {
+    val bytes = ByteArray(RANDOM_BYTES)
+    secureRandom.nextBytes(bytes)
+    return PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+  }
+}
 
 data class AppSettings(
   val theme: ThemeMode = ThemeMode.DARK,
@@ -36,6 +52,8 @@ data class AppSettings(
   val profile: PackProfile = PackProfile.DEFAULT,
   val activeModelId: String? = null,
   val localServerPort: Int = DEFAULT_LOCAL_SERVER_PORT,
+  val localServerAccess: LocalServerAccess = LocalServerAccess.LOOPBACK,
+  val localServerToken: String = "",
   val loops: Int = DEFAULT_LOOPS,
 ) {
   companion object {
@@ -78,6 +96,8 @@ object SettingsKeys {
   val DOWNLOAD_PACK_CHOICE = stringPreferencesKey("download_pack_choice")
   val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
   val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
+  val LOCAL_SERVER_ACCESS = stringPreferencesKey("local_server_access")
+  val LOCAL_SERVER_TOKEN = stringPreferencesKey("local_server_token")
   val LOOPS = intPreferencesKey("loops")
 }
 
@@ -114,6 +134,10 @@ object SettingsMapper {
     val localServerPort = prefs[SettingsKeys.LOCAL_SERVER_PORT]
       ?.takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
       ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
+    val localServerAccess = LocalServerAccess.entries
+      .firstOrNull { it.name.equals(prefs[SettingsKeys.LOCAL_SERVER_ACCESS], ignoreCase = true) }
+      ?: LocalServerAccess.LOOPBACK
+    val localServerToken = prefs[SettingsKeys.LOCAL_SERVER_TOKEN]?.trim().orEmpty()
     val loops = (prefs[SettingsKeys.LOOPS] ?: AppSettings.DEFAULT_LOOPS)
       .coerceIn(AppSettings.MIN_LOOPS, AppSettings.MAX_LOOPS)
 
@@ -129,6 +153,8 @@ object SettingsMapper {
       profile = profile,
       activeModelId = activeModelId,
       localServerPort = localServerPort,
+      localServerAccess = localServerAccess,
+      localServerToken = localServerToken,
       loops = loops,
     )
   }
@@ -212,6 +238,39 @@ class SettingsStore(
     dataStore.edit { it[SettingsKeys.LOCAL_SERVER_PORT] = valid }
   }
 
+  suspend fun setLocalServerAccess(access: LocalServerAccess): String {
+    var result = ""
+    dataStore.edit { prefs ->
+      prefs[SettingsKeys.LOCAL_SERVER_ACCESS] = access.name
+      val existing = prefs[SettingsKeys.LOCAL_SERVER_TOKEN]?.trim().orEmpty()
+      result = if (access != LocalServerAccess.LOOPBACK && existing.isEmpty()) {
+        LocalServerToken.generate().also { prefs[SettingsKeys.LOCAL_SERVER_TOKEN] = it }
+      } else {
+        existing
+      }
+    }
+    return result
+  }
+
+  suspend fun ensureLocalServerToken(): String {
+    var result = ""
+    dataStore.edit { prefs ->
+      val existing = prefs[SettingsKeys.LOCAL_SERVER_TOKEN]?.trim().orEmpty()
+      result = existing.ifEmpty {
+        LocalServerToken.generate().also { prefs[SettingsKeys.LOCAL_SERVER_TOKEN] = it }
+      }
+    }
+    return result
+  }
+
+  suspend fun regenerateLocalServerToken(): String {
+    val fresh = LocalServerToken.generate()
+    dataStore.edit { prefs ->
+      prefs[SettingsKeys.LOCAL_SERVER_TOKEN] = fresh
+    }
+    return fresh
+  }
+
   suspend fun setLoops(value: Int) {
     val clamped = value.coerceIn(AppSettings.MIN_LOOPS, AppSettings.MAX_LOOPS)
     dataStore.edit { it[SettingsKeys.LOOPS] = clamped }
@@ -245,6 +304,13 @@ class SettingsStore(
       prefs[SettingsKeys.LOCAL_SERVER_PORT] = settings.localServerPort
         .takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
         ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
+      prefs[SettingsKeys.LOCAL_SERVER_ACCESS] = settings.localServerAccess.name
+      val normalizedToken = settings.localServerToken.trim()
+      if (normalizedToken.isEmpty()) {
+        prefs.remove(SettingsKeys.LOCAL_SERVER_TOKEN)
+      } else {
+        prefs[SettingsKeys.LOCAL_SERVER_TOKEN] = normalizedToken
+      }
       prefs[SettingsKeys.LOOPS] = settings.loops.coerceIn(
         AppSettings.MIN_LOOPS,
         AppSettings.MAX_LOOPS,

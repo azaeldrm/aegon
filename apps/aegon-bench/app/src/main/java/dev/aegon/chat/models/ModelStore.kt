@@ -32,6 +32,7 @@ data class InstalledModel(
   val presetId: String? = null,
   val hasVision: Boolean = false,
   val vulkanOnly: Boolean = false,
+  val tier: ModelTier? = null,
 ) {
   val fileName: String get() = file.name
 
@@ -82,20 +83,39 @@ class ModelStore(
   val modelsDir: File,
   val externalDevDir: File? = null,
   private val activePreference: ActiveModelPreference = InMemoryActiveModelPreference(),
-  private val catalog: List<ModelPreset> = ModelCatalog.presets,
+  private val catalogProvider: () -> List<ModelPreset> = { ModelCatalog.presets },
 ) {
+  constructor(
+    modelsDir: File,
+    externalDevDir: File? = null,
+    activePreference: ActiveModelPreference = InMemoryActiveModelPreference(),
+    catalog: List<ModelPreset>,
+  ) : this(
+    modelsDir = modelsDir,
+    externalDevDir = externalDevDir,
+    activePreference = activePreference,
+    catalogProvider = { catalog },
+  )
+
   fun listInstalled(): List<InstalledModel> {
     if (!modelsDir.exists() || !modelsDir.isDirectory) return emptyList()
     val candidates = modelsDir.listFiles()
       ?.filter { it.isFile && isSupportedModelFile(it.name) }
       ?.sortedBy { it.name.lowercase(Locale.US) }
       .orEmpty()
+    val catalog = catalogProvider()
 
     return candidates.map { file ->
       val label = ModelLabelParser.parse(file.name)
       val preset = ModelCatalog.byFileName(file.name, catalog)
       val vision = AegonHeaderReader.hasVision(file)
       val vulkanOnly = ModelCatalog.isVulkanOnly(file.name, catalog)
+      val tier = preset?.tier ?: ModelNaming.tierOfFile(file.name)
+      val quantTag = if (preset != null && (label.quantTag == null || ModelTier.fromCode(label.quantTag) != null)) {
+        preset.quant
+      } else {
+        label.quantTag
+      }
       InstalledModel(
         id = file.name,
         file = file,
@@ -103,11 +123,12 @@ class ModelStore(
         format = ModelFormat.AEGON,
         sizeBytes = file.length(),
         familyLabel = label.familyLabel,
-        quantTag = label.quantTag,
+        quantTag = quantTag,
         templateFamily = ChatTemplate.detect(file),
         presetId = preset?.id,
         hasVision = vision,
         vulkanOnly = vulkanOnly,
+        tier = tier,
       )
     }
   }

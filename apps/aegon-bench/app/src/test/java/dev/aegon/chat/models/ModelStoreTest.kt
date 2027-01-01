@@ -204,4 +204,69 @@ class ModelStoreTest {
     assertFalse(externalAegon.exists())
     assertFalse("Orphaned drafter must not attach to newly adopted model", staleDrafter.exists())
   }
+
+  @Test
+  fun populatesTierShortLabelAndSupportsDynamicCatalogProvider() {
+    File(modelsDir, "Gemma-4-E2B-M.aegon").writeBytes(ByteArray(128))
+    File(modelsDir, "gemma-4-e2b-q4.aegon").writeBytes(ByteArray(128))
+    File(modelsDir, "Dynamic-7B-L.aegon").writeBytes(ByteArray(128))
+
+    var dynamicCatalog = ModelCatalog.presets
+    val dynamicStore = ModelStore(
+      modelsDir = modelsDir,
+      externalDevDir = externalDir,
+      activePreference = activePref,
+      catalogProvider = { dynamicCatalog },
+    )
+
+    val before = dynamicStore.listInstalled().associateBy { it.fileName }
+    val gemmaM = requireNotNull(before["Gemma-4-E2B-M.aegon"])
+    assertEquals(ModelTier.M, gemmaM.tier)
+    assertEquals("gemma-4-e2b · M", gemmaM.shortLabel)
+
+    val gemmaLegacy = requireNotNull(before["gemma-4-e2b-q4.aegon"])
+    assertNull(gemmaLegacy.tier)
+    assertEquals("gemma-4-e2b · q4", gemmaLegacy.shortLabel)
+
+    val dynBefore = requireNotNull(before["Dynamic-7B-L.aegon"])
+    assertNull(dynBefore.presetId)
+    assertEquals(ModelTier.L, dynBefore.tier)
+    assertEquals("L", dynBefore.quantTag)
+    assertFalse(dynBefore.vulkanOnly)
+    assertEquals("dynamic-7b · L", dynBefore.shortLabel)
+
+    val dynamicPreset = ModelPreset(
+      id = "dynamic-7b-l",
+      displayName = "Dynamic 7B (L)",
+      family = ChatTemplateFamily.CHATML,
+      quant = "fitq",
+      fileName = "Dynamic-7B-L.aegon",
+      url = "https://huggingface.co/AegonInfer/Dynamic-7B-L-aegon/resolve/main/Dynamic-7B-L.aegon",
+      sizeBytes = 128L,
+      vulkanOnly = true,
+      tier = ModelTier.L,
+      repo = "AegonInfer/Dynamic-7B-L-aegon",
+    )
+    dynamicCatalog = ModelCatalog.presets + dynamicPreset
+
+    val after = dynamicStore.listInstalled().associateBy { it.fileName }
+    val dynAfter = requireNotNull(after["Dynamic-7B-L.aegon"])
+    assertEquals("dynamic-7b-l", dynAfter.presetId)
+    assertEquals("fitq", dynAfter.quantTag)
+    assertEquals(ModelTier.L, dynAfter.tier)
+    assertTrue(dynAfter.vulkanOnly)
+    assertEquals("dynamic-7b · L", dynAfter.shortLabel)
+  }
+
+  @Test
+  fun isInstalledMatchesOnlyExactTieredBuildAndUntieredFallback() {
+    File(modelsDir, "Gemma-4-E2B-S.aegon").writeBytes(ByteArray(128))
+    File(modelsDir, "Qwen4-35B-A3B-M.aegon").writeBytes(ByteArray(128))
+
+    val installed = store.listInstalled()
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, installed))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, installed))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B_M, installed))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B, installed))
+  }
 }

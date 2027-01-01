@@ -22,9 +22,12 @@ import dev.aegon.chat.MainActivity
 import dev.aegon.chat.R
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.ModelNaming
-import dev.aegon.chat.models.shortName
+import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.server.LocalServerNotificationPolicy
 import dev.aegon.chat.server.LocalServerState
+import dev.aegon.chat.server.NetworkAddresses
+import dev.aegon.chat.server.ReachableAddress
+import dev.aegon.chat.settings.LocalServerAccess
 import dev.aegon.chat.ui.AppTab
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +44,7 @@ class LocalServerService : Service() {
   private var pendingNotifJob: Job? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var activePort: Int = 0
+  private var activeAccess: LocalServerAccess = LocalServerAccess.LOOPBACK
   private var lastNotifText: String? = null
   private var pendingNotifText: String? = null
   private var lastNotifAtMs: Long = 0L
@@ -65,7 +69,12 @@ class LocalServerService : Service() {
 
       ACTION_START -> {
         val port = intent.getIntExtra(EXTRA_PORT, chatApp.settings.value.localServerPort)
+        val rawAccess = intent.getStringExtra(EXTRA_ACCESS)
+        val access = LocalServerAccess.entries
+          .firstOrNull { it.name.equals(rawAccess, ignoreCase = true) }
+          ?: chatApp.settings.value.localServerAccess
         activePort = port
+        activeAccess = access
         stoppedByUserOrState = false
 
         val initialText = LocalServerNotificationPolicy.formatText(
@@ -75,6 +84,8 @@ class LocalServerService : Service() {
           loadedBackend = null,
           fallbackModelName = null,
           fallbackBackend = chatApp.settings.value.backend.badgeLabel,
+          access = access,
+          displayHost = resolveDisplayHost(access, chatApp.reachableAddresses.value),
         )
         if (!promoteToForeground(initialText)) {
           chatApp.localServerController.markFailed(START_NOT_ALLOWED_MESSAGE)
@@ -84,7 +95,7 @@ class LocalServerService : Service() {
         lastNotifText = initialText
         lastNotifAtMs = SystemClock.elapsedRealtime()
 
-        chatApp.localServerController.start(port)
+        chatApp.localServerController.start(port, access)
         startObservingState()
         return START_NOT_STICKY
       }
@@ -119,10 +130,11 @@ class LocalServerService : Service() {
         chatApp.engine.state,
         chatApp.modelManagerState,
         chatApp.settings,
-      ) { serverState, engineState, models, settings ->
+        chatApp.reachableAddresses,
+      ) { serverState, engineState, models, settings, addresses ->
         val loadedName = engineState.loadedModelPath?.let { path ->
-          models.installed.firstOrNull { it.file.absolutePath == path }?.shortName
-            ?: ModelNaming.shortNameForFile(path)
+          models.installed.firstOrNull { it.file.absolutePath == path }?.shortLabel
+            ?: ModelNaming.transferNameForFile(path)
         }
         val fallbackModel = models.activeModel
         val fallbackBackend = if (fallbackModel != null) {
@@ -130,13 +142,16 @@ class LocalServerService : Service() {
         } else {
           settings.backend.badgeLabel
         }
+        val displayAccess = (serverState as? LocalServerState.Running)?.access ?: activeAccess
         val text = LocalServerNotificationPolicy.formatText(
           state = serverState,
           configuredPort = activePort,
           loadedModelName = loadedName,
           loadedBackend = engineState.activeBackend?.badgeLabel,
-          fallbackModelName = fallbackModel?.shortName,
+          fallbackModelName = fallbackModel?.shortLabel,
           fallbackBackend = fallbackBackend,
+          access = displayAccess,
+          displayHost = resolveDisplayHost(displayAccess, addresses),
         )
         serverState to text
       }.collect { (serverState, text) ->
@@ -252,7 +267,7 @@ class LocalServerService : Service() {
       LocalServerNotificationPolicy.TITLE,
       NotificationManager.IMPORTANCE_LOW,
     ).apply {
-      description = "Shows when the local API server is listening for apps on this phone"
+      description = "Shows while the local API server is running"
       setShowBadge(false)
     }
     nm.createNotificationChannel(channel)
@@ -293,6 +308,11 @@ class LocalServerService : Service() {
       .build()
   }
 
+  private fun resolveDisplayHost(
+    access: LocalServerAccess,
+    addresses: List<ReachableAddress>,
+  ): String? = NetworkAddresses.primaryHostFor(access, addresses)
+
   companion object {
     const val CHANNEL_ID = "aegon_local_server"
     const val NOTIFICATION_ID = 1002
@@ -300,6 +320,7 @@ class LocalServerService : Service() {
     const val ACTION_START = "${BuildConfig.APPLICATION_ID}.action.LOCAL_SERVER_START"
     const val ACTION_STOP = "${BuildConfig.APPLICATION_ID}.action.LOCAL_SERVER_STOP"
     const val EXTRA_PORT = "extra_port"
+    const val EXTRA_ACCESS = "extra_access"
 
     internal const val START_NOT_ALLOWED_MESSAGE =
       "Android did not allow the local server to start right now. Open Aegon Bench and try again."
@@ -309,10 +330,15 @@ class LocalServerService : Service() {
     private const val WAKE_LOCK_TAG = "AegonChat:LocalServer"
     private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
 
-    fun start(context: Context, port: Int): String? {
+    fun start(
+      context: Context,
+      port: Int,
+      access: LocalServerAccess = LocalServerAccess.LOOPBACK,
+    ): String? {
       val intent = Intent(context, LocalServerService::class.java).apply {
         action = ACTION_START
         putExtra(EXTRA_PORT, port)
+        putExtra(EXTRA_ACCESS, access.name)
       }
       return try {
         ContextCompat.startForegroundService(context, intent)

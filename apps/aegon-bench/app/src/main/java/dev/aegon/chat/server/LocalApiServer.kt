@@ -1,8 +1,10 @@
 package dev.aegon.chat.server
 
+import dev.aegon.chat.settings.LocalServerAccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -28,8 +30,15 @@ import java.util.concurrent.atomic.AtomicLong
 internal class LocalApiServer(
   private val backend: ApiBackend,
   private val limits: HttpLimits = HttpLimits(),
+  private val access: LocalServerAccess = LocalServerAccess.LOOPBACK,
+  private val tokenProvider: () -> String = { "" },
+  private val vpnAddressesProvider: () -> Set<String> = { emptySet() },
   private val nowSec: () -> Long = { System.currentTimeMillis() / 1000L },
   private val newId: () -> String = { "chatcmpl-${UUID.randomUUID().toString().replace("-", "")}" },
+  private val isLoopbackPeerCheck: (InetAddress?) -> Boolean = ServerNetworkPolicy::isLoopbackPeer,
+  private val acceptedSocketCheck: (InetAddress?, InetAddress?, LocalServerAccess) -> Boolean = { remote, local, mode ->
+    NetworkAddresses.isAcceptedSocketAllowed(remote, local, mode, vpnAddressesProvider())
+  },
 ) {
   private class RunState(
     val serverSocket: ServerSocket,
@@ -59,26 +68,16 @@ internal class LocalApiServer(
       if (runState != null) {
         throw IllegalStateException("LocalApiServer is already running.")
       }
-      val loopback = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
-      val ss = ServerSocket()
-      try {
-        ss.reuseAddress = true
-        ss.bind(InetSocketAddress(loopback, port), 50)
-      } catch (e: Throwable) {
-        runCatching { ss.close() }
-        throw e
-      }
-
+      val (ss, ssSecondary) = bindSockets(port)
       val actualPort = ss.localPort
-      val ssV6 = bindIpv6LoopbackBestEffort(actualPort)
 
       val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
       lateinit var state: RunState
       val thread = Thread({ acceptLoop(state, ss) }, "aegon-local-api-accept").apply {
         isDaemon = true
       }
-      val threadV6 = if (ssV6 != null) {
-        Thread({ acceptLoop(state, ssV6) }, "aegon-local-api-accept-v6").apply {
+      val threadSecondary = if (ssSecondary != null) {
+        Thread({ acceptLoop(state, ssSecondary) }, "aegon-local-api-accept-v6").apply {
           isDaemon = true
         }
       } else {
@@ -86,14 +85,14 @@ internal class LocalApiServer(
       }
       state = RunState(
         serverSocket = ss,
-        serverSocketV6 = ssV6,
+        serverSocketV6 = ssSecondary,
         scope = serverScope,
         acceptThread = thread,
-        acceptThreadV6 = threadV6,
+        acceptThreadV6 = threadSecondary,
       )
       runState = state
       thread.start()
-      threadV6?.start()
+      threadSecondary?.start()
       return actualPort
     }
   }
@@ -118,6 +117,53 @@ internal class LocalApiServer(
     val v6Thread = state.acceptThreadV6
     if (v6Thread != null && v6Thread !== Thread.currentThread()) {
       runCatching { v6Thread.join(1000L) }
+    }
+  }
+
+  private fun bindSockets(port: Int): Pair<ServerSocket, ServerSocket?> {
+    if (access == LocalServerAccess.LOOPBACK) {
+      val loopback = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
+      val ss = ServerSocket()
+      try {
+        ss.reuseAddress = true
+        ss.bind(InetSocketAddress(loopback, port), 50)
+      } catch (e: Throwable) {
+        runCatching { ss.close() }
+        throw e
+      }
+      return ss to bindIpv6LoopbackBestEffort(ss.localPort)
+    }
+
+    val anyV6 = InetAddress.getByAddress(ByteArray(16))
+    val anyV4 = InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
+    val primaryV6 = ServerSocket()
+    try {
+      primaryV6.reuseAddress = true
+      primaryV6.bind(InetSocketAddress(anyV6, port), 50)
+      return primaryV6 to bindWildcardIpv4BestEffort(anyV4, primaryV6.localPort)
+    } catch (_: Throwable) {
+      runCatching { primaryV6.close() }
+      val fallbackV4 = ServerSocket()
+      try {
+        fallbackV4.reuseAddress = true
+        fallbackV4.bind(InetSocketAddress(anyV4, port), 50)
+        return fallbackV4 to null
+      } catch (v4Error: Throwable) {
+        runCatching { fallbackV4.close() }
+        throw v4Error
+      }
+    }
+  }
+
+  private fun bindWildcardIpv4BestEffort(anyV4: InetAddress, port: Int): ServerSocket? {
+    val ss = ServerSocket()
+    return try {
+      ss.reuseAddress = true
+      ss.bind(InetSocketAddress(anyV4, port), 50)
+      ss
+    } catch (_: Throwable) {
+      runCatching { ss.close() }
+      null
     }
   }
 
@@ -151,36 +197,67 @@ internal class LocalApiServer(
       }
 
       val remoteAddr = socket.inetAddress
-      if (remoteAddr == null || !remoteAddr.isLoopbackAddress) {
+      val localAddr = socket.localAddress
+      if (!acceptedSocketCheck(remoteAddr, localAddr, access)) {
         runCatching { socket.close() }
         continue
       }
 
       if (!tryAcquireSlot(state.activeConnections, limits.maxConnections)) {
-        serverScope.launch { rejectOverloaded(socket, "Too many concurrent connections.") }
+        if (!serverScope.isActive) {
+          runCatching { socket.close() }
+          continue
+        }
+        val rejectStarted = AtomicBoolean(false)
+        try {
+          val job = serverScope.launch {
+            if (rejectStarted.compareAndSet(false, true)) {
+              rejectOverloaded(socket, "Too many concurrent connections.")
+            }
+          }
+          job.invokeOnCompletion {
+            if (rejectStarted.compareAndSet(false, true)) {
+              runCatching { socket.close() }
+            }
+          }
+        } catch (_: Throwable) {
+          if (rejectStarted.compareAndSet(false, true)) {
+            runCatching { socket.close() }
+          }
+        }
+        continue
+      }
+
+      if (!serverScope.isActive) {
+        state.activeConnections.decrementAndGet()
+        runCatching { socket.close() }
         continue
       }
 
       state.activeSockets.add(socket)
+      val cleanedUp = AtomicBoolean(false)
+      val transferredToSse = AtomicBoolean(false)
+      fun cleanupAccepted() {
+        if (!cleanedUp.compareAndSet(false, true)) return
+        state.activeSockets.remove(socket)
+        if (transferredToSse.get()) {
+          state.activeSseConnections.decrementAndGet()
+        } else {
+          state.activeConnections.decrementAndGet()
+        }
+        runCatching { socket.close() }
+      }
       try {
-        serverScope.launch {
-          val transferredToSse = AtomicBoolean(false)
+        val job = serverScope.launch {
           try {
             handleConnection(state, socket, transferredToSse)
           } finally {
-            state.activeSockets.remove(socket)
-            if (transferredToSse.get()) {
-              state.activeSseConnections.decrementAndGet()
-            } else {
-              state.activeConnections.decrementAndGet()
-            }
-            runCatching { socket.close() }
+            cleanupAccepted()
           }
         }
+        job.invokeOnCompletion { cleanupAccepted() }
       } catch (_: Throwable) {
-        state.activeSockets.remove(socket)
-        state.activeConnections.decrementAndGet()
-        runCatching { socket.close() }
+        cleanupAccepted()
       }
     }
   }
@@ -214,13 +291,18 @@ internal class LocalApiServer(
     socket: Socket,
     transferredToSse: AtomicBoolean,
   ) {
-    val input = try {
+    val deadlineInput = try {
       socket.soTimeout = limits.readTimeoutMs
       socket.tcpNoDelay = true
-      BufferedInputStream(socket.getInputStream(), 8192)
+      DeadlineInputStream(
+        delegate = socket.getInputStream(),
+        socket = socket,
+        deadlineNanos = System.nanoTime() + limits.readTimeoutMs.toLong() * 1_000_000L,
+      )
     } catch (_: IOException) {
       return
     }
+    val input = BufferedInputStream(deadlineInput, 8192)
 
     try {
       val output = socket.getOutputStream()
@@ -228,17 +310,21 @@ internal class LocalApiServer(
       val head = try {
         HttpProtocol.readRequestHead(input, limits) ?: return
       } catch (e: ApiException) {
+        deadlineInput.clearDeadline(limits.readTimeoutMs)
         writeApiError(output, e, headOnly = false)
         drainAndCloseWrite(socket, input)
         return
       } catch (_: SocketTimeoutException) {
         return
       }
+      deadlineInput.clearDeadline(limits.readTimeoutMs)
 
       val headOnly = head.method == "HEAD"
+      val isLoopbackPeer = isLoopbackPeerCheck(socket.inetAddress)
 
       try {
-        HttpProtocol.validateHostAndOrigin(head)
+        HttpProtocol.validateHostAndOrigin(head, access)
+        HttpProtocol.validateAuthorization(head, isLoopbackPeer, tokenProvider())
       } catch (e: ApiException) {
         writeApiError(output, e, headOnly = headOnly)
         drainAndCloseWrite(socket, input)
@@ -624,6 +710,40 @@ internal class LocalApiServer(
     }
   }
 
+  private class DeadlineInputStream(
+    private val delegate: InputStream,
+    private val socket: Socket,
+    @Volatile private var deadlineNanos: Long,
+  ) : InputStream() {
+    fun clearDeadline(defaultTimeoutMs: Int) {
+      deadlineNanos = 0L
+      runCatching { socket.soTimeout = defaultTimeoutMs }
+    }
+
+    private fun applyRemainingTimeout() {
+      val deadline = deadlineNanos
+      if (deadline == 0L) return
+      val remainingNanos = deadline - System.nanoTime()
+      if (remainingNanos <= 0L) {
+        throw SocketTimeoutException("Request header deadline exceeded.")
+      }
+      val remainingMs = ((remainingNanos + 999_999L) / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+      socket.soTimeout = remainingMs.coerceAtLeast(1)
+    }
+
+    override fun read(): Int {
+      applyRemainingTimeout()
+      return delegate.read()
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+      applyRemainingTimeout()
+      return delegate.read(b, off, len)
+    }
+
+    override fun close() = delegate.close()
+  }
+
   private class StallTrackingOutputStream(
     private val delegate: OutputStream,
     private val writeStartNanos: AtomicLong,
@@ -645,11 +765,15 @@ internal class LocalApiServer(
     override fun close() = delegate.close()
   }
 
-  private suspend fun runChatRequest(output: OutputStream, request: ApiChatRequest) {
+  private suspend fun runChatRequest(output: OutputStream, request: ApiChatRequest) = coroutineScope {
     val id = newId()
     val created = nowSec()
     var startedModel: String? = null
     var headersSent = false
+    var streamDone = false
+    val writeLock = Any()
+    var keepAliveJob: Job? = null
+    val requestJob = coroutineContext[Job]
 
     val contentBuf = SurrogateBuffer()
     val reasoningBuf = SurrogateBuffer()
@@ -660,7 +784,9 @@ internal class LocalApiServer(
 
     fun writeStream(block: () -> Unit) {
       try {
-        block()
+        synchronized(writeLock) {
+          block()
+        }
       } catch (e: IOException) {
         throw CancellationException("Client write failed", e)
       }
@@ -679,6 +805,22 @@ internal class LocalApiServer(
                   output,
                   OpenAiJson.encodeStreamRoleChunk(id, created, event.modelId, request.includeUsage),
                 )
+              }
+              if (limits.sseKeepAliveMs > 0L) {
+                keepAliveJob = launch(Dispatchers.IO) {
+                  try {
+                    while (isActive) {
+                      delay(limits.sseKeepAliveMs)
+                      synchronized(writeLock) {
+                        if (!streamDone) {
+                          HttpProtocol.writeSseComment(output, "ping")
+                        }
+                      }
+                    }
+                  } catch (_: IOException) {
+                    requestJob?.cancel(CancellationException("SSE write failed"))
+                  }
+                }
               }
             }
           }
@@ -768,7 +910,9 @@ internal class LocalApiServer(
                   )
                 }
                 HttpProtocol.writeSseEvent(output, "[DONE]")
+                streamDone = true
               }
+              keepAliveJob?.cancel()
             } else {
               fullReasoning.append(trailingReasoning)
               fullContent.append(trailingContent)
@@ -779,25 +923,36 @@ internal class LocalApiServer(
     } catch (e: CancellationException) {
       throw e
     } catch (_: IOException) {
-      return
+      return@coroutineScope
     } catch (e: ApiException) {
       if (headersSent) {
-        runCatching { HttpProtocol.writeSseEvent(output, OpenAiJson.encodeError(e)) }
+        synchronized(writeLock) {
+          streamDone = true
+          runCatching { HttpProtocol.writeSseEvent(output, OpenAiJson.encodeError(e)) }
+        }
       } else {
         writeApiError(output, e, headOnly = false)
       }
-      return
+      return@coroutineScope
     } catch (_: Throwable) {
       val errJson = OpenAiJson.encodeError(
         message = "Internal server error.",
         type = "server_error",
       )
       if (headersSent) {
-        runCatching { HttpProtocol.writeSseEvent(output, errJson) }
+        synchronized(writeLock) {
+          streamDone = true
+          runCatching { HttpProtocol.writeSseEvent(output, errJson) }
+        }
       } else {
         HttpProtocol.writeJsonResponse(output, status = 500, jsonBody = errJson)
       }
-      return
+      return@coroutineScope
+    } finally {
+      synchronized(writeLock) {
+        streamDone = true
+      }
+      keepAliveJob?.cancel()
     }
 
     val modelId = startedModel
@@ -808,11 +963,14 @@ internal class LocalApiServer(
         type = "server_error",
       )
       if (headersSent) {
-        runCatching { HttpProtocol.writeSseEvent(output, errJson) }
+        synchronized(writeLock) {
+          streamDone = true
+          runCatching { HttpProtocol.writeSseEvent(output, errJson) }
+        }
       } else {
         HttpProtocol.writeJsonResponse(output, status = 500, jsonBody = errJson)
       }
-      return
+      return@coroutineScope
     }
 
     if (!request.stream) {
@@ -863,10 +1021,12 @@ internal class LocalApiServer(
   }
 
   private fun writeApiError(output: OutputStream, e: ApiException, headOnly: Boolean) {
-    val extra = if (e.retryAfterSec != null) {
-      listOf("Retry-After" to e.retryAfterSec.toString())
-    } else {
-      emptyList()
+    val extra = ArrayList<Pair<String, String>>(2)
+    if (e.retryAfterSec != null) {
+      extra.add("Retry-After" to e.retryAfterSec.toString())
+    }
+    if (e.wwwAuthenticate != null) {
+      extra.add("WWW-Authenticate" to e.wwwAuthenticate)
     }
     HttpProtocol.writeJsonResponse(
       output = output,

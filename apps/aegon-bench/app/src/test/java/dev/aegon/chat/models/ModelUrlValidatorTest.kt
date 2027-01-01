@@ -1,5 +1,6 @@
 package dev.aegon.chat.models
 
+import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.PackProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -7,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class ModelUrlValidatorTest {
   private val hexSha256Regex = Regex("^[0-9a-f]{64}$")
@@ -119,18 +121,27 @@ class ModelUrlValidatorTest {
   }
 
   @Test
-  fun wave1CatalogInvariantsHoldForAllEightPresetsWithZeroGguf() {
-    assertEquals(8, ModelCatalog.presets.size)
+  fun catalogInvariantsHoldForAllSixteenPresetsWithZeroGguf() {
+    assertEquals(16, ModelCatalog.presets.size)
+    assertEquals(7, ModelCatalog.presets.count { it.tier == ModelTier.S })
+    assertEquals(6, ModelCatalog.presets.count { it.tier == ModelTier.M })
+    assertEquals(3, ModelCatalog.presets.count { it.tier == ModelTier.L })
 
     val seenIds = mutableSetOf<String>()
     val seenFileNames = mutableSetOf<String>()
+    val seenRepos = mutableSetOf<String>()
 
     for (preset in ModelCatalog.presets) {
       assertTrue("Duplicate preset id: ${preset.id}", seenIds.add(preset.id))
+      assertTrue("Preset ${preset.id} repo must not be blank", preset.repo.isNotBlank())
+      assertTrue("Duplicate preset repo: ${preset.repo}", seenRepos.add(preset.repo.lowercase()))
+      assertEquals(preset.id, ModelCatalog.byRepo(preset.repo)?.id)
+      assertEquals(preset.id, ModelCatalog.byRepo(preset.repo.lowercase())?.id)
       assertEquals("Preset ${preset.id} must be prebuilt AEGON", ModelFormat.AEGON, preset.format)
       assertFalse("Preset fileName must never be GGUF: ${preset.fileName}", preset.fileName.lowercase().endsWith(".gguf"))
       assertFalse("Preset URL must never reference GGUF: ${preset.url}", preset.url.lowercase().contains(".gguf"))
       assertTrue("Preset ${preset.id} must have at least one profile artifact", preset.artifacts.isNotEmpty())
+      assertTrue("Preset ${preset.id} must be a supported family", preset.isSupportedFamily)
 
       for ((profile, art) in preset.artifacts) {
         assertEquals(profile, art.profile)
@@ -249,23 +260,107 @@ class ModelUrlValidatorTest {
       assertTrue("${preset.id} must have verified SHA-256", hexSha256Regex.matches(q4.sha256))
     }
 
+    assertEquals("fitq", ModelCatalog.QWEN_35_4B_S.quant)
+    assertEquals("fitq", ModelCatalog.GEMMA_4_E2B_S.quant)
+    assertEquals("fitq", ModelCatalog.NEMOTRON_DORY2_4B_S.quant)
+    assertEquals("fitq", ModelCatalog.GRANITE_42_8B_M.quant)
+    assertEquals("fitq", ModelCatalog.GEMMA_4_E4B_M.quant)
+    assertEquals("fitq", ModelCatalog.QWEN4_35B_A3B_M.quant)
+    assertEquals("fitq", ModelCatalog.QWEN4_35B_A3B.quant)
+    assertEquals(5_720_000_000L, ModelCatalog.QWEN4_35B_A3B_M.activeRamBytes)
+    assertEquals(6_900_000_000L, ModelCatalog.QWEN4_35B_A3B.activeRamBytes)
+    assertTrue(ModelCatalog.QWEN4_35B_A3B_M.isMoE)
+    assertTrue(ModelCatalog.QWEN4_35B_A3B.isMoE)
+    assertTrue(ModelCatalog.NEMOTRON_DORY2_4B_S.supportsLoops)
+    assertTrue(ModelCatalog.NEMOTRON_DORY2_4B.supportsLoops)
+
     assertEquals(979_953_792L, ModelCatalog.LFM3_1_7B.sizeBytes)
     assertEquals(1_419_352_320L, ModelCatalog.MINICPM5_2B.sizeBytes)
     assertEquals(2_061_488_128L, ModelCatalog.GRANITE_42_3B.sizeBytes)
     assertEquals(4_948_584_448L, ModelCatalog.GRANITE_42_8B.sizeBytes)
 
     assertTrue(ModelCatalog.GRANITE_42_8B.vulkanOnly)
+    assertFalse(ModelCatalog.GRANITE_42_8B_M.vulkanOnly)
     assertEquals(6_100_000_000L, ModelCatalog.GRANITE_42_8B.minFreeRamBytes)
     assertEquals(1, ModelCatalog.presets.count { it.vulkanOnly })
 
-    val custom = ModelUrlValidator.resolveDownloadSpec(
-      "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon?sig=1",
-    )
+    assertEquals(DrafterFormat.GEMMA_ASSISTANT, drafterFormatFromKind("gemma_assistant"))
+    assertEquals(DrafterFormat.QWEN_MTP, drafterFormatFromKind("qwen_mtp"))
+    assertEquals(DrafterFormat.LFM3_DSPARK, drafterFormatFromKind("lfm3_dspark"))
+    assertEquals(DrafterFormat.DFLASH, drafterFormatFromKind("dflash"))
+    assertNull(drafterFormatFromKind("unknown"))
+
+    assertEquals(ChatTemplateFamily.GEMMA4, templateFamilyFromName("gemma4"))
+    assertEquals(ChatTemplateFamily.QWEN35, templateFamilyFromName("qwen35"))
+    assertEquals(ChatTemplateFamily.QWEN4, templateFamilyFromName("qwen4"))
+    assertEquals(ChatTemplateFamily.LFM3, templateFamilyFromName("lfm3"))
+    assertEquals(ChatTemplateFamily.MINICPM5, templateFamilyFromName("minicpm5"))
+    assertEquals(ChatTemplateFamily.GRANITE4, templateFamilyFromName("granite4"))
+    assertEquals(ChatTemplateFamily.DORY2, templateFamilyFromName("dory2"))
+    assertNull(templateFamilyFromName("llama"))
+
+    val customUrl = "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon?sig=1"
+    val custom = ModelUrlValidator.resolveDownloadSpec(customUrl)
     assertNotNull(custom)
     assertEquals("custom-q4.aegon", custom!!.fileName)
     assertNull(custom.expectedBytes)
     assertNull(custom.expectedSha256)
     assertNull(custom.drafter)
+
+    val customPreset = ModelPreset(
+      id = "custom-repo",
+      displayName = "Custom",
+      family = ChatTemplateFamily.CHATML,
+      quant = "fitq",
+      fileName = "custom-q4.aegon",
+      url = "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon",
+      sizeBytes = 123_456L,
+      sha256 = "a".repeat(64),
+    )
+    val resolvedFromDynamic = ModelUrlValidator.resolveDownloadSpec(
+      customPreset.url,
+      catalog = ModelCatalog.presets + customPreset,
+    )
+    assertNotNull(resolvedFromDynamic)
+    assertEquals(123_456L, resolvedFromDynamic!!.expectedBytes)
+    assertEquals("a".repeat(64), resolvedFromDynamic.expectedSha256)
+  }
+
+  @Test
+  fun isInstalledMatchesTieredFilesWithoutCollisionsAndSupportsLegacyUntieredQ4() {
+    fun installedItem(fileName: String, familyLabel: String, quantTag: String?, tier: ModelTier? = null) =
+      InstalledModel(
+        id = fileName,
+        file = File(fileName),
+        allFiles = listOf(File(fileName)),
+        sizeBytes = 100L,
+        familyLabel = familyLabel,
+        quantTag = quantTag,
+        templateFamily = ChatTemplateFamily.GEMMA4,
+        tier = tier,
+      )
+
+    val e2bSInstalled = listOf(installedItem("Gemma-4-E2B-S.aegon", "Gemma 4 E2B", "fitq", ModelTier.S))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, e2bSInstalled))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, e2bSInstalled))
+
+    val e2bMInstalled = listOf(installedItem("Gemma-4-E2B-M.aegon", "Gemma 4 E2B", "q4", ModelTier.M))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, e2bMInstalled))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, e2bMInstalled))
+
+    val qwen4MInstalled = listOf(installedItem("Qwen4-35B-A3B-M.aegon", "Qwen4-35B-A3B", "fitq", ModelTier.M))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B_M, qwen4MInstalled))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B, qwen4MInstalled))
+
+    val lowercaseQwen4M = listOf(installedItem("qwen4-35b-a3b-m.aegon", "Qwen4-35B-A3B", "fitq", tier = null))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B_M, lowercaseQwen4M))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B, lowercaseQwen4M))
+
+    for (legacyFile in listOf("gemma-4-E2B-it-q4.aegon", "gemma-4-e2b-q4.aegon")) {
+      val legacy = listOf(installedItem(legacyFile, "Gemma 4 E2B", "q4", tier = null))
+      assertTrue("$legacyFile should match Gemma 4 E2B (M, q4)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, legacy))
+      assertFalse("$legacyFile must not match Gemma 4 E2B (S, fitq)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, legacy))
+    }
   }
 
   @Test

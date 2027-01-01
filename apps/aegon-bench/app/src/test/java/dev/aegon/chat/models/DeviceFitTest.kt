@@ -8,8 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeviceFitTest {
+  private val ram12Conservative = 11_200_000_000L
+  private val ram12Real = 11_618_000_000L
   private val ram12 = 11_700_000_000L
   private val ram8 = 7_600_000_000L
+  private val ram8Real = 7_624_000_000L
+  private val ram8High = 7_800_000_000L
+  private val ram6Real = 5_626_000_000L
   private val ram6 = 5_700_000_000L
 
   private fun size(preset: ModelPreset, profile: PackProfile = PackProfile.Q4) =
@@ -33,13 +38,16 @@ class DeviceFitTest {
   }
 
   @Test
-  fun everyWave1CatalogueModelFitsTwelveGigabytesIncludingGranite8B() {
-    ModelCatalog.presets.forEach { preset ->
-      for (profile in preset.availableProfiles) {
-        assertTrue(
-          "${preset.displayName} (${profile.tag}) should fit 12 GB S24 Ultra",
-          DeviceFit.fitsInRam(preset, profile, ram12),
-        )
+  fun everyCatalogueModelFitsTwelveGigabytesS24UltraAt4kContext() {
+    assertEquals(16, ModelCatalog.presets.size)
+    for (ram in listOf(ram12Conservative, ram12Real, ram12)) {
+      ModelCatalog.presets.forEach { preset ->
+        for (profile in preset.availableProfiles) {
+          assertTrue(
+            "${preset.displayName} (${profile.tag}) should fit 12 GB S24 Ultra at $ram bytes",
+            DeviceFit.fitsInRam(preset, profile, ram),
+          )
+        }
       }
     }
 
@@ -47,6 +55,40 @@ class DeviceFitTest {
     assertEquals(6_948_584_448L, granite8bRuntime)
     assertTrue(granite8bRuntime >= requireNotNull(ModelCatalog.GRANITE_42_8B.minFreeRamBytes))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12))
+  }
+
+  @Test
+  fun flip4AndS21FeShowExactExpectedModelCounts() {
+    val expectedFlip4 = (ModelCatalog.presets.filter { it.tier == ModelTier.S } + ModelCatalog.GEMMA_4_E4B_M)
+      .map { it.id }
+      .toSet()
+    assertEquals(8, expectedFlip4.size)
+    for (ram in listOf(ram8Real, ram8High)) {
+      val fitting = ModelCatalog.presets
+        .filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram) }
+        .map { it.id }
+        .toSet()
+      assertEquals("Flip 4 at $ram bytes", expectedFlip4, fitting)
+      assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4, ram))
+      assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4, ram))
+    }
+
+    val expectedS21Fe = setOf(
+      ModelCatalog.LFM3_1_7B.id,
+      ModelCatalog.NEMOTRON_DORY2_4B_S.id,
+      ModelCatalog.QWEN_35_4B_S.id,
+      ModelCatalog.GEMMA_4_E2B_S.id,
+    )
+    for (ram in listOf(ram6Real, ram6)) {
+      val fitting = ModelCatalog.presets
+        .filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram) }
+        .map { it.id }
+        .toSet()
+      assertEquals("S21 FE at $ram bytes", expectedS21Fe, fitting)
+      for (preset in ModelCatalog.presets.filter { it.minRamGb > 6 }) {
+        assertFalse("${preset.displayName} must not fit S21 FE at $ram bytes", DeviceFit.fitsInRam(preset, PackProfile.Q4, ram))
+      }
+    }
   }
 
   @Test
@@ -60,7 +102,8 @@ class DeviceFitTest {
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.VULKAN))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HEXAGON))
-    assertTrue(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram6))
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram6))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram8))
 
     val lfm3Drafter = requireNotNull(ModelCatalog.LFM3_1_7B.drafter)
     assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, lfm3Drafter.runtimeBytesForBackend(Backend.VULKAN))
@@ -68,6 +111,33 @@ class DeviceFitTest {
     assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HEXAGON))
 
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q4, ram8))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B_M, PackProfile.Q4, ram8))
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4, ram8))
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4, ram8))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4, ram12Conservative))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4, ram12Conservative))
+  }
+
+  @Test
+  fun maxFittingContextAndRequiredRamLabelReflectThresholds() {
+    val contexts = listOf(4096, 8192, 16384, 32768)
+    assertEquals(
+      8192,
+      DeviceFit.maxFittingContext(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12Real, contexts),
+    )
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12Real, contextSize = 16384))
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12, contextSize = 32768))
+    assertEquals(
+      null,
+      DeviceFit.maxFittingContext(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram6Real, contexts),
+    )
+
+    assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4))
+    assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4))
+    assertEquals("Needs 8 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.MINICPM5_2B, PackProfile.Q4))
+    assertEquals("Needs 6 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.LFM3_1_7B, PackProfile.Q4))
+    assertEquals("Needs 6 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.GEMMA_4_E2B_S, PackProfile.Q4))
+    assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.GRANITE_42_8B, PackProfile.Q4))
   }
 
   @Test
@@ -105,7 +175,7 @@ class DeviceFitTest {
       DeviceFit.estimatedRuntimeBytes(size(qwen2b)) + drafterBytes,
       DeviceFit.estimatedRuntimeBytes(size(qwen2b), drafterBytes),
     )
-    ModelCatalog.presets.forEach { preset ->
+    ModelCatalog.presets.filterNot { it.isMoE }.forEach { preset ->
       assertTrue(
         preset.displayName,
         DeviceFit.fitsInRam(size(preset), ram12, preset.drafter?.expectedBytes ?: 0L),

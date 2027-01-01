@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -38,6 +39,8 @@ class SettingsStoreTest {
     assertEquals(PackProfile.Q4, settings.profile)
     assertNull(settings.activeModelId)
     assertEquals(AppSettings.DEFAULT_LOCAL_SERVER_PORT, settings.localServerPort)
+    assertEquals(LocalServerAccess.LOOPBACK, settings.localServerAccess)
+    assertEquals("", settings.localServerToken)
     assertEquals(AppSettings.DEFAULT_LOOPS, settings.loops)
     assertEquals(2, AppSettings.DEFAULT_LOOPS)
     assertEquals(listOf(1, 2, 3, 4), AppSettings.PRESET_LOOPS)
@@ -247,5 +250,59 @@ class SettingsStoreTest {
     assertEquals(1, store.settings.first().loops)
     store.setLoops(99)
     assertEquals(4, store.settings.first().loops)
+  }
+
+  @Test
+  fun localServerAccessAndTokenPersistAutoGenerateRotateAndDoNotReloadEngine() = runTest {
+    val base = AppSettings()
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(localServerAccess = LocalServerAccess.TAILSCALE)))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(localServerAccess = LocalServerAccess.LAN)))
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(localServerToken = LocalServerToken.generate())))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(localServerToken = LocalServerToken.generate())))
+
+    val parsedLower = SettingsMapper.fromPreferences(
+      mutablePreferencesOf(
+        SettingsKeys.LOCAL_SERVER_ACCESS to "tailscale",
+        SettingsKeys.LOCAL_SERVER_TOKEN to "  aegon_abc123  ",
+      ),
+    )
+    assertEquals(LocalServerAccess.TAILSCALE, parsedLower.localServerAccess)
+    assertEquals("aegon_abc123", parsedLower.localServerToken)
+
+    val parsedBad = SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOCAL_SERVER_ACCESS to "WAN"))
+    assertEquals(LocalServerAccess.LOOPBACK, parsedBad.localServerAccess)
+
+    val storeFile = tempFolder.newFile("aegon_settings_access_test.preferences_pb")
+    val store = SettingsStore(
+      PreferenceDataStoreFactory.create(scope = backgroundScope, produceFile = { storeFile }),
+    )
+
+    assertEquals("", store.setLocalServerAccess(LocalServerAccess.LOOPBACK))
+    assertEquals("", store.settings.first().localServerToken)
+
+    val generated = store.setLocalServerAccess(LocalServerAccess.TAILSCALE)
+    assertTrue(generated.startsWith(LocalServerToken.PREFIX))
+    assertEquals(49, generated.length)
+    assertEquals(LocalServerAccess.TAILSCALE, store.settings.first().localServerAccess)
+    assertEquals(generated, store.settings.first().localServerToken)
+
+    assertEquals(generated, store.setLocalServerAccess(LocalServerAccess.LAN))
+    assertEquals(LocalServerAccess.LAN, store.settings.first().localServerAccess)
+
+    assertEquals(generated, store.setLocalServerAccess(LocalServerAccess.LOOPBACK))
+    assertEquals(LocalServerAccess.LOOPBACK, store.settings.first().localServerAccess)
+    assertEquals(generated, store.settings.first().localServerToken)
+
+    val rotated = store.regenerateLocalServerToken()
+    assertTrue(rotated.startsWith(LocalServerToken.PREFIX))
+    assertEquals(49, rotated.length)
+    assertNotEquals(generated, rotated)
+    assertEquals(rotated, store.settings.first().localServerToken)
+
+    assertEquals(rotated, store.ensureLocalServerToken())
+
+    store.updateAll(AppSettings(localServerAccess = LocalServerAccess.LAN, localServerToken = ""))
+    assertEquals(LocalServerAccess.LAN, store.settings.first().localServerAccess)
+    assertEquals("", store.settings.first().localServerToken)
   }
 }

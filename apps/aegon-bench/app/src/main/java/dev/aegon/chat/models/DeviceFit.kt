@@ -6,10 +6,23 @@ import kotlin.math.ceil
 
 object DeviceFit {
   const val RUNTIME_OVERHEAD_BYTES = 2_000_000_000L
+  const val REPORTED_BYTES_PER_GB = 850_000_000L
+  const val DENSE_RUNTIME_OVERHEAD_BYTES = 700_000_000L
+  const val MOE_ACTIVE_RAM_BYTES = 5_500_000_000L
   const val BASE_CONTEXT_TOKENS = 4096
   const val DEFAULT_KV_BYTES_PER_TOKEN = 163_840L
   const val HEXAGON_Q8_KV_MULTIPLIER = 0.53
   const val USABLE_RAM_FRACTION = 0.60
+
+  val RAM_CLASS_THRESHOLDS: List<Pair<Int, Long>> = listOf(
+    6 to 5_620_000_000L,
+    8 to 7_620_000_000L,
+    12 to 11_620_000_000L,
+    16 to 16_100_000_000L,
+  )
+
+  fun reportedRamGb(totalRamBytes: Long): Int =
+    if (totalRamBytes <= 0L) 0 else (totalRamBytes / REPORTED_BYTES_PER_GB).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
   fun kvMultiplier(backend: Backend?, vulkanOnly: Boolean): Double {
     if (backend == null) {
@@ -76,16 +89,49 @@ object DeviceFit {
     contextSize: Int = BASE_CONTEXT_TOKENS,
     backend: Backend? = null,
   ): Boolean {
-    val size = OptimizedSizes.of(preset, profile)
-    return fitsInRam(
-      modelBytes = size.bytes,
-      totalRamBytes = totalRamBytes,
-      drafterBytes = preset.drafter?.runtimeBytesForBackend(backend) ?: 0L,
+    if (totalRamBytes <= 0L) return false
+    if (reportedRamGb(totalRamBytes) < preset.minRamGb) return false
+    val extraContext = extraContextBytes(
       contextSize = contextSize,
       kvBytesPerToken = preset.kvBytesPerToken,
       backend = backend,
       vulkanOnly = preset.vulkanOnly,
     )
+    if (preset.isMoE) {
+      if (extraContext == 0L) return true
+      val activeBytes = preset.activeRamBytes ?: MOE_ACTIVE_RAM_BYTES
+      return activeBytes + extraContext <= totalRamBytes * USABLE_RAM_FRACTION
+    }
+    val size = OptimizedSizes.of(preset, profile)
+    val drafterBytes = preset.drafter?.runtimeBytesForBackend(backend) ?: 0L
+    val required =
+      size.bytes.coerceAtLeast(0L) +
+        drafterBytes.coerceAtLeast(0L) +
+        DENSE_RUNTIME_OVERHEAD_BYTES +
+        extraContext
+    return required <= totalRamBytes * USABLE_RAM_FRACTION
+  }
+
+  fun maxFittingContext(
+    preset: ModelPreset,
+    profile: PackProfile,
+    totalRamBytes: Long,
+    contextSizes: List<Int>,
+    backend: Backend? = null,
+  ): Int? =
+    contextSizes
+      .filter { ctx -> fitsInRam(preset, profile, totalRamBytes, ctx, backend) }
+      .maxOrNull()
+
+  fun requiredRamLabel(
+    preset: ModelPreset,
+    profile: PackProfile,
+    backend: Backend? = null,
+  ): String {
+    val minClass = RAM_CLASS_THRESHOLDS.firstOrNull { (_, bytes) ->
+      fitsInRam(preset, profile, bytes, BASE_CONTEXT_TOKENS, backend)
+    }?.first
+    return if (minClass != null) "Needs $minClass GB RAM" else "Needs over 16 GB RAM"
   }
 
   fun supportsBackend(vulkanOnly: Boolean, backend: Backend): Boolean =

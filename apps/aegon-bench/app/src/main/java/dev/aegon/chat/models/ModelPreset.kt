@@ -11,6 +11,37 @@ enum class ModelFormat(val extension: String, val displayName: String) {
   AEGON(".aegon", "AEGON"),
 }
 
+enum class ModelTier(val code: String) {
+  S("S"),
+  M("M"),
+  L("L"),
+  ;
+
+  companion object {
+    fun fromCode(code: String?): ModelTier? =
+      entries.firstOrNull { it.code.equals(code?.trim(), ignoreCase = true) }
+  }
+}
+
+fun drafterFormatFromKind(kind: String): DrafterFormat? = when (kind.trim().lowercase(Locale.US)) {
+  "gemma_assistant" -> DrafterFormat.GEMMA_ASSISTANT
+  "qwen_mtp" -> DrafterFormat.QWEN_MTP
+  "lfm3_dspark" -> DrafterFormat.LFM3_DSPARK
+  "dflash" -> DrafterFormat.DFLASH
+  else -> null
+}
+
+fun templateFamilyFromName(name: String): ChatTemplateFamily? = when (name.trim().lowercase(Locale.US)) {
+  "gemma4" -> ChatTemplateFamily.GEMMA4
+  "qwen35" -> ChatTemplateFamily.QWEN35
+  "qwen4" -> ChatTemplateFamily.QWEN4
+  "lfm3" -> ChatTemplateFamily.LFM3
+  "minicpm5" -> ChatTemplateFamily.MINICPM5
+  "granite4" -> ChatTemplateFamily.GRANITE4
+  "dory2" -> ChatTemplateFamily.DORY2
+  else -> null
+}
+
 enum class DrafterFormat(
   val weightsFileName: String,
   val vulkanOnly: Boolean = false,
@@ -87,6 +118,13 @@ data class ModelPreset(
   val vulkanOnly: Boolean = false,
   val minFreeRamBytes: Long? = null,
   val kvBytesPerToken: Long = DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
+  val tier: ModelTier = ModelTier.M,
+  val minRamGb: Int = 8,
+  val isMoE: Boolean = false,
+  val supportsLoops: Boolean = false,
+  val repo: String = "",
+  val activeRamBytes: Long? = null,
+  val isSupportedFamily: Boolean = true,
 ) {
   val supportsVision: Boolean
     get() = hasEmbeddedVision
@@ -140,7 +178,7 @@ object Wave1Artifacts {
   const val GRANITE_42_3B_DRAFTER_RUNTIME_BYTES = 276L * 1024L * 1024L
 
   fun artifact(model: CatalogModel): PrebuiltArtifact = PrebuiltArtifact(
-    profile = PackProfile.entries.first { it.tag == model.quant },
+    profile = PackProfile.fromTag(model.quant) ?: PackProfile.DEFAULT,
     fileName = model.file.name,
     url = model.file.url,
     sizeBytes = model.file.sizeBytes,
@@ -171,20 +209,65 @@ object Wave1Artifacts {
 }
 
 object ModelCatalog {
-  private fun presetOf(
-    id: String,
-    model: CatalogModel,
-    family: ChatTemplateFamily,
-    drafter: DrafterSpec? = null,
-    minFreeRamBytes: Long? = null,
-    kvBytesPerToken: Long = DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
-  ): ModelPreset {
+  private val KV_BYTES_PER_TOKEN: Map<String, Long> = mapOf(
+    "lfm3-1.7b" to 12_288L,
+    "minicpm5-2b" to 43_008L,
+    "qwen3.5-2b" to 12_288L,
+    "granite-4.2-3b" to 81_920L,
+    "gemma-4-e2b" to 6_144L,
+    "gemma-4-e2b-s" to 6_144L,
+    "qwen3.5-4b" to 32_768L,
+    "qwen3.5-4b-s" to 32_768L,
+    "gemma-4-e4b" to 16_384L,
+    "gemma-4-e4b-m" to 16_384L,
+    "granite-4.2-8b" to 163_840L,
+    "granite-4.2-8b-m" to 163_840L,
+  )
+
+  private val MIN_FREE_RAM_BYTES: Map<String, Long> = mapOf(
+    "granite-4.2-8b" to 6_100_000_000L,
+  )
+
+  private val ACTIVE_RAM_BYTES: Map<String, Long> = mapOf(
+    "qwen4-35b-a3b-m" to 5_720_000_000L,
+    "qwen4-35b-a3b" to 6_900_000_000L,
+  )
+
+  private val DRAFTER_IDS: Map<String, String> = mapOf(
+    "lfm3-1.7b" to "lfm3-1.7b-dspark",
+    "qwen3.5-2b" to "qwen35-2b-mtp",
+    "granite-4.2-3b" to "granite-4.2-3b-dflash",
+    "gemma-4-e2b" to "gemma-4-e2b-it-assistant",
+    "qwen3.5-4b" to "qwen35-4b-mtp",
+    "gemma-4-e4b" to "gemma-4-e4b-it-assistant",
+  )
+
+  private val DRAFTER_RUNTIME_BYTES: Map<String, Long> = mapOf(
+    "lfm3-1.7b" to Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES,
+    "granite-4.2-3b" to Wave1Artifacts.GRANITE_42_3B_DRAFTER_RUNTIME_BYTES,
+  )
+
+  private fun presetOf(model: CatalogModel): ModelPreset {
     val artifact = Wave1Artifacts.artifact(model)
+    val family = requireNotNull(templateFamilyFromName(model.family)) {
+      "Unknown template family: ${model.family}"
+    }
+    val drafter = model.drafter?.let { catDrafter ->
+      val format = requireNotNull(drafterFormatFromKind(catDrafter.kind)) {
+        "Unknown drafter kind: ${catDrafter.kind}"
+      }
+      Wave1Artifacts.directDrafter(
+        id = DRAFTER_IDS[model.id] ?: "${model.id}-${catDrafter.kind}",
+        format = format,
+        model = model,
+        runtimeBytes = DRAFTER_RUNTIME_BYTES[model.id],
+      )
+    }
     return ModelPreset(
-      id = id,
+      id = model.id,
       displayName = model.name,
       family = family,
-      quant = artifact.profile.tag,
+      quant = model.quant,
       fileName = artifact.fileName,
       url = artifact.url,
       sizeBytes = artifact.sizeBytes,
@@ -194,112 +277,67 @@ object ModelCatalog {
       drafter = drafter,
       artifacts = mapOf(artifact.profile to artifact),
       vulkanOnly = model.vulkanOnly,
-      minFreeRamBytes = minFreeRamBytes,
-      kvBytesPerToken = kvBytesPerToken,
+      minFreeRamBytes = MIN_FREE_RAM_BYTES[model.id],
+      kvBytesPerToken = KV_BYTES_PER_TOKEN[model.id] ?: DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
+      tier = ModelTier.fromCode(model.tier) ?: ModelTier.M,
+      minRamGb = model.minRamGb,
+      isMoE = model.isMoE,
+      supportsLoops = model.supportsLoops,
+      repo = model.repo,
+      activeRamBytes = ACTIVE_RAM_BYTES[model.id],
+      isSupportedFamily = true,
     )
   }
 
-  val LFM3_1_7B = presetOf(
-    id = "lfm3-1.7b",
-    model = CatalogData.LFM3_1_7B,
-    family = ChatTemplateFamily.LFM3,
-    kvBytesPerToken = 12_288L,
-    drafter = Wave1Artifacts.directDrafter(
-      id = "lfm3-1.7b-dspark",
-      format = DrafterFormat.LFM3_DSPARK,
-      model = CatalogData.LFM3_1_7B,
-      runtimeBytes = Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES,
-    ),
-  )
+  val presets: List<ModelPreset> = CatalogData.ALL.map(::presetOf)
 
-  val MINICPM5_2B = presetOf(
-    id = "minicpm5-2b",
-    model = CatalogData.MINICPM5_2B,
-    family = ChatTemplateFamily.MINICPM5,
-    kvBytesPerToken = 43_008L,
-  )
-
-  val QWEN_35_2B = presetOf(
-    id = "qwen35-2b",
-    model = CatalogData.QWEN3_5_2B,
-    family = ChatTemplateFamily.QWEN35,
-    kvBytesPerToken = 12_288L,
-    drafter = Wave1Artifacts.directDrafter(
-      id = "qwen35-2b-mtp",
-      format = DrafterFormat.QWEN_MTP,
-      model = CatalogData.QWEN3_5_2B,
-    ),
-  )
-
-  val GRANITE_42_3B = presetOf(
-    id = "granite-4.2-3b",
-    model = CatalogData.GRANITE_4_2_3B,
-    family = ChatTemplateFamily.GRANITE4,
-    kvBytesPerToken = 81_920L,
-    drafter = Wave1Artifacts.directDrafter(
-      id = "granite-4.2-3b-dflash",
-      format = DrafterFormat.DFLASH,
-      model = CatalogData.GRANITE_4_2_3B,
-      runtimeBytes = Wave1Artifacts.GRANITE_42_3B_DRAFTER_RUNTIME_BYTES,
-    ),
-  )
-
-  val GEMMA_4_E2B = presetOf(
-    id = "gemma-4-e2b",
-    model = CatalogData.GEMMA_4_E2B,
-    family = ChatTemplateFamily.GEMMA4,
-    kvBytesPerToken = 6_144L,
-    drafter = Wave1Artifacts.directDrafter(
-      id = "gemma-4-e2b-it-assistant",
-      format = DrafterFormat.GEMMA_ASSISTANT,
-      model = CatalogData.GEMMA_4_E2B,
-    ),
-  )
-
-  val QWEN_35_4B = presetOf(
-    id = "qwen35-4b",
-    model = CatalogData.QWEN3_5_4B,
-    family = ChatTemplateFamily.QWEN35,
-    kvBytesPerToken = 32_768L,
-    drafter = Wave1Artifacts.directDrafter(
-      id = "qwen35-4b-mtp",
-      format = DrafterFormat.QWEN_MTP,
-      model = CatalogData.QWEN3_5_4B,
-    ),
-  )
-
-  val GEMMA_4_E4B = presetOf(
-    id = "gemma-4-e4b",
-    model = CatalogData.GEMMA_4_E4B,
-    family = ChatTemplateFamily.GEMMA4,
-    kvBytesPerToken = 16_384L,
-    drafter = Wave1Artifacts.directDrafter(
-      id = "gemma-4-e4b-it-assistant",
-      format = DrafterFormat.GEMMA_ASSISTANT,
-      model = CatalogData.GEMMA_4_E4B,
-    ),
-  )
-
-  val GRANITE_42_8B = presetOf(
-    id = "granite-4.2-8b",
-    model = CatalogData.GRANITE_4_2_8B,
-    family = ChatTemplateFamily.GRANITE4,
-    minFreeRamBytes = 6_100_000_000L,
-    kvBytesPerToken = 163_840L,
-  )
-
-  val presets: List<ModelPreset> = listOf(
-    LFM3_1_7B,
-    MINICPM5_2B,
-    QWEN_35_2B,
-    GRANITE_42_3B,
-    GEMMA_4_E2B,
-    QWEN_35_4B,
-    GEMMA_4_E4B,
-    GRANITE_42_8B,
-  )
+  val LFM3_1_7B: ModelPreset = byId("lfm3-1.7b")!!
+  val MINICPM5_2B: ModelPreset = byId("minicpm5-2b")!!
+  val QWEN_35_2B: ModelPreset = byId("qwen3.5-2b")!!
+  val GRANITE_42_3B: ModelPreset = byId("granite-4.2-3b")!!
+  val QWEN_35_4B_S: ModelPreset = byId("qwen3.5-4b-s")!!
+  val GEMMA_4_E2B_S: ModelPreset = byId("gemma-4-e2b-s")!!
+  val NEMOTRON_DORY2_4B_S: ModelPreset = byId("nemotron-dory2.0-4b-s")!!
+  val NEMOTRON_DORY2_4B: ModelPreset = byId("nemotron-dory2.0-4b")!!
+  val GEMMA_4_E2B: ModelPreset = byId("gemma-4-e2b")!!
+  val GRANITE_42_8B_M: ModelPreset = byId("granite-4.2-8b-m")!!
+  val QWEN_35_4B: ModelPreset = byId("qwen3.5-4b")!!
+  val GEMMA_4_E4B_M: ModelPreset = byId("gemma-4-e4b-m")!!
+  val QWEN4_35B_A3B_M: ModelPreset = byId("qwen4-35b-a3b-m")!!
+  val GEMMA_4_E4B: ModelPreset = byId("gemma-4-e4b")!!
+  val GRANITE_42_8B: ModelPreset = byId("granite-4.2-8b")!!
+  val QWEN4_35B_A3B: ModelPreset = byId("qwen4-35b-a3b")!!
 
   fun byId(id: String): ModelPreset? = presets.firstOrNull { it.id == id }
+
+  fun byRepo(repo: String, catalog: List<ModelPreset> = presets): ModelPreset? =
+    catalog.firstOrNull { it.repo.equals(repo.trim(), ignoreCase = true) }
+
+  private val ANY_CASE_TIER_SUFFIX_REGEX = Regex("""-(s|m|l)$""", RegexOption.IGNORE_CASE)
+
+  private fun hasAnyCaseTierSuffix(fileName: String): Boolean {
+    val trimmed = fileName.substringAfterLast('/').trim()
+    val lower = trimmed.lowercase(Locale.US)
+    val stem = when {
+      lower.endsWith(ModelFormat.AEGON.extension) -> trimmed.dropLast(ModelFormat.AEGON.extension.length)
+      lower.endsWith(ModelUrlValidator.GGUF_EXTENSION) -> trimmed.dropLast(ModelUrlValidator.GGUF_EXTENSION.length)
+      else -> trimmed
+    }
+    return ANY_CASE_TIER_SUFFIX_REGEX.containsMatchIn(stem)
+  }
+
+  fun isInstalled(preset: ModelPreset, installed: List<InstalledModel>): Boolean =
+    installed.any { item ->
+      item.fileName.equals(preset.fileName, ignoreCase = true) ||
+        preset.artifacts.values.any { it.fileName.equals(item.fileName, ignoreCase = true) } ||
+        (
+          item.tier == null &&
+            ModelNaming.tierOfFile(item.fileName) == null &&
+            !hasAnyCaseTierSuffix(item.fileName) &&
+            item.shortName == preset.baseShortName &&
+            item.quantTag.equals(preset.quant, ignoreCase = true)
+          )
+    }
 
   fun byFileName(fileName: String, catalog: List<ModelPreset> = presets): ModelPreset? =
     catalog.firstOrNull { preset ->
@@ -350,15 +388,13 @@ object ModelCatalog {
     val trimmed = fileNameOrShortName.trim()
     if (trimmed.isEmpty()) return false
     byFileName(trimmed, catalog)?.let { return it.vulkanOnly }
-    if (catalog === presets && CatalogData.GRANITE_4_2_8B_M.file.name.equals(trimmed, ignoreCase = true)) {
-      return CatalogData.GRANITE_4_2_8B_M.vulkanOnly
-    }
+    if (ModelNaming.tierOfFile(trimmed) != null) return false
     val normalizedShort = if (trimmed.lowercase(Locale.US).endsWith(ModelFormat.AEGON.extension)) {
       ModelNaming.shortNameForFile(trimmed)
     } else {
       ModelNaming.shortName(trimmed)
     }
-    return catalog.any { it.vulkanOnly && it.shortName == normalizedShort }
+    return catalog.any { it.vulkanOnly && it.baseShortName == normalizedShort }
   }
 
   fun drafterSpecForFileName(
@@ -471,9 +507,12 @@ object ModelUrlValidator {
     return if (lower.endsWith(ModelFormat.AEGON.extension)) ModelFormat.AEGON else null
   }
 
-  fun resolveDownloadSpec(rawUrl: String): DownloadSpec? {
+  fun resolveDownloadSpec(
+    rawUrl: String,
+    catalog: List<ModelPreset> = ModelCatalog.presets,
+  ): DownloadSpec? {
     val valid = validate(rawUrl) as? UrlValidationResult.Valid ?: return null
-    ModelCatalog.downloadSpecByUrl(valid.normalizedUrl)?.let { return it }
+    ModelCatalog.downloadSpecByUrl(valid.normalizedUrl, catalog)?.let { return it }
     return DownloadSpec(
       url = valid.normalizedUrl,
       fileName = valid.fileName,
