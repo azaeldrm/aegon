@@ -25,7 +25,7 @@ dependencies:
 
 ### Android Maven artifact & app settings
 
-Download and unzip the Maven archive (`aegon-android-v0.3.0-maven.zip`) to a local directory:
+Download and unzip the Maven archive (`aegon-android-v0.3.1-maven.zip`) to a local directory:
 
 ```sh
 unzip -q aegon-android-v<ver>-maven.zip -d /path/to/aegon-maven

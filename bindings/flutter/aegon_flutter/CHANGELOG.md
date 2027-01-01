@@ -1,3 +1,8 @@
+## 0.3.1
+
+* Adopt the Shared Engine Contract (`Aegon.load`, `Route`, `skipRoutes`, `ErrorKind`, `HardwareEvent`, `yieldHardware`/`resumeHardware`, and per-job cancellation) aligned to `dev.aegoninfer:aegon-android:0.3.1`.
+* Sync `AegonCatalog` with the 16-model S/M/L catalog.
+
 ## 0.3.0
 
 * Sync `AegonCatalog` with `Qwen4-35B-A3B` (`fitq`) and `Nemotron-Dory2.0-4B` (`q4`, elastic looped model), aligned to `dev.aegoninfer:aegon-android:0.3.0`.
