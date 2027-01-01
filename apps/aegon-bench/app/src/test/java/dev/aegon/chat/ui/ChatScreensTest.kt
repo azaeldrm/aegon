@@ -5,11 +5,17 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -18,16 +24,19 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ActivityScenario
 import dev.aegon.chat.chat.ChatEngineStatus
 import dev.aegon.chat.chat.ChatErrorKind
 import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatRole
+import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ContextLimit
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.ModelTier
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.theme.Aegon
 import org.junit.Assert.assertEquals
@@ -37,6 +46,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -422,6 +432,111 @@ class ChatScreensTest {
         rule.onAllNodesWithText("Running at 8192 instead of", substring = true).fetchSemanticsNodes().isEmpty(),
       )
       rule.onNodeWithText("↓ ctx 92 / 8192", useUnmergedTree = true).assertIsDisplayed()
+    }
+  }
+
+  @Test
+  fun topBarShowsHexForEverySpecNameAcrossAllLooks() {
+    val models = listOf(
+      tieredModel("Gemma 4 E2B", "Gemma-4-E2B-XS.aegon", ModelTier.XS),
+      tieredModel("Qwen3.5-4B", "Qwen3.5-4B-XS.aegon", ModelTier.XS),
+      tieredModel("Nemotron-Dory2.0-4B", "Nemotron-Dory2.0-4B-XS.aegon", ModelTier.XS),
+      tieredModel("MiniCPM5-15B-A2.5B", "MiniCPM5-15B-A2.5B-S.aegon", ModelTier.S),
+      tieredModel("MiniCPM5-15B-A2.5B", "MiniCPM5-15B-A2.5B-M.aegon", ModelTier.M),
+      tieredModel("MiniCPM5-15B-A2.5B", "MiniCPM5-15B-A2.5B-L.aegon", ModelTier.L),
+      tieredModel("Qwen4-35B-A3B", "Qwen4-35B-A3B-M.aegon", ModelTier.M),
+    )
+    for (model in models) {
+      harness.each("chat-topbar-${model.id}", Look.ALL) {
+        Chat(messages = SampleData.done, status = ready, model = model)
+      }
+      harness.interact({ Chat(messages = SampleData.done, status = ready, model = model) }) {
+        rule.onNodeWithTag("model_line_hex", useUnmergedTree = true).assertIsDisplayed()
+      }
+    }
+    harness.assertClean()
+  }
+
+  @Test
+  fun topBarHeightUnchangedBetweenNoModelAndTieredModel() {
+    val tiered = tieredModel("Gemma 4 E2B", "Gemma-4-E2B-XS.aegon", ModelTier.XS)
+    for (look in Look.ALL) {
+      val noModelHeight = topBarHeightPx(look = look, model = null)
+      val tieredHeight = topBarHeightPx(look = look, model = tiered)
+      assertEquals("Top bar height changed on ${look.tag}", noModelHeight, tieredHeight)
+    }
+    harness.assertClean()
+  }
+
+  @Test
+  fun backendPillRateHidesOnlyBelow300DpScaledWidth() {
+    val tiered = tieredModel("Gemma 4 E2B", "Gemma-4-E2B-XS.aegon", ModelTier.XS)
+    val generating = ChatEngineStatus.Generating("m", Backend.HEXAGON, 22, 19.0)
+
+    interactWithLook(Look.NARROW_LARGE, { Chat(SampleData.streaming, generating, tiered) }) {
+      assertTrue(rule.onAllNodesWithText("19.0", substring = true, useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+      rule.onNodeWithContentDescription(
+        "Backend hexagon, 19.0 tokens per second. Change backend",
+      ).assertIsDisplayed()
+    }
+
+    val loading = ChatEngineStatus.Loading("m", Backend.HEXAGON)
+    interactWithLook(Look.NARROW_LARGE, { Chat(SampleData.thinking, loading, tiered) }) {
+      rule.onNodeWithText("loading", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    interactWithLook(Look.LARGE_TEXT, { Chat(SampleData.streaming, generating, tiered) }) {
+      rule.onNodeWithText("19.0", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    interactWithLook(Look.NARROW, { Chat(SampleData.streaming, generating, tiered) }) {
+      rule.onNodeWithText("19.0", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    interactWithLook(Look.DARK, { Chat(SampleData.streaming, generating, tiered) }) {
+      rule.onNodeWithText("19.0 tok/s", useUnmergedTree = true).assertIsDisplayed()
+    }
+    harness.assertClean()
+  }
+
+  private fun tieredModel(family: String, fileName: String, tier: ModelTier) = InstalledModel(
+    id = fileName,
+    file = File("/data/models/$fileName"),
+    allFiles = listOf(File("/data/models/$fileName")),
+    sizeBytes = 2_500_000_000L,
+    familyLabel = family,
+    quantTag = "fitq",
+    templateFamily = ChatTemplateFamily.AUTO,
+    tier = tier,
+  )
+
+  private fun topBarHeightPx(look: Look, model: InstalledModel?): Int {
+    var height = 0
+    interactWithLook(look, { Chat(messages = emptyList(), status = ready, model = model) }) {
+      val rootWidth = rule.onNode(isRoot()).fetchSemanticsNode().size.width
+      val heading = hasText(if (model == null) "Chat" else "New chat") and
+        SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+      var info = rule.onNode(heading).fetchSemanticsNode().layoutInfo
+      while (info.parentInfo != null && info.width < rootWidth) {
+        info = info.parentInfo!!
+      }
+      height = info.height
+    }
+    return height
+  }
+
+  private fun interactWithLook(look: Look, content: @Composable () -> Unit, actions: () -> Unit) {
+    harness.shoot("pill-check-${look.tag}", listOf(look).first(), content)
+    RuntimeEnvironment.setQualifiers("w${look.widthDp}dp-h${look.heightDp}dp-xhdpi")
+    RuntimeEnvironment.setFontScale(look.fontScale)
+    rule.mainClock.autoAdvance = true
+    ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+      scenario.onActivity {
+        it.setContent {
+          dev.aegon.chat.ui.theme.AegonTheme(darkTheme = look.dark, reducedMotion = true) { content() }
+        }
+      }
+      actions()
     }
   }
 }

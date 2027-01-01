@@ -252,7 +252,7 @@ class HuggingFaceCatalogClientTest {
     assertEquals(ChatTemplateFamily.QWEN4, qwenMoe.family)
     assertTrue(qwenMoe.isMoE)
     assertEquals(7_500_000_000L, qwenMoe.activeRamBytes)
-    assertEquals(12, qwenMoe.minRamGb)
+    assertEquals(16, qwenMoe.minRamGb)
   }
 
   @Test
@@ -635,6 +635,127 @@ class HuggingFaceCatalogClientTest {
       assertFalse("Expected unsupported family for ${model.repo}", model.isSupportedFamily)
       assertEquals(ChatTemplateFamily.CHATML, model.family)
     }
+  }
+
+  @Test
+  fun matchesXsBySlugAndTitleWithoutConfusingS() {
+    assertEquals(ModelTier.XS, HuggingFaceCatalogClient.matchTier("AegonInfer/aegon-xs-6gb-phones-0001", "Other"))
+    assertEquals(ModelTier.XS, HuggingFaceCatalogClient.matchTier("AegonInfer/custom-0001", "Aegon XS — 6 GB Phones"))
+    assertEquals(ModelTier.XS, HuggingFaceCatalogClient.matchTier("AegonInfer/custom-0001", "Aegon XS"))
+    assertEquals(ModelTier.S, HuggingFaceCatalogClient.matchTier("AegonInfer/aegon-s-8gb-phones-0002", "Other"))
+    assertEquals(ModelTier.S, HuggingFaceCatalogClient.matchTier("AegonInfer/custom-0002", "Aegon S — 8 GB Phones"))
+    assertEquals(ModelTier.M, HuggingFaceCatalogClient.matchTier("AegonInfer/aegon-m-12gb-phones-0003", "Other"))
+    assertEquals(ModelTier.L, HuggingFaceCatalogClient.matchTier("AegonInfer/aegon-l-16gb-phones-0004", "Other"))
+    assertNull(HuggingFaceCatalogClient.matchTier("AegonInfer/aegon-xsmall-0005", "Aegon XSmall"))
+  }
+
+  @Test
+  fun fetchesFourTierCollectionsWithXsBeforeSMLAndHandlesMissingXs() {
+    val xsSlug = "AegonInfer/aegon-xs-6gb-phones-0000"
+    val xsRepo = "AegonInfer/Gemma-4-E2B-XS-aegon"
+    val fourCollections = """[
+      {"slug":"$L_SLUG","title":"Aegon L — 16 GB+ Flagships"},
+      {"slug":"$M_SLUG","title":"Aegon M — 12 GB Phones"},
+      {"slug":"$S_SLUG","title":"Aegon S — 8 GB Phones"},
+      {"slug":"$xsSlug","title":"Aegon XS — 6 GB Phones"}
+    ]"""
+    val httpFour = FakeCatalogHttpClient { url ->
+      when (url) {
+        HuggingFaceCatalogClient.COLLECTIONS_URL -> CatalogHttpResponse(200, fourCollections)
+        "https://huggingface.co/api/collections/$xsSlug" -> CatalogHttpResponse(
+          200,
+          collectionItemsPayload(xsSlug, listOf(xsRepo)),
+        )
+        "https://huggingface.co/api/collections/$S_SLUG" -> CatalogHttpResponse(
+          200,
+          collectionItemsPayload(S_SLUG, listOf(ModelCatalog.GRANITE_42_3B.repo)),
+        )
+        "https://huggingface.co/api/collections/$M_SLUG" -> CatalogHttpResponse(
+          200,
+          collectionItemsPayload(M_SLUG, listOf(ModelCatalog.GEMMA_4_E2B.repo)),
+        )
+        "https://huggingface.co/api/collections/$L_SLUG" -> CatalogHttpResponse(
+          200,
+          collectionItemsPayload(L_SLUG, listOf(ModelCatalog.GRANITE_42_8B.repo)),
+        )
+        "https://huggingface.co/$xsRepo/resolve/main/manifest.json" -> CatalogHttpResponse(
+          200,
+          newModelManifest(fileName = "Gemma-4-E2B-XS.aegon", profile = "fitq", bytes = 2_500_000_000L),
+        )
+        else -> error("Unexpected URL: $url")
+      }
+    }
+
+    val resultFour = HuggingFaceCatalogClient(httpFour).fetchLiveCatalog() as CatalogFetchResult.Success
+    assertEquals(
+      listOf(ModelTier.XS, ModelTier.S, ModelTier.M, ModelTier.L),
+      resultFour.models.map { it.tier },
+    )
+    assertEquals("Gemma-4-E2B", resultFour.models.first().displayName)
+    assertEquals(6, resultFour.models.first().minRamGb)
+
+    val httpNoXs = FakeCatalogHttpClient { url ->
+      defaultTierRoutes()[url] ?: CatalogHttpResponse(404, "missing")
+    }
+    val resultNoXs = HuggingFaceCatalogClient(httpNoXs).fetchLiveCatalog() as CatalogFetchResult.Success
+    assertEquals(16, resultNoXs.models.size)
+    assertEquals(0, resultNoXs.models.count { it.tier == ModelTier.XS })
+    assertEquals(7, resultNoXs.models.count { it.tier == ModelTier.S })
+    assertEquals(6, resultNoXs.models.count { it.tier == ModelTier.M })
+    assertEquals(3, resultNoXs.models.count { it.tier == ModelTier.L })
+
+    val routesWith404Xs = defaultTierRoutes().toMutableMap()
+    routesWith404Xs[HuggingFaceCatalogClient.COLLECTIONS_URL] = CatalogHttpResponse(
+      200,
+      """[
+        {"slug":"$xsSlug","title":"Aegon XS — 6 GB Phones"},
+        {"slug":"$S_SLUG","title":"Aegon S — 8 GB Phones"},
+        {"slug":"$M_SLUG","title":"Aegon M — 12 GB Phones"},
+        {"slug":"$L_SLUG","title":"Aegon L — 16 GB+ Flagships"}
+      ]""",
+    )
+    val httpXs404 = FakeCatalogHttpClient { url ->
+      routesWith404Xs[url] ?: CatalogHttpResponse(404, "missing")
+    }
+    val resultXs404 = HuggingFaceCatalogClient(httpXs404).fetchLiveCatalog() as CatalogFetchResult.Success
+    assertEquals(16, resultXs404.models.size)
+    assertEquals(0, resultXs404.models.count { it.tier == ModelTier.XS })
+  }
+
+  @Test
+  fun defaultMinRamGbAndDeriveDisplayNameHandleAllFourTiers() {
+    assertEquals(6, HuggingFaceCatalogClient.defaultMinRamGb(ModelTier.XS))
+    assertEquals(8, HuggingFaceCatalogClient.defaultMinRamGb(ModelTier.S))
+    assertEquals(12, HuggingFaceCatalogClient.defaultMinRamGb(ModelTier.M))
+    assertEquals(16, HuggingFaceCatalogClient.defaultMinRamGb(ModelTier.L))
+    assertEquals("Gemma-4-E2B", HuggingFaceCatalogClient.deriveDisplayName("AegonInfer/Gemma-4-E2B-XS-aegon"))
+    assertEquals("Qwen3.5-4B", HuggingFaceCatalogClient.deriveDisplayName("AegonInfer/Qwen3.5-4B-xs-aegon"))
+    assertEquals("Granite-4.2-3B", HuggingFaceCatalogClient.deriveDisplayName("AegonInfer/Granite-4.2-3B-S-aegon"))
+  }
+
+  @Test
+  fun parseManifestPresetParsesSafeFormerFileNamesAndFiltersUnsafeEntries() {
+    val repo = "AegonInfer/Qwen3.5-4B-XS-aegon"
+    val manifest = """{
+      "vision":false,
+      "backends":["hexagon","vulkan"],
+      "former_file_names":[
+        " Qwen3.5-4B-S.aegon ",
+        "Qwen3.5-4B-S.aegon",
+        "../evil.aegon",
+        "sub/path.aegon",
+        "not-a-model.gguf",
+        "Qwen3.5-4B-old.aegon",
+        123,
+        null
+      ],
+      "files":[
+        {"path":"Qwen3.5-4B-XS.aegon","kind":"model","profile":"fitq","bytes":2170000000,"sha256":"${sha('d')}"}
+      ]
+    }"""
+    val parsed = HuggingFaceCatalogClient().parseManifestPreset(repo, ModelTier.XS, manifest)
+    assertNotNull(parsed)
+    assertEquals(listOf("Qwen3.5-4B-S.aegon", "Qwen3.5-4B-old.aegon"), parsed!!.formerFileNames)
   }
 
   companion object {

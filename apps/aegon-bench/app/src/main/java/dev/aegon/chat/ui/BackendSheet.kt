@@ -8,6 +8,9 @@ import androidx.compose.ui.unit.dp
 import dev.aegon.chat.R
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.DeviceFit
+import dev.aegon.chat.models.ModelTier
+import dev.aegon.chat.ui.components.ModelLine
+import dev.aegon.chat.ui.components.ModelLineSize
 import dev.aegon.chat.ui.components.OptionGroup
 import dev.aegon.chat.ui.components.OptionRow
 import dev.aegon.chat.ui.components.SheetBody
@@ -51,9 +54,23 @@ fun BackendSheetContent(
   selected: Backend,
   modelLabel: String?,
   vulkanOnly: Boolean = false,
+  modelTier: ModelTier? = null,
   onSelect: (Backend) -> Unit,
 ) {
-  SheetBody(title = "Backend", subtitle = modelLabel) {
+  SheetBody(
+    title = "Backend",
+    subtitle = null,
+    subtitleContent = modelLabel?.let { label ->
+      {
+        ModelLine(
+          name = label,
+          tier = modelTier,
+          active = true,
+          size = ModelLineSize.META,
+        )
+      }
+    },
+  ) {
     OptionGroup {
       BACKENDS.forEach { option ->
         val supported = DeviceFit.supportsBackend(vulkanOnly, option.backend)

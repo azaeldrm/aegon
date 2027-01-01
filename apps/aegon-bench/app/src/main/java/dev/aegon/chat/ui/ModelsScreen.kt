@@ -69,6 +69,7 @@ import dev.aegon.chat.models.TransferStatus
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UrlValidationResult
 import dev.aegon.chat.models.baseShortName
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.models.profileLabel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.models.shortName
@@ -89,11 +90,14 @@ import dev.aegon.chat.ui.components.ButtonKind
 import dev.aegon.chat.ui.components.GroupLabel
 import dev.aegon.chat.ui.components.HexBadge
 import dev.aegon.chat.ui.components.HexBadgeText
+import dev.aegon.chat.ui.components.ModelLine
+import dev.aegon.chat.ui.components.ModelLineSize
 import dev.aegon.chat.ui.components.NoticeRow
 import dev.aegon.chat.ui.components.SegmentedChoice
 import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
+import dev.aegon.chat.ui.theme.badgeStyle
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -228,7 +232,7 @@ fun ModelsScreen(
     }
   }
 
-  confirm?.let { ConfirmDialog(it, actions, onDismiss = { confirm = null }) }
+  confirm?.let { ConfirmDialog(it, state.activeModel?.id, actions, onDismiss = { confirm = null }) }
   if (showLinkDialog) {
     LinkDialog(
       catalog = state.catalogState.presets,
@@ -293,7 +297,7 @@ internal fun TransferSection(
       )
     }
   }
-  confirm?.let { ConfirmDialog(it, actions, onDismiss = { confirm = null }) }
+  confirm?.let { ConfirmDialog(it, state.activeModel?.id, actions, onDismiss = { confirm = null }) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -466,8 +470,8 @@ private fun InstalledCard(
       },
       highlighted = isActive,
       badge = model.tier?.code,
-      badgeStyle = if (model.tier != null) AegonType.backend else AegonType.badge,
-      badgeDescription = model.tier?.let { "Size ${it.code}" },
+      badgeStyle = model.tier?.badgeStyle ?: AegonType.badge,
+      badgeDescription = model.tier?.let { "Size ${it.spokenSize}" },
     ) {
       if (isActive) StateText("Active", c.signalText)
     }
@@ -651,16 +655,17 @@ private fun LazyListScope.browse(
   }
   item(key = "tiers") {
     SegmentedChoice(
-      options = listOf(null, ModelTier.S, ModelTier.M, ModelTier.L),
+      options = listOf(null) + ModelTier.entries,
       selected = selectedTier,
       onSelect = onSelectTier,
       label = { it?.code ?: "All" },
       description = {
         when (it) {
           null -> "All sizes"
-          ModelTier.S -> "S, 6 to 8 GB phones"
-          ModelTier.M -> "M, 12 GB phones"
-          ModelTier.L -> "L, flagship phones"
+          ModelTier.XS -> "Extra small, 6 GB phones"
+          ModelTier.S -> "Small, 8 GB phones"
+          ModelTier.M -> "Medium, 12 GB phones"
+          ModelTier.L -> "Large, 16 GB and up"
         }
       },
       modifier = Modifier.fillMaxWidth(),
@@ -674,6 +679,7 @@ private fun LazyListScope.browse(
   val matchedAnyTier = if (selectedTier == null) matchedInTier else all.filter { it.matches(query) }
   val shown = matchedInTier.filter { !onlyFitting || it.fits }
   val hiddenCount = matchedInTier.size - shown.size
+  val ownTier = phoneTier(device.totalRamBytes)
 
   for (tier in ModelTier.entries) {
     val tierEntries = shown
@@ -681,7 +687,18 @@ private fun LazyListScope.browse(
       .sortedBy { it.sizeBytes }
     if (tierEntries.isEmpty()) continue
     item(key = "tier-${tier.code}") {
-      GroupLabel(tierHeader(tier))
+      Column {
+        GroupLabel(
+          text = tierHeader(tier),
+          trailing = if (tier == ownTier) "This phone" else null,
+        )
+        Text(
+          text = tierSubtitle(tier),
+          style = AegonType.caption,
+          color = Aegon.colors.textMuted,
+          modifier = Modifier.padding(top = 6.dp),
+        )
+      }
     }
     items(tierEntries, key = { it.preset.repo.ifBlank { it.preset.fileName } }) { entry ->
       BrowseCard(
@@ -808,7 +825,7 @@ private data class BrowseEntry(
     val text = "${preset.baseShortName} ${preset.displayName} $about$tags".lowercase(Locale.US)
     val tierCode = preset.tier.code.lowercase(Locale.US)
     return words.all { word ->
-      if (word == "s" || word == "m" || word == "l") {
+      if (word == "xs" || word == "s" || word == "m" || word == "l") {
         word == tierCode
       } else {
         word in text
@@ -817,27 +834,48 @@ private data class BrowseEntry(
   }
 }
 
-private fun tierHeader(tier: ModelTier): String = when (tier) {
-  ModelTier.S -> "S · 6–8 GB phones"
-  ModelTier.M -> "M · 12 GB phones"
-  ModelTier.L -> "L · Flagship 12–16 GB+"
+private fun phoneTier(totalRamBytes: Long): ModelTier {
+  val gb = DeviceFit.reportedRamGb(totalRamBytes)
+  return when {
+    gb < 8 -> ModelTier.XS
+    gb < 12 -> ModelTier.S
+    gb < 16 -> ModelTier.M
+    else -> ModelTier.L
+  }
 }
 
-private fun browseDescription(preset: ModelPreset): String = when (preset.id) {
-  "lfm3-1.7b" -> "Liquid LFM3 · fastest replies"
-  "minicpm5-2b" -> "OpenBMB MiniCPM5 · compact"
-  "qwen3.5-2b" -> "Qwen 3.5 · fast"
-  "granite-4.2-3b" -> "IBM Granite 4.2 · crisp and capable"
-  "nemotron-dory2.0-4b-s" -> "NVIDIA Nemotron · smaller build"
+private fun tierHeader(tier: ModelTier): String = when (tier) {
+  ModelTier.XS -> "XS · 6 GB phones"
+  ModelTier.S -> "S · 8 GB phones"
+  ModelTier.M -> "M · 12 GB phones"
+  ModelTier.L -> "L · 16 GB+ flagships"
+}
+
+private fun tierSubtitle(tier: ModelTier): String = when (tier) {
+  ModelTier.XS -> "Small models and the lightest builds"
+  ModelTier.S -> "Mid-size models, compact builds"
+  ModelTier.M -> "Higher precision and large MoE models"
+  ModelTier.L -> "Highest precision. Some also run on 12 GB"
+}
+
+internal fun browseDescription(preset: ModelPreset): String = when (preset.id) {
+  "lfm3-1.7b", "lfm3-1.7b-xs" -> "Liquid LFM3 · fastest replies"
+  "minicpm5-2b", "minicpm5-2b-xs" -> "OpenBMB MiniCPM5 · compact"
+  "qwen3.5-2b", "qwen3.5-2b-xs" -> "Qwen 3.5 · fast"
+  "granite-4.2-3b", "granite-4.2-3b-s" -> "IBM Granite 4.2 · crisp and capable"
+  "nemotron-dory2.0-4b-s", "nemotron-dory2.0-4b-xs" -> "NVIDIA Nemotron · smaller build"
   "nemotron-dory2.0-4b" -> "NVIDIA Nemotron · higher precision"
-  "qwen3.5-4b-s" -> "Qwen 3.5 · smaller build"
+  "qwen3.5-4b-s", "qwen3.5-4b-xs" -> "Qwen 3.5 · smaller build"
   "qwen3.5-4b" -> "Qwen 3.5 · higher precision"
-  "gemma-4-e2b-s" -> "Google Gemma 4 · smaller build"
+  "gemma-4-e2b-s", "gemma-4-e2b-xs" -> "Google Gemma 4 · smaller build"
   "gemma-4-e2b" -> "Google Gemma 4 · higher precision"
-  "gemma-4-e4b-m" -> "Google Gemma 4 · smaller build"
+  "gemma-4-e4b-m", "gemma-4-e4b-s" -> "Google Gemma 4 · smaller build"
   "gemma-4-e4b" -> "Google Gemma 4 · higher precision"
   "granite-4.2-8b-m" -> "IBM Granite 4.2 · smaller build"
   "granite-4.2-8b" -> "IBM Granite 4.2 · higher precision"
+  "minicpm5-15b-a2.5b-s" -> "OpenBMB MiniCPM5 · smallest build"
+  "minicpm5-15b-a2.5b-m" -> "OpenBMB MiniCPM5 · smaller build"
+  "minicpm5-15b-a2.5b-l", "minicpm5-15b-a2.5b" -> "OpenBMB MiniCPM5 · higher precision"
   "qwen4-35b-a3b-m" -> "Qwen 4 · smaller build"
   "qwen4-35b-a3b" -> "Qwen 4 · higher precision"
   else -> familyDisplayName(preset.family)
@@ -939,8 +977,8 @@ private fun BrowseCard(
       name = entry.preset.baseShortName,
       detail = entry.about,
       badge = entry.preset.tier.code,
-      badgeStyle = AegonType.backend,
-      badgeDescription = "Size ${entry.preset.tier.code}",
+      badgeStyle = entry.preset.tier.badgeStyle,
+      badgeDescription = "Size ${entry.preset.tier.spokenSize}",
     ) {
       when {
         isInstalled -> StateText("On device", c.ok)
@@ -966,11 +1004,16 @@ private fun BrowseCard(
 }
 
 @Composable
-private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: () -> Unit) {
+private fun ConfirmDialog(
+  confirm: Confirm,
+  activeModelId: String?,
+  actions: ModelsActions,
+  onDismiss: () -> Unit,
+) {
   val c = Aegon.colors
   when (confirm) {
     is Confirm.Delete -> AegonDialog(
-      title = "Delete ${if (confirm.model.tier != null) confirm.model.shortLabel else confirm.model.shortName}?",
+      title = "Delete this model?",
       confirmLabel = "Delete",
       dismissLabel = "Keep",
       onConfirm = {
@@ -979,6 +1022,12 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
       },
       onDismiss = onDismiss,
     ) {
+      ModelLine(
+        name = confirm.model.lineName,
+        tier = confirm.model.tier,
+        active = confirm.model.id == activeModelId,
+        size = ModelLineSize.NAME,
+      )
       Text(
         "This frees ${ByteFormat.formatModelSize(confirm.model.sizeBytes)} on this device.",
         style = AegonType.row,

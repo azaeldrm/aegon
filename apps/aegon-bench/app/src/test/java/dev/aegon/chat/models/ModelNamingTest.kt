@@ -20,19 +20,58 @@ class ModelNamingTest {
     assertEquals("gemma-4-e2b", ModelCatalog.GEMMA_4_E2B_S.baseShortName)
     assertEquals("qwen4-35b-a3b", ModelCatalog.QWEN4_35B_A3B_M.baseShortName)
     assertEquals("gemma-4-e2b", ModelCatalog.GEMMA_4_E2B.baseShortName)
+    assertEquals("gemma-4-e2b", ModelNaming.baseShortName("Gemma 4 E2B (XS)"))
+    assertEquals("qwen3.5-4b", ModelNaming.baseShortName("Qwen3.5-4B (XS)"))
+    assertEquals("gemma-4-e2b", ModelNaming.baseShortName("Gemma 4 E2B (S)"))
   }
 
   @Test
   fun tierOfFileAndTransferNameRespectSuffixes() {
+    assertEquals(ModelTier.XS, ModelNaming.tierOfFile("Gemma-4-E2B-XS.aegon"))
+    assertEquals(ModelTier.XS, ModelNaming.tierOfFile("Qwen3.5-4B-XS.aegon"))
     assertEquals(ModelTier.S, ModelNaming.tierOfFile("Qwen3.5-2B-S.aegon"))
     assertEquals(ModelTier.M, ModelNaming.tierOfFile("Gemma-4-E2B-M.AEGON"))
     assertEquals(ModelTier.L, ModelNaming.tierOfFile("/data/Granite-4.2-8B-L.aegon"))
     assertNull(ModelNaming.tierOfFile("gemma-4-E2B-it-q4.aegon"))
     assertNull(ModelNaming.tierOfFile("x-2B-s.aegon"))
+    assertNull(ModelNaming.tierOfFile("x-2B-xs.aegon"))
 
-    assertEquals("qwen3.5-2b · S", ModelNaming.transferNameForFile("Qwen3.5-2B-S.aegon"))
-    assertEquals("gemma-4-e2b · M", ModelNaming.transferNameForFile("Gemma-4-E2B-M.aegon"))
+    assertEquals("XS · gemma-4-e2b", ModelNaming.transferNameForFile("Gemma-4-E2B-XS.aegon"))
+    assertEquals("XS · qwen3.5-4b", ModelNaming.transferNameForFile("Qwen3.5-4B-XS.aegon"))
+    assertEquals("S · qwen3.5-2b", ModelNaming.transferNameForFile("Qwen3.5-2B-S.aegon"))
+    assertEquals("M · gemma-4-e2b", ModelNaming.transferNameForFile("Gemma-4-E2B-M.aegon"))
     assertEquals("x-2b", ModelNaming.transferNameForFile("x-2B-q4.aegon"))
+  }
+
+  @Test
+  fun shortLabelAndLineNameFollowTierFirstAndUntieredRules() {
+    fun installed(fileName: String, familyLabel: String, quantTag: String?, tier: ModelTier?) =
+      InstalledModel(
+        id = fileName,
+        file = java.io.File(fileName),
+        allFiles = listOf(java.io.File(fileName)),
+        sizeBytes = 100L,
+        familyLabel = familyLabel,
+        quantTag = quantTag,
+        templateFamily = dev.aegon.chat.chat.ChatTemplateFamily.GEMMA4,
+        tier = tier,
+      )
+
+    val xs = installed("Gemma-4-E2B-XS.aegon", "Gemma 4 E2B", "fitq", ModelTier.XS)
+    assertEquals("XS · gemma-4-e2b", xs.shortLabel)
+    assertEquals("gemma-4-e2b", xs.lineName)
+
+    val s = installed("Qwen3.5-2B-S.aegon", "Qwen3.5-2B", "q4", ModelTier.S)
+    assertEquals("S · qwen3.5-2b", s.shortLabel)
+    assertEquals("qwen3.5-2b", s.lineName)
+
+    val m = installed("Gemma-4-E2B-M.aegon", "Gemma 4 E2B", "q4", ModelTier.M)
+    assertEquals("M · gemma-4-e2b", m.shortLabel)
+    assertEquals("gemma-4-e2b", m.lineName)
+
+    val untiered = installed("gemma-4-e2b-q4.aegon", "Gemma 4 E2B", "q4", null)
+    assertEquals("gemma-4-e2b · q4", untiered.shortLabel)
+    assertEquals("gemma-4-e2b · q4", untiered.lineName)
   }
 
   @Test

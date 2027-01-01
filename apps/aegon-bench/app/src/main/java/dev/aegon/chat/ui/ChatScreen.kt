@@ -93,7 +93,7 @@ import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.UserText
-import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.models.shortName
 import dev.aegon.chat.scroll.ChatScrollFollowPolicy
 import dev.aegon.chat.scroll.ScrollFollowAction
@@ -115,6 +115,8 @@ import dev.aegon.chat.ui.components.FieldShape
 import dev.aegon.chat.ui.components.HexBadge
 import dev.aegon.chat.ui.components.HexSendButton
 import dev.aegon.chat.ui.components.HexShape
+import dev.aegon.chat.ui.components.ModelLine
+import dev.aegon.chat.ui.components.ModelLineSize
 import dev.aegon.chat.ui.components.NoticeRow
 import dev.aegon.chat.ui.components.RowLabel
 import dev.aegon.chat.ui.components.SheetBody
@@ -568,12 +570,21 @@ private fun ChatTopBar(
 ) {
   val title = messages.firstOrNull { it.role == ChatRole.USER }?.content?.trim()?.lineSequence()?.firstOrNull()
     ?: if (activeModel == null) "Chat" else "New chat"
-  val subtitle = activeModel?.shortLabel ?: "no model loaded"
   val lastRate = messages.lastOrNull { it.stats != null }?.stats?.decodeTokensPerSec
 
   AegonTopBar(
     title = title,
-    subtitle = subtitle,
+    subtitle = if (activeModel == null) "no model loaded" else "",
+    subtitleContent = activeModel?.let { model ->
+      {
+        ModelLine(
+          name = model.lineName,
+          tier = model.tier,
+          active = true,
+          size = ModelLineSize.META,
+        )
+      }
+    },
     onTitleClick = onOpenModels,
     titleClickLabel = "Open models",
   ) {

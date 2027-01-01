@@ -141,13 +141,16 @@ class HuggingFaceCatalogClient(
     var sawUnavailable = false
     var lastError = "Unable to fetch Hugging Face collections."
 
-    for (tier in listOf(ModelTier.S, ModelTier.M, ModelTier.L)) {
+    for (tier in ModelTier.entries) {
       val slugs = tierSlugs[tier].orEmpty()
       for (slug in slugs) {
         val collectionUrl = "https://${DownloadSource.ALLOWED_HOST}/api/collections/$slug"
         val collectionJson = when (val result = fetchJsonText(collectionUrl)) {
           is FetchResult.Ok -> result.body
           is FetchResult.Err -> {
+            if (tier == ModelTier.XS && result.statusCode == 404) {
+              continue
+            }
             if (result.kind == CatalogFetchErrorKind.OFFLINE) sawOffline = true else sawUnavailable = true
             lastError = result.message
             continue
@@ -228,6 +231,7 @@ class HuggingFaceCatalogClient(
       val kind: CatalogFetchErrorKind,
       val message: String,
       val isTransient: Boolean = false,
+      val statusCode: Int? = null,
     ) : FetchResult
   }
 
@@ -300,6 +304,7 @@ class HuggingFaceCatalogClient(
           CatalogFetchErrorKind.UNAVAILABLE,
           "HTTP ${response.statusCode} from Hugging Face.",
           isTransient = response.statusCode in 500..599 || response.statusCode == 429,
+          statusCode = response.statusCode,
         )
       }
 
@@ -446,6 +451,12 @@ class HuggingFaceCatalogClient(
     val minRamGb = root.longOrNull("min_ram_gb")?.takeIf { it > 0L && it <= Int.MAX_VALUE }?.toInt()
       ?: defaultMinRamGb(tier)
     val activeRamBytes = root.longOrNull("active_ram_bytes")?.takeIf { it > 0L }
+    val formerFileNames = (root.entries["former_file_names"] as? MiniJsonValue.Arr)
+      ?.items
+      ?.mapNotNull { (it as? MiniJsonValue.Str)?.value?.trim() }
+      ?.filter(::isSafePlainModelFileName)
+      ?.distinct()
+      .orEmpty()
 
     val profile = PackProfile.fromTag(quant) ?: PackProfile.DEFAULT
     val artifact = PrebuiltArtifact(
@@ -477,6 +488,7 @@ class HuggingFaceCatalogClient(
       repo = repo,
       activeRamBytes = activeRamBytes,
       isSupportedFamily = isSupportedFamily,
+      formerFileNames = formerFileNames,
     )
   }
 
@@ -538,11 +550,11 @@ class HuggingFaceCatalogClient(
     private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
     private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
     private val SAFE_REPO_REGEX = Regex("""^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$""")
-    private val TITLE_TIER_REGEX = Regex("""^aegon\s+([sml])(?:$|[\s\p{Punct}])""", RegexOption.IGNORE_CASE)
+    private val TITLE_TIER_REGEX = Regex("""^aegon\s+(xs|[sml])(?:$|[\s\p{Punct}])""", RegexOption.IGNORE_CASE)
     private val MOE_ACTIVE_REGEX = Regex("""-a\d+(?:\.\d+)?b(?![a-z0-9])""", RegexOption.IGNORE_CASE)
     private val MOE_WORD_REGEX = Regex("""(?:^|[^a-z0-9])moe(?:[^a-z0-9]|$)""", RegexOption.IGNORE_CASE)
     private val REPO_AEGON_SUFFIX_REGEX = Regex("""-aegon$""", RegexOption.IGNORE_CASE)
-    private val REPO_TIER_SUFFIX_REGEX = Regex("""-(S|M|L)$""", RegexOption.IGNORE_CASE)
+    private val REPO_TIER_SUFFIX_REGEX = Regex("""-(XS|S|M|L)$""", RegexOption.IGNORE_CASE)
     private val FAMILY_GEMMA4_REGEX = Regex("""(?<![a-z0-9])gemma[-_ .]?4(?![a-z0-9])""")
     private val FAMILY_QWEN4_REGEX = Regex("""(?<![a-z0-9])qwen[-_ .]?4(?![a-z0-9])""")
     private val FAMILY_QWEN35_REGEX = Regex("""(?<![a-z0-9])qwen[-_ .]?3[._]5(?![a-z0-9])""")
@@ -629,6 +641,7 @@ class HuggingFaceCatalogClient(
       val lowerSlug = slug.lowercase(Locale.US)
       val orgPrefix = "${DownloadSource.ALLOWED_ORG.lowercase(Locale.US)}/"
       when {
+        lowerSlug.startsWith("${orgPrefix}aegon-xs-") -> return ModelTier.XS
         lowerSlug.startsWith("${orgPrefix}aegon-s-") -> return ModelTier.S
         lowerSlug.startsWith("${orgPrefix}aegon-m-") -> return ModelTier.M
         lowerSlug.startsWith("${orgPrefix}aegon-l-") -> return ModelTier.L
@@ -668,15 +681,16 @@ class HuggingFaceCatalogClient(
     }
 
     internal fun defaultMinRamGb(tier: ModelTier): Int = when (tier) {
-      ModelTier.S -> 6
+      ModelTier.XS -> 6
+      ModelTier.S -> 8
       ModelTier.M -> 12
-      ModelTier.L -> 12
+      ModelTier.L -> 16
     }
 
     private fun looksLikeMoE(text: String): Boolean =
       MOE_ACTIVE_REGEX.containsMatchIn(text) || MOE_WORD_REGEX.containsMatchIn(text)
 
-    private fun isSafePlainModelFileName(name: String): Boolean {
+    internal fun isSafePlainModelFileName(name: String): Boolean {
       if (name.isEmpty() || name == "." || name == "..") return false
       if (name.contains('/') || name.contains('\\') || name.contains('?') || name.contains('#')) return false
       if (name.any { it.code < 0x20 || it.code == 0x7F }) return false

@@ -47,7 +47,7 @@ import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.queryModelContextLimit
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.ModelNaming
-import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.server.AddressKind
 import dev.aegon.chat.server.LocalServerState
 import dev.aegon.chat.server.ReachableAddress
@@ -63,6 +63,8 @@ import dev.aegon.chat.ui.components.AegonTopBar
 import dev.aegon.chat.ui.components.ButtonKind
 import dev.aegon.chat.ui.components.CardShape
 import dev.aegon.chat.ui.components.GroupLabel
+import dev.aegon.chat.ui.components.ModelLine
+import dev.aegon.chat.ui.components.ModelLineSize
 import dev.aegon.chat.ui.components.RowLabel
 import dev.aegon.chat.ui.components.SegmentedChoice
 import dev.aegon.chat.ui.components.StateText
@@ -159,11 +161,11 @@ internal fun LocalServerScreen(
     ServerStatusTone.ERROR -> c.err
   }
 
-  val loadedModel = engineState.loadedModelPath?.let { path ->
+  val loadedPath = engineState.loadedModelPath?.takeIf { it.isNotBlank() }
+  val loadedModel = loadedPath?.let { path ->
     models.installed.firstOrNull { it.file.absolutePath == path }
   }
-  val loadedLabel = loadedModel?.shortLabel
-    ?: engineState.loadedModelPath?.let { ModelNaming.transferNameForFile(it) }
+  val isLoaded = loadedModel != null || loadedPath != null
   val activeModel = models.activeModel ?: models.installed.firstOrNull()
   val piModel = loadedModel ?: activeModel
   val resolvedBackend = engineState.activeBackend
@@ -300,8 +302,7 @@ internal fun LocalServerScreen(
         }
       } else {
         AegonCard(modifier = Modifier.padding(top = 10.dp)) {
-          val heading = if (loadedLabel != null) "Loaded now" else "Next request"
-          val modelText = loadedLabel ?: activeModel?.shortLabel ?: "None installed"
+          val heading = if (isLoaded) "Loaded now" else "Next request"
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -310,7 +311,27 @@ internal fun LocalServerScreen(
             Text(heading, style = AegonType.caption, color = c.textMuted)
             Text(resolvedBackend.displayLabel, style = AegonType.monoMeta, color = c.textMuted)
           }
-          Text(modelText, style = AegonType.monoName, color = c.text)
+          when {
+            loadedModel != null -> ModelLine(
+              name = loadedModel.lineName,
+              tier = loadedModel.tier,
+              active = true,
+              size = ModelLineSize.NAME,
+            )
+            loadedPath != null -> ModelLine(
+              name = ModelNaming.shortNameForFile(loadedPath),
+              tier = ModelNaming.tierOfFile(loadedPath),
+              active = true,
+              size = ModelLineSize.NAME,
+            )
+            activeModel != null -> ModelLine(
+              name = activeModel.lineName,
+              tier = activeModel.tier,
+              active = false,
+              size = ModelLineSize.NAME,
+            )
+            else -> Text("None installed", style = AegonType.monoName, color = c.text)
+          }
           Text(
             modelContextLine,
             style = AegonType.monoMeta,

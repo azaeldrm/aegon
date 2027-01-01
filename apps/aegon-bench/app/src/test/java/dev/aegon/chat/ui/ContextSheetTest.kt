@@ -1,6 +1,8 @@
 package dev.aegon.chat.ui
 
 import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,12 +19,17 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ActivityScenario
+import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ContextLimit
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.ModelContextLimitInfo
+import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.ModelTier
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
@@ -32,8 +39,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -264,6 +273,137 @@ class ContextSheetTest {
     }) {
       assertTrue(rule.onAllNodesWithText("Up to", substring = true).fetchSemanticsNodes().isEmpty())
       assertTrue(rule.onAllNodesWithText("Loaded at", substring = true).fetchSemanticsNodes().isEmpty())
+    }
+  }
+
+  @Test
+  fun activeAndInactiveModelLineStatesAndNarrowWrap() {
+    val gemmaXs = InstalledModel(
+      id = "Gemma-4-E2B-XS.aegon",
+      file = File("/data/models/Gemma-4-E2B-XS.aegon"),
+      allFiles = listOf(File("/data/models/Gemma-4-E2B-XS.aegon")),
+      sizeBytes = 2_495_844_736L,
+      familyLabel = "Gemma 4 E2B",
+      quantTag = "fitq",
+      templateFamily = ChatTemplateFamily.GEMMA4,
+      tier = ModelTier.XS,
+    )
+    val miniCpmM = InstalledModel(
+      id = "MiniCPM5-15B-A2.5B-M.aegon",
+      file = File("/data/models/MiniCPM5-15B-A2.5B-M.aegon"),
+      allFiles = listOf(File("/data/models/MiniCPM5-15B-A2.5B-M.aegon")),
+      sizeBytes = 5_300_000_000L,
+      familyLabel = "MiniCPM5-15B-A2.5B",
+      quantTag = "fitq",
+      templateFamily = ChatTemplateFamily.MINICPM5,
+      tier = ModelTier.M,
+    )
+    harness.each("context-sheet-xs-active", Look.ALL) {
+      Sheet {
+        ContextSheetContent(
+          model = gemmaXs,
+          settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+          engineState = EngineState(),
+          reloadPending = false,
+          onSetOverride = {},
+          onReload = {},
+          isActive = true,
+          queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+        )
+      }
+    }
+    harness.each("context-sheet-xs-inactive", Look.ALL) {
+      Sheet {
+        ContextSheetContent(
+          model = gemmaXs,
+          settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+          engineState = EngineState(),
+          reloadPending = false,
+          onSetOverride = {},
+          onReload = {},
+          isActive = false,
+          queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+        )
+      }
+    }
+    harness.each("context-sheet-minicpm-wrap", listOf(Look.NARROW_LARGE)) {
+      Sheet {
+        ContextSheetContent(
+          model = miniCpmM,
+          settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+          engineState = EngineState(),
+          reloadPending = false,
+          onSetOverride = {},
+          onReload = {},
+          isActive = false,
+          queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+        )
+      }
+    }
+    harness.assertClean()
+
+    harness.interact({
+      Sheet {
+        ContextSheetContent(
+          model = gemmaXs,
+          settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+          engineState = EngineState(),
+          reloadPending = false,
+          onSetOverride = {},
+          onReload = {},
+          isActive = true,
+          queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+        )
+      }
+    }) {
+      rule.onNodeWithContentDescription("gemma-4-e2b, size extra small, active").assertIsDisplayed()
+    }
+
+    harness.interact({
+      Sheet {
+        ContextSheetContent(
+          model = gemmaXs,
+          settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+          engineState = EngineState(),
+          reloadPending = false,
+          onSetOverride = {},
+          onReload = {},
+          isActive = false,
+          queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+        )
+      }
+    }) {
+      rule.onNodeWithContentDescription("gemma-4-e2b, size extra small").assertIsDisplayed()
+    }
+
+    RuntimeEnvironment.setQualifiers("w${Look.NARROW_LARGE.widthDp}dp-h${Look.NARROW_LARGE.heightDp}dp-xhdpi")
+    RuntimeEnvironment.setFontScale(Look.NARROW_LARGE.fontScale)
+    ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+      scenario.onActivity {
+        it.setContent {
+          dev.aegon.chat.ui.theme.AegonTheme(darkTheme = Look.NARROW_LARGE.dark, reducedMotion = true) {
+            Sheet {
+              ContextSheetContent(
+                model = miniCpmM,
+                settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+                engineState = EngineState(),
+                reloadPending = false,
+                onSetOverride = {},
+                onReload = {},
+                isActive = false,
+                queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+              )
+            }
+          }
+        }
+      }
+      val titleBounds = rule.onNodeWithText("Context length").fetchSemanticsNode().boundsInRoot
+      val lineBounds = rule.onNodeWithContentDescription("minicpm5-15b-a2.5b, size medium")
+        .fetchSemanticsNode().boundsInRoot
+      assertTrue(
+        "Expected ModelLine top (${lineBounds.top}) below title bottom (${titleBounds.bottom})",
+        lineBounds.top >= titleBounds.bottom,
+      )
     }
   }
 }

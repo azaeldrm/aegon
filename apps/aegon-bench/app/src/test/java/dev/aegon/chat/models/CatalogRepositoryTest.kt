@@ -338,6 +338,135 @@ class CatalogRepositoryTest {
     assertEquals(listOf(ModelCatalog.LFM3_1_7B.repo), repo.state.value.presets.map { it.repo })
   }
 
+  @Test
+  fun cacheRoundTripPreservesXsTierAndFormerFileNames() = runTest {
+    val xsSlug = "AegonInfer/aegon-xs-6gb-0000"
+    val xsRepo = "AegonInfer/Qwen3.5-4B-XS-aegon"
+    val manifest = """{
+      "backends":["hexagon","vulkan"],
+      "former_file_names":["Qwen3.5-4B-S.aegon","../bad.aegon","Qwen3.5-4B-old.aegon"],
+      "files":[
+        {"path":"Qwen3.5-4B-XS.aegon","kind":"model","profile":"fitq","bytes":2170000000,"sha256":"${sha('e')}"}
+      ]
+    }"""
+    val client = HuggingFaceCatalogClient(
+      object : CatalogHttpClient {
+        override fun getText(url: String): CatalogHttpResponse = when (url) {
+          HuggingFaceCatalogClient.COLLECTIONS_URL -> CatalogHttpResponse(
+            200,
+            """[{"slug":"$xsSlug","title":"Aegon XS — 6 GB Phones"}]""",
+          )
+          "https://huggingface.co/api/collections/$xsSlug" -> CatalogHttpResponse(
+            200,
+            collectionItems(xsSlug, listOf(xsRepo)),
+          )
+          "https://huggingface.co/$xsRepo/resolve/main/manifest.json" -> CatalogHttpResponse(200, manifest)
+          else -> CatalogHttpResponse(404, "not found")
+        }
+      },
+    )
+
+    val file = cacheFile()
+    val repo = CatalogRepository(
+      cacheFile = file,
+      client = client,
+      clock = { 300_000L },
+      ioDispatcher = Dispatchers.Unconfined,
+    )
+    assertTrue(repo.refresh(force = true))
+
+    val reloaded = CatalogRepository(
+      cacheFile = file,
+      ioDispatcher = Dispatchers.Unconfined,
+    )
+    assertTrue(reloaded.loadCache())
+    val xs = reloaded.state.value.presets.single()
+    assertEquals(ModelTier.XS, xs.tier)
+    assertEquals(listOf("Qwen3.5-4B-S.aegon", "Qwen3.5-4B-old.aegon"), xs.formerFileNames)
+  }
+
+  @Test
+  fun loadCacheMergesFormerFileNamesForBuiltInRepoAndHandlesLegacyOrUnsafeCacheEntries() {
+    val file = cacheFile()
+    val gemma = ModelCatalog.GEMMA_4_E2B
+    file.writeText(
+      """{
+        "schema":1,
+        "syncedAtMs":400000,
+        "models":[
+          {
+            "id":"${gemma.id}",
+            "displayName":"${gemma.displayName}",
+            "family":"gemma4",
+            "quant":"${gemma.quant}",
+            "fileName":"${gemma.fileName}",
+            "url":"${gemma.url}",
+            "sizeBytes":${gemma.sizeBytes},
+            "sha256":"${gemma.sha256}",
+            "hasEmbeddedVision":true,
+            "vulkanOnly":false,
+            "minFreeRamBytes":null,
+            "kvBytesPerToken":${gemma.kvBytesPerToken},
+            "tier":"M",
+            "minRamGb":${gemma.minRamGb},
+            "isMoE":false,
+            "supportsLoops":false,
+            "repo":"${gemma.repo}",
+            "activeRamBytes":null,
+            "isSupportedFamily":true,
+            "formerFileNames":["Gemma-4-E2B-S.aegon","../evil.aegon","bad?.aegon","not-a-model.txt","Gemma-4-E2B-S.aegon"],
+            "drafter":null
+          }
+        ]
+      }""",
+    )
+    val repoWithFormer = CatalogRepository(
+      cacheFile = file,
+      builtInPresets = listOf(gemma),
+      ioDispatcher = Dispatchers.Unconfined,
+    )
+    assertTrue(repoWithFormer.loadCache())
+    assertEquals(listOf("Gemma-4-E2B-S.aegon"), repoWithFormer.state.value.presets.single().formerFileNames)
+
+    file.writeText(
+      """{
+        "schema":1,
+        "syncedAtMs":500000,
+        "models":[
+          {
+            "id":"${gemma.id}",
+            "displayName":"${gemma.displayName}",
+            "family":"gemma4",
+            "quant":"${gemma.quant}",
+            "fileName":"${gemma.fileName}",
+            "url":"${gemma.url}",
+            "sizeBytes":${gemma.sizeBytes},
+            "sha256":"${gemma.sha256}",
+            "hasEmbeddedVision":true,
+            "vulkanOnly":false,
+            "minFreeRamBytes":null,
+            "kvBytesPerToken":${gemma.kvBytesPerToken},
+            "tier":"M",
+            "minRamGb":${gemma.minRamGb},
+            "isMoE":false,
+            "supportsLoops":false,
+            "repo":"${gemma.repo}",
+            "activeRamBytes":null,
+            "isSupportedFamily":true,
+            "drafter":null
+          }
+        ]
+      }""",
+    )
+    val repoLegacy = CatalogRepository(
+      cacheFile = file,
+      builtInPresets = listOf(gemma),
+      ioDispatcher = Dispatchers.Unconfined,
+    )
+    assertTrue(repoLegacy.loadCache())
+    assertEquals(emptyList<String>(), repoLegacy.state.value.presets.single().formerFileNames)
+  }
+
   companion object {
     private const val S_SLUG = "AegonInfer/aegon-s-6-8-gb-0001"
     private const val M_SLUG = "AegonInfer/aegon-m-12-gb-0002"

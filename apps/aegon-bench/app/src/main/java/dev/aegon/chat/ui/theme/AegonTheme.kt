@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import dev.aegon.chat.R
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.models.ModelTier
 
 @Immutable
 data class AegonColors(
@@ -195,10 +196,14 @@ object AegonType {
   val monoTag = mono(10.5f, 14f)
   val pill = mono(11f, 14f, FontWeight.Medium, 0.06.em)
   val badge = mono(10f, 12f, FontWeight.Medium)
+  val badgePair = mono(12f, 17f, FontWeight.Medium)
   val label = mono(10f, 14f, FontWeight.Medium, 0.12.em)
   val backend = mono(13f, 17f, FontWeight.Medium, 0.04.em)
   val code = mono(12.5f, 19f)
 }
+
+val ModelTier.badgeStyle: TextStyle
+  get() = if (code.length > 1) AegonType.badgePair else AegonType.backend
 
 private val MaterialType = Typography(
   headlineSmall = AegonType.heading,

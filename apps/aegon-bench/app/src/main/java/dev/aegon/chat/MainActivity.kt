@@ -32,7 +32,7 @@ import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.ModelCatalog
-import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.server.EngineOwner
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.AppShell
@@ -434,8 +434,9 @@ class MainActivity : ComponentActivity() {
           AegonSheet(onDismiss = { showBackends = false }) {
             BackendSheetContent(
               selected = settings.backend,
-              modelLabel = modelState.activeModel?.shortLabel,
+              modelLabel = modelState.activeModel?.lineName,
               vulkanOnly = modelState.activeModel?.vulkanOnly == true,
+              modelTier = modelState.activeModel?.tier,
               onSelect = {
                 chatApp.updateBackend(it)
                 showBackends = false
@@ -454,6 +455,7 @@ class MainActivity : ComponentActivity() {
               reloadPending = reloadPendingPath == sheetModel.file.absolutePath,
               onSetOverride = { choice -> chatApp.updateModelContextSize(sheetModel.id, choice) },
               onReload = { chatApp.requestContextReload(sheetModel.file.absolutePath) },
+              isActive = sheetModel.id == modelState.activeModel?.id,
             )
           }
         }

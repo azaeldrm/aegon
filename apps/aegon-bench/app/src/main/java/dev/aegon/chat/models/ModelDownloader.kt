@@ -442,7 +442,7 @@ class ModelDownloader(
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ) {
     clearPartialDownload(fileName)
-    val preset = ModelCatalog.byFileName(fileName, catalog) ?: return
+    val preset = ModelCatalog.byFileName(fileName, catalog, includeFormerFileNames = false) ?: return
     preset.drafter?.let { drafter ->
       DrafterStorage.deleteStagingIfUnshared(
         modelsDir = modelsDir,

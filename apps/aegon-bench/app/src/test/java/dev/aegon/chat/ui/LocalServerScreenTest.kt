@@ -26,11 +26,14 @@ import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.ModelManagerUiState
+import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ContextLimit
 import dev.aegon.chat.engine.EngineState
+import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.MiniJson
 import dev.aegon.chat.models.MiniJsonValue
+import dev.aegon.chat.models.ModelTier
 import dev.aegon.chat.server.AddressKind
 import dev.aegon.chat.server.LocalServerState
 import dev.aegon.chat.server.ReachableAddress
@@ -582,6 +585,92 @@ class LocalServerScreenTest {
       rule.onNodeWithContentDescription("Copy pi config").performScrollTo().performClick()
       val piText = clipboard.primaryClip!!.getItemAt(0).text.toString()
       assertTrue(piText.contains("\"contextWindow\": 8192"))
+    }
+  }
+
+  @Test
+  fun loadedNowAndNextRequestModelLineStatesAcrossAllLooks() {
+    val gemmaXs = InstalledModel(
+      id = "Gemma-4-E2B-XS.aegon",
+      file = java.io.File("/data/models/Gemma-4-E2B-XS.aegon"),
+      allFiles = listOf(java.io.File("/data/models/Gemma-4-E2B-XS.aegon")),
+      sizeBytes = 2_495_844_736L,
+      familyLabel = "Gemma 4 E2B",
+      quantTag = "fitq",
+      templateFamily = ChatTemplateFamily.GEMMA4,
+      tier = ModelTier.XS,
+    )
+    val tieredModels = SampleData.noModels.copy(
+      installed = listOf(gemmaXs),
+      activeModel = gemmaXs,
+    )
+    val loadedInstalled = EngineState(
+      loadedModelPath = gemmaXs.file.absolutePath,
+      requestedBackend = Backend.AUTO,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 4096,
+    )
+    val loadedUninstalled = EngineState(
+      loadedModelPath = "/data/models/Qwen3.5-4B-XS.aegon",
+      requestedBackend = Backend.AUTO,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 4096,
+    )
+
+    harness.each("local-server-loaded-xs", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        models = tieredModels,
+        engineState = loadedInstalled,
+      )
+    }
+    harness.each("local-server-loaded-uninstalled-xs", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        models = tieredModels,
+        engineState = loadedUninstalled,
+      )
+    }
+    harness.each("local-server-next-xs", Look.ALL) {
+      ServerScreen(
+        serverState = LocalServerState.Stopped,
+        models = tieredModels,
+        engineState = EngineState(),
+      )
+    }
+    harness.assertClean()
+
+    harness.interact({
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        models = tieredModels,
+        engineState = loadedInstalled,
+      )
+    }) {
+      rule.onNodeWithText("Loaded now").performScrollTo().assertIsDisplayed()
+      rule.onNodeWithContentDescription("gemma-4-e2b, size extra small, active").performScrollTo().assertIsDisplayed()
+    }
+
+    harness.interact({
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        models = tieredModels,
+        engineState = loadedUninstalled,
+      )
+    }) {
+      rule.onNodeWithText("Loaded now").performScrollTo().assertIsDisplayed()
+      rule.onNodeWithContentDescription("qwen3.5-4b, size extra small, active").performScrollTo().assertIsDisplayed()
+    }
+
+    harness.interact({
+      ServerScreen(
+        serverState = LocalServerState.Stopped,
+        models = tieredModels,
+        engineState = EngineState(),
+      )
+    }) {
+      rule.onNodeWithText("Next request").performScrollTo().assertIsDisplayed()
+      rule.onNodeWithContentDescription("gemma-4-e2b, size extra small").performScrollTo().assertIsDisplayed()
     }
   }
 }

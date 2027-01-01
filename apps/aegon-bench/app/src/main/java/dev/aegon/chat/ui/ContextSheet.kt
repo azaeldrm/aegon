@@ -28,11 +28,13 @@ import dev.aegon.chat.engine.ModelContextLimitInfo
 import dev.aegon.chat.engine.queryModelContextLimit
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
-import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.contextLabel
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonSwitchRow
+import dev.aegon.chat.ui.components.ModelLine
+import dev.aegon.chat.ui.components.ModelLineSize
 import dev.aegon.chat.ui.components.SegmentedChoice
 import dev.aegon.chat.ui.components.SheetBody
 import dev.aegon.chat.ui.components.StateText
@@ -60,6 +62,7 @@ fun ContextSheetContent(
   reloadPending: Boolean,
   onSetOverride: (Int?) -> Unit,
   onReload: () -> Unit,
+  isActive: Boolean = false,
   queryLimit: suspend (InstalledModel, Backend) -> ModelContextLimitInfo = { m, b ->
     withContext(Dispatchers.IO) { queryModelContextLimit(m.file.absolutePath, b) }
   },
@@ -101,7 +104,18 @@ fun ContextSheetContent(
   val effectiveLimit = limitInfo?.limit?.takeIf { it > 0 }
   val limitBackend = limitInfo?.backend ?: targetBackend
 
-  SheetBody(title = "Context length", subtitle = model.shortLabel) {
+  SheetBody(
+    title = "Context length",
+    subtitle = null,
+    subtitleContent = {
+      ModelLine(
+        name = model.lineName,
+        tier = model.tier,
+        active = isActive,
+        size = ModelLineSize.META,
+      )
+    },
+  ) {
     if (showMemoryBlock) {
       val isFixed = choice != AppSettings.CONTEXT_MAX
       Column(
