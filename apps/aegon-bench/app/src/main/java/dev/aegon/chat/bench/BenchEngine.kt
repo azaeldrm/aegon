@@ -2,11 +2,14 @@ package dev.aegon.chat.bench
 
 import android.content.Context
 import android.util.Log
+import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonNative
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DraftModelAttachment
 import dev.aegon.chat.engine.DspAssets
+import dev.aegon.chat.models.ModelCatalog
+import dev.aegon.chat.models.ModelPreset
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -47,29 +50,31 @@ class NativeBenchEngine(context: Context) : BenchEngine {
     if (!modelFile.isFile) throw FileNotFoundException("Model file not found")
     val backend = processor.backend
     val dspDir = if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appContext) else null
-    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile, backend) != null
+    val catalog: List<ModelPreset> = runCatching {
+      (appContext as? AegonChatApp)?.catalogRepository?.state?.value?.presets
+    }.getOrNull() ?: ModelCatalog.presets
+    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile, backend, catalog) != null
     val vkCachePath = AegonEngine.vkCachePath(appContext)
 
     var engine = 0L
-    var model = 0L
     var session = 0L
     try {
       if (isStopped()) return false
       trace.onStart(System.nanoTime())
-      engine = AegonNative.nativeCreateEngine(
-        backend = backend.nativeCode,
+      engine = AegonNative.nativeLoad(
+        modelPath = modelPath,
+        route = backend.nativeCode,
         numThreads = 0,
         dspLibDir = dspDir?.absolutePath,
         vkCachePath = vkCachePath,
         maxContextLen = BenchPlan.CONTEXT_TOKENS,
         speculativeMode = AegonEngine.speculativeMode(hasDraftModel),
       )
-      model = AegonNative.nativeLoadModel(engine, modelPath)
       val opened = openBenchSession(
         hasDraftModel = hasDraftModel,
         create = { speculative ->
           AegonNative.nativeCreateSession(
-            modelPtr = model,
+            enginePtr = engine,
             maxContextLen = BenchPlan.CONTEXT_TOKENS,
             temperature = 0f,
             topP = 1f,
@@ -78,14 +83,22 @@ class NativeBenchEngine(context: Context) : BenchEngine {
             speculativeMode = AegonEngine.speculativeMode(speculative),
           )
         },
-        attach = { DraftModelAttachment.attachIfAvailable(it, modelFile, speculative = true, backend = backend) },
+        attach = {
+          DraftModelAttachment.attachIfAvailable(
+            sessionPtr = it,
+            modelFile = modelFile,
+            speculative = true,
+            backend = backend,
+            catalog = catalog,
+          )
+        },
         destroy = AegonNative::nativeDestroySession,
       )
       session = opened.handle
       trace.onLoaded(System.nanoTime())
       if (isStopped()) return false
 
-      val prompt = BenchPrompt.tokens { AegonNative.nativeTokenize(model, it.toByteArray(), true) }
+      val prompt = BenchPrompt.tokens { AegonNative.nativeTokenize(engine, it.toByteArray(), true) }
       trace.onPromptStart(System.nanoTime())
       AegonNative.nativePrefill(session, prompt)
       trace.onToken(System.nanoTime())
@@ -109,8 +122,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
       return true
     } finally {
       if (session != 0L) runCatching { AegonNative.nativeDestroySession(session) }
-      if (model != 0L) runCatching { AegonNative.nativeFreeModel(model) }
-      if (engine != 0L) runCatching { AegonNative.nativeDestroyEngine(engine) }
+      if (engine != 0L) runCatching { AegonNative.nativeUnload(engine) }
     }
   }
 

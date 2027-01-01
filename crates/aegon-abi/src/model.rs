@@ -61,19 +61,38 @@ impl ModelInner {
             ModelInner::Dory2Vulkan(m) => &m.tokenizer,
         }
     }
+
+    pub(super) fn vtcm_bytes(&self) -> u64 {
+        match self {
+            ModelInner::Gemma4Hexagon(m) => m.vtcm_bytes,
+            ModelInner::Qwen35Hexagon(m) => m.vtcm_bytes,
+            ModelInner::Qwen4MoeHexagon(m) => m.vtcm_bytes,
+            ModelInner::Dory2Hexagon(m) => m.vtcm_bytes(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn max_loops(&self) -> u32 {
+        match self {
+            ModelInner::Dory2Cpu(m) => m.cfg.max_loops as u32,
+            ModelInner::Dory2Hexagon(m) => m.cfg.max_loops as u32,
+            ModelInner::Dory2Vulkan(m) => m.cfg.max_loops as u32,
+            _ => 1,
+        }
+    }
+
+    pub(super) fn force_yield_dsp(&self) {
+        match self {
+            ModelInner::Gemma4Hexagon(m) => m.force_yield_dsp(),
+            ModelInner::Qwen35Hexagon(m) => m.force_yield_dsp(),
+            ModelInner::Qwen4MoeHexagon(m) => m.force_yield_dsp(),
+            ModelInner::Dory2Hexagon(m) => m.force_yield_dsp(),
+            _ => {}
+        }
+    }
 }
 
-pub struct AegonModel {
-    pub(super) inner: ModelInner,
-    pub(super) model_path: PathBuf,
-    pub(super) vision: Option<Arc<VisionRuntime>>,
-    pub(super) num_threads: usize,
-    pub(super) active_backend: AegonBackend,
-    pub(super) loaded_max_ctx: Option<usize>,
-    pub(super) speculative_enabled: bool,
-}
-
-fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usize> {
+pub(super) fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usize> {
     fn from_config_bytes(bytes: &[u8]) -> Option<usize> {
         let root = aegon_core::json::parse_json(bytes).ok()?;
         let tc = root.get("text_config").unwrap_or(&root);
@@ -116,337 +135,167 @@ fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usi
     }
 }
 
+pub(super) fn estimate_model_memory_bytes(path: &Path) -> i64 {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() {
+            return meta.len().min(i64::MAX as u64) as i64;
+        }
+        if meta.is_dir()
+            && let Ok(rd) = std::fs::read_dir(path)
+        {
+            let mut total = 0u64;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "safetensors")
+                    && let Ok(m) = entry.metadata()
+                {
+                    total = total.saturating_add(m.len());
+                }
+            }
+            return total.min(i64::MAX as u64) as i64;
+        }
+    }
+    0
+}
+
+pub(super) fn model_id_from_path(path: &Path) -> String {
+    path.file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "model".to_string())
+}
+
+pub(super) fn arch_family_name(arch: ModelArch) -> &'static str {
+    match arch {
+        ModelArch::Gemma4 => "gemma4",
+        ModelArch::Qwen35 => "qwen35",
+        ModelArch::GqaDense => "gqa_dense",
+        ModelArch::Qwen4Moe => "qwen4",
+        ModelArch::Dory2 => "dory2",
+    }
+}
+
+pub(super) fn is_moe_weights(weights: &WeightSource) -> bool {
+    match weights.arch() {
+        ModelArch::Qwen4Moe => true,
+        ModelArch::Qwen35 | ModelArch::GqaDense => weights
+            .load_qwen35_config()
+            .ok()
+            .and_then(|c| c.moe.map(|m| m.first_moe_layer < c.num_hidden_layers))
+            .unwrap_or(false),
+        ModelArch::Gemma4 | ModelArch::Dory2 => false,
+    }
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_model_load(
-    engine: *mut AegonEngine,
-    aegon_path: *const c_char,
-    out_model: *mut *mut AegonModel,
-) -> AegonStatus {
-    ffi_status_guard("aegon_model_load", AegonStatus::ErrBackend, || {
-        let top_k = unsafe { engine.as_ref() }.map_or(0, |e| e.moe_top_k.load(Ordering::Relaxed));
-        with_moe_top_k((top_k > 0).then_some(top_k as usize), || unsafe {
-            aegon_model_load_inner(engine, aegon_path, out_model)
-        })
+pub unsafe extern "C" fn aegon_verify_model(model: *const c_char) -> AegonStatus {
+    ffi_status_guard("aegon_verify_model", AegonStatus::ErrInternal, || {
+        if model.is_null() {
+            set_last_error("null model path passed to aegon_verify_model");
+            return AegonStatus::ErrInvalidUse;
+        }
+        // SAFETY: `model` is non-null NUL-terminated C string per caller contract.
+        let path_str = unsafe { CStr::from_ptr(model) }.to_string_lossy();
+        if path_str.is_empty() {
+            set_last_error("empty model path passed to aegon_verify_model");
+            return AegonStatus::ErrModelInvalid;
+        }
+        let path = Path::new(path_str.as_ref());
+        let weights = match WeightSource::open(path) {
+            Ok(w) => w,
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrModelInvalid;
+            }
+        };
+        let cfg_res: Result<(), String> = match weights.arch() {
+            ModelArch::Gemma4 => weights.load_gemma4_config().map(|_| ()),
+            ModelArch::Qwen35 | ModelArch::GqaDense => weights.load_qwen35_config().map(|_| ()),
+            ModelArch::Qwen4Moe => weights.load_qwen4_moe_config().map(|_| ()),
+            ModelArch::Dory2 => weights.load_dory2_config().map(|_| ()),
+        };
+        if let Err(e) = cfg_res {
+            set_last_error(e);
+            return AegonStatus::ErrModelInvalid;
+        }
+        if let Err(e) = VisionWeights::from_model(&weights) {
+            set_last_error(e);
+            return AegonStatus::ErrModelInvalid;
+        }
+        AegonStatus::Ok
     })
 }
 
-unsafe fn aegon_model_load_inner(
-    engine: *mut AegonEngine,
-    aegon_path: *const c_char,
-    out_model: *mut *mut AegonModel,
-) -> AegonStatus {
-    if engine.is_null() || aegon_path.is_null() || out_model.is_null() {
-        set_last_error("null argument to aegon_model_load");
-        return AegonStatus::ErrInvalidArg;
-    }
-    let eng = unsafe { &*engine };
-    let path_str = unsafe { CStr::from_ptr(aegon_path) }.to_string_lossy();
-    let weights = match WeightSource::open(Path::new(path_str.as_ref())) {
-        Ok(w) => w,
-        Err(e) => {
-            set_last_error(e);
-            return AegonStatus::ErrIo;
-        }
-    };
-
-    let vision_weights = match VisionWeights::from_model(&weights) {
-        Ok(v) => v,
-        Err(e) => {
-            set_last_error(e);
-            return AegonStatus::ErrFormat;
-        }
-    };
-    let arch = weights.arch();
-    if matches!(arch, ModelArch::Qwen35 | ModelArch::GqaDense) {
-        let top_k = |c: Result<Qwen35Config, String>| c.map(|c| c.moe.map(|m| m.top_k));
-        match (top_k(weights.load_qwen35_runtime_config()), top_k(weights.load_qwen35_config())) {
-            (Ok(Some(run)), Ok(Some(trained))) if run != trained => {
-                eprintln!("[aegon] experts per token: {run} (model trained with {trained})");
-            }
-            (Err(e), Ok(_)) => { set_last_error(e); return AegonStatus::ErrInvalidArg; }
-            _ => {}
-        }
-    }
-    let vk_max_ctx = eng.max_context_len;
-    let vk_cache = eng.vk_cache_path.as_deref();
-    let (inner, active_backend, loaded_max_ctx) = match arch {
-        ModelArch::Gemma4 => match eng.backend {
-            AegonBackend::Hexagon => {
-                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                    Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                }
-            }
-            AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights, vk_max_ctx)) {
-                Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-            },
-            AegonBackend::Auto => {
-                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
-                    Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
-                        .map(|m| (m, hex_ctx))
-                });
-                match hex_res {
-                    Ok((m, hex_ctx)) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
-                    Err(hex_err) => match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights.clone(), vk_max_ctx)) {
-                        Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                        Err(vk_err) => match Gemma4CpuModel::load(weights) {
-                            Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                            Err(cpu_err) => {
-                                set_last_error(format!(
-                                    "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
-                                ));
-                                return AegonStatus::ErrFormat;
-                            }
-                        },
-                    },
-                }
-            }
-            AegonBackend::Cpu => match Gemma4CpuModel::load(weights) {
-                Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-            },
-        },
-        ModelArch::Qwen35 | ModelArch::GqaDense => match eng.backend {
-            AegonBackend::Hexagon => {
-                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                    Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                }
-            }
-            AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights, vk_max_ctx)) {
-                Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-            },
-            AegonBackend::Auto => {
-                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
-                    Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
-                        .map(|m| (m, hex_ctx))
-                });
-                match hex_res {
-                    Ok((m, hex_ctx)) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
-                    Err(hex_err) => match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights.clone(), vk_max_ctx)) {
-                        Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                        Err(vk_err) => match Qwen35CpuModel::load(weights) {
-                            Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                            Err(cpu_err) => {
-                                set_last_error(format!(
-                                    "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
-                                ));
-                                return AegonStatus::ErrFormat;
-                            }
-                        },
-                    },
-                }
-            }
-            AegonBackend::Cpu => match Qwen35CpuModel::load(weights) {
-                Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-            },
-        },
-        ModelArch::Qwen4Moe => match eng.backend {
-            AegonBackend::Hexagon => {
-                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                    Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                }
-            }
-            AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights, vk_max_ctx)) {
-                Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-            },
-            AegonBackend::Auto => {
-                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
-                    Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
-                        .map(|m| (m, hex_ctx))
-                });
-                match hex_res {
-                    Ok((m, hex_ctx)) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
-                    Err(hex_err) => match with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx)) {
-                        Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                        Err(vk_err) => match Qwen4MoeCpuModel::load(weights) {
-                            Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu, None),
-                            Err(cpu_err) => {
-                                set_last_error(format!(
-                                    "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
-                                ));
-                                return AegonStatus::ErrFormat;
-                            }
-                        },
-                    },
-                }
-            }
-            AegonBackend::Cpu => match Qwen4MoeCpuModel::load(weights) {
-                Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu, None),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-            },
-        },
-        ModelArch::Dory2 => match eng.backend {
-            AegonBackend::Hexagon => {
-                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
-                    Ok(c) => c,
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                };
-                match Dory2HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                    Ok(m) => (ModelInner::Dory2Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                }
-            }
-            AegonBackend::Vulkan => {
-                if aegon_vulkan::vk_device_shares_system_ram() {
-                    let planned = match aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx) {
-                        Ok(b) => b,
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                    };
-                    if let Err(e) = aegon_core::mem_guard::check_pinned_memory(planned, None) {
-                        set_last_error(e);
-                        return AegonStatus::ErrBackend;
-                    }
-                }
-                match with_vk_cache_path(vk_cache, || Dory2VulkanModel::load(weights, vk_max_ctx)) {
-                    Ok(m) => (ModelInner::Dory2Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-                }
-            }
-            AegonBackend::Auto => {
-                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
-                    Dory2HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
-                        .map(|m| (m, hex_ctx))
-                });
-                match hex_res {
-                    Ok((m, hex_ctx)) => (ModelInner::Dory2Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
-                    Err(hex_err) => {
-                        let vk_res = (|| -> Result<Dory2VulkanModel, String> {
-                            if aegon_vulkan::vk_device_shares_system_ram() {
-                                let planned = aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx)?;
-                                aegon_core::mem_guard::check_pinned_memory(planned, None)?;
-                            }
-                            with_vk_cache_path(vk_cache, || Dory2VulkanModel::load(weights.clone(), vk_max_ctx))
-                        })();
-                        match vk_res {
-                            Ok(m) => (ModelInner::Dory2Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
-                            Err(vk_err) => match Dory2CpuModel::load(weights) {
-                                Ok(m) => (ModelInner::Dory2Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                                Err(cpu_err) => {
-                                    set_last_error(format!(
-                                        "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
-                                    ));
-                                    return AegonStatus::ErrFormat;
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            AegonBackend::Cpu => match Dory2CpuModel::load(weights) {
-                Ok(m) => (ModelInner::Dory2Cpu(Arc::new(m)), AegonBackend::Cpu, None),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-            },
-        },
-    };
-
-    let vision = if inner.supports_vision() {
-        vision_weights.map(|w| {
-            Arc::new(VisionRuntime::new(
-                w,
-                inner.vision_device(),
-                eng.num_threads,
-                eng.vk_cache_path.clone(),
-            ))
-        })
-    } else {
-        None
-    };
-    let model = Box::new(AegonModel {
-        inner,
-        model_path: PathBuf::from(path_str.as_ref()),
-        vision,
-        num_threads: eng.num_threads,
-        active_backend,
-        loaded_max_ctx,
-        speculative_enabled: eng.speculative_enabled,
-    });
-    unsafe { *out_model = Box::into_raw(model) };
-    AegonStatus::Ok
-}
-
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_model_free(model: *mut AegonModel) {
-    ffi_void_guard("aegon_model_free", || {
-        if !model.is_null() {
-            unsafe { drop(Box::from_raw(model)) };
-        }
-    });
+pub unsafe extern "C" fn aegon_model_has_vision(engine: *const AegonEngine) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `engine` is null-checked before dereferencing.
+        (!engine.is_null() && unsafe { &*engine }.vision.is_some()) as i32
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_model_max_context(
-    engine: *const AegonEngine,
+    route: c_int,
     model_path: *const c_char,
     out_max_context: *mut u32,
 ) -> AegonStatus {
-    ffi_status_guard("aegon_model_max_context", AegonStatus::ErrBackend, || {
-        unsafe { aegon_model_max_context_inner(engine, model_path, out_max_context) }
+    ffi_status_guard("aegon_model_max_context", AegonStatus::ErrInternal, || {
+        // SAFETY: pointers are validated inside `aegon_model_max_context_inner`.
+        unsafe { aegon_model_max_context_inner(route, model_path, out_max_context) }
     })
 }
 
 unsafe fn aegon_model_max_context_inner(
-    engine: *const AegonEngine,
+    route: c_int,
     model_path: *const c_char,
     out_max_context: *mut u32,
 ) -> AegonStatus {
     if !out_max_context.is_null() {
+        // SAFETY: `out_max_context` is non-null.
         unsafe { *out_max_context = 0 };
     }
-    if engine.is_null() || model_path.is_null() || out_max_context.is_null() {
+    if model_path.is_null() || out_max_context.is_null() {
         set_last_error("null argument to aegon_model_max_context");
-        return AegonStatus::ErrInvalidArg;
+        return AegonStatus::ErrInvalidUse;
     }
-    let eng = unsafe { &*engine };
+    let Ok(route) = AegonRoute::try_from(route) else {
+        set_last_error(format!("invalid route enum value: {route}"));
+        return AegonStatus::ErrInvalidUse;
+    };
+    // SAFETY: `model_path` is non-null NUL-terminated string.
     let path_str = unsafe { CStr::from_ptr(model_path) }.to_string_lossy();
     let path = Path::new(path_str.as_ref());
     let weights = match WeightSource::open(path) {
         Ok(w) => w,
         Err(e) => {
             set_last_error(e);
-            return AegonStatus::ErrIo;
+            return AegonStatus::ErrModelInvalid;
         }
     };
 
-    match eng.backend {
-        AegonBackend::Hexagon => {
-            match hexagon_model_limit_and_moe(&weights) {
-                Ok((limit, _)) if limit > 0 => {
-                    unsafe { *out_max_context = limit.min(u32::MAX as usize) as u32 };
-                    AegonStatus::Ok
-                }
-                Ok((0, _)) => {
-                    set_last_error("model does not fit on Hexagon (largest usable context: 0)");
-                    unsafe { *out_max_context = 0 };
-                    AegonStatus::ErrBackend
-                }
-                Ok(_) => unreachable!(),
-                Err(e) => {
-                    set_last_error(e);
-                    unsafe { *out_max_context = 0 };
-                    AegonStatus::ErrBackend
-                }
+    match route {
+        AegonRoute::Npu => match hexagon_model_limit_and_moe(&weights) {
+            Ok((limit, _)) if limit > 0 => {
+                // SAFETY: `out_max_context` is non-null.
+                unsafe { *out_max_context = limit.min(u32::MAX as usize) as u32 };
+                AegonStatus::Ok
             }
-        }
-        AegonBackend::Vulkan | AegonBackend::Cpu | AegonBackend::Auto => {
+            Ok((0, _)) => {
+                set_last_error("model does not fit on Hexagon (largest usable context: 0)");
+                AegonStatus::ErrHardwareFailed
+            }
+            Ok(_) => unreachable!(),
+            Err(e) => {
+                set_last_error(e);
+                AegonStatus::ErrHardwareFailed
+            }
+        },
+        AegonRoute::Gpu | AegonRoute::Cpu | AegonRoute::Auto => {
             let declared = declared_model_max_context(&weights, path).unwrap_or(0);
+            // SAFETY: `out_max_context` is non-null.
             unsafe { *out_max_context = declared.min(u32::MAX as usize) as u32 };
             AegonStatus::Ok
         }
@@ -455,7 +304,7 @@ unsafe fn aegon_model_max_context_inner(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_tokenize(
-    model: *const AegonModel,
+    engine: *const AegonEngine,
     text: *const c_char,
     text_len: usize,
     add_bos: i32,
@@ -463,25 +312,29 @@ pub unsafe extern "C" fn aegon_tokenize(
     max_tokens: usize,
     out_count: *mut usize,
 ) -> AegonStatus {
-    ffi_status_guard("aegon_tokenize", AegonStatus::ErrBackend, || {
-        if model.is_null()
+    ffi_status_guard("aegon_tokenize", AegonStatus::ErrInternal, || {
+        if engine.is_null()
             || text.is_null()
             || out_count.is_null()
             || !valid_slice_len::<u8>(text_len)
             || (!out_tokens.is_null() && !valid_slice_len::<i32>(max_tokens))
         {
             set_last_error("invalid argument to aegon_tokenize");
-            return AegonStatus::ErrInvalidArg;
+            return AegonStatus::ErrInvalidUse;
         }
-        let m = unsafe { &*model };
+        // SAFETY: `engine`, `text`, and `out_count` were null- and length-checked above.
+        let eng = unsafe { &*engine };
+        // SAFETY: `text` has `text_len` readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), text_len) };
         let s = String::from_utf8_lossy(bytes);
-        let ids = m.inner.tokenizer().encode(&s, add_bos != 0);
+        let ids = eng.model.tokenizer().encode(&s, add_bos != 0);
+        // SAFETY: `out_count` is non-null.
         unsafe { *out_count = ids.len() };
         if !out_tokens.is_null() {
             let copy = ids.len().min(max_tokens);
-            for i in 0..copy {
-                unsafe { *out_tokens.add(i) = ids[i] as i32 };
+            for (i, &id) in ids.iter().take(copy).enumerate() {
+                // SAFETY: `i < copy <= max_tokens` within caller buffer.
+                unsafe { *out_tokens.add(i) = id as i32 };
             }
         }
         AegonStatus::Ok

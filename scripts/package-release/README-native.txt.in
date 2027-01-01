@@ -55,8 +55,8 @@ Hexagon DSP Skeletons (dsp/libaegon_dsp_skel.so, dsp/libaegon_dsp_skel_v68.so)
   - Bundle both in APK assets (assets/dsp/) and extract them at runtime to a
     readable app directory (such as context.filesDir/dsp), or push them via adb
     to a readable directory on the device for CLI binaries.
-  - Pass that directory path in aegon_engine_opts_t.dsp_lib_dir when calling
-    aegon_engine_create().
+  - Pass that directory path in aegon_options.dsp_lib_dir when calling
+    aegon_load().
 
 Device FastRPC Runtime (libcdsprpc.so) — Never Bundled
 ------------------------------------------------------
@@ -68,4 +68,4 @@ Device FastRPC Runtime (libcdsprpc.so) — Never Bundled
       * android:extractNativeLibs="true" on <application>
       * <uses-native-library android:name="libcdsprpc.so" android:required="false" />
     On devices without libcdsprpc.so, Aegon automatically falls back to Vulkan
-    or CPU backends when AEGON_BACKEND_AUTO is selected.
+    or CPU backends when AEGON_ROUTE_AUTO is selected.

@@ -14,8 +14,9 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
-private data class RecordedEngineCreate(
-  val backend: Int,
+private data class RecordedLoad(
+  val modelPath: String,
+  val route: Int,
   val numThreads: Int,
   val dspLibDir: String?,
   val vkCachePath: String?,
@@ -45,14 +46,14 @@ private class FakeNativeBridge(
   var modelMaxContextLimit: Int = 0,
   var modelMaxContextThrow: Throwable? = null,
   var sessionMaxContextOverride: Int? = null,
-  var resolvedBackendCode: Int = AegonNative.BACKEND_CPU,
+  var resolvedBackendCode: Int = AegonNative.ROUTE_CPU,
   var defaultLoops: Int = 1,
   var maxLoops: Int = 1,
 ) : AegonNativeBridge {
   private val nextSessionId = AtomicLong(100L)
   private val sessionContexts = java.util.concurrent.ConcurrentHashMap<Long, Int>()
   private val sessionLoops = java.util.concurrent.ConcurrentHashMap<Long, Int>()
-  val engineCreates = CopyOnWriteArrayList<RecordedEngineCreate>()
+  val loadCalls = CopyOnWriteArrayList<RecordedLoad>()
   val sessionCreates = CopyOnWriteArrayList<RecordedSessionCreate>()
   val createdSessions = CopyOnWriteArrayList<Long>()
   val destroyedSessions = CopyOnWriteArrayList<Long>()
@@ -63,17 +64,19 @@ private class FakeNativeBridge(
   val modelMaxContextCalls = CopyOnWriteArrayList<String>()
 
   override fun getLastError(): String = lastErrorMessage
-  override fun createEngine(
-    backend: Int,
+  override fun load(
+    modelPath: String,
+    route: Int,
     numThreads: Int,
     dspLibDir: String?,
     vkCachePath: String?,
     maxContextLen: Int,
     speculativeMode: Int,
   ): Long {
-    engineCreates.add(
-      RecordedEngineCreate(
-        backend = backend,
+    loadCalls.add(
+      RecordedLoad(
+        modelPath = modelPath,
+        route = route,
         numThreads = numThreads,
         dspLibDir = dspLibDir,
         vkCachePath = vkCachePath,
@@ -83,18 +86,16 @@ private class FakeNativeBridge(
     )
     return 1L
   }
-  override fun destroyEngine(enginePtr: Long) {}
-  override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
-  override fun freeModel(modelPtr: Long) {}
-  override fun modelHasVision(modelPtr: Long): Boolean = false
-  override fun modelMaxContext(enginePtr: Long, modelPath: String): Int {
+  override fun unload(enginePtr: Long) {}
+  override fun modelHasVision(enginePtr: Long): Boolean = false
+  override fun modelMaxContext(route: Int, modelPath: String): Int {
     modelMaxContextCalls.add(modelPath)
     modelMaxContextThrow?.let { throw it }
     return modelMaxContextLimit
   }
 
   override fun createSession(
-    modelPtr: Long,
+    enginePtr: Long,
     maxContextLen: Int,
     temperature: Float,
     topP: Float,
@@ -159,9 +160,10 @@ private class FakeNativeBridge(
   override fun sessionMaxContext(sessionPtr: Long): Int =
     sessionMaxContextOverride ?: (sessionContexts[sessionPtr] ?: 0)
 
-  override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray = intArrayOf(1, 2)
+  override fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray = intArrayOf(1, 2)
 
   override fun generate(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     maxNewTokens: Int,
@@ -173,6 +175,7 @@ private class FakeNativeBridge(
   }
 
   override fun generateMultimodal(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     imagesRgb: Array<ByteArray>,
@@ -181,9 +184,9 @@ private class FakeNativeBridge(
     maxTokensPerImage: IntArray,
     maxNewTokens: Int,
     callback: TokenCallback?,
-  ): Boolean = generate(sessionPtr, promptUtf8, maxNewTokens, callback)
+  ): Boolean = generate(enginePtr, sessionPtr, promptUtf8, maxNewTokens, callback)
 
-  override fun cancelGeneration(sessionPtr: Long) {}
+  override fun cancel(enginePtr: Long, job: Long) {}
 
   override fun getStats(sessionPtr: Long): NativeStats = NativeStats(
     activeBackend = resolvedBackendCode,
@@ -341,7 +344,7 @@ class AegonEngineDrafterTest {
     val (modelFile, _) = createModelWithDrafter(complete = true)
     val warnings = mutableListOf<String>()
     val bridge = FakeNativeBridge(
-      draftStatus = AegonNative.STATUS_ERR_FORMAT,
+      draftStatus = AegonNative.STATUS_ERR_MODEL_INVALID,
       lastErrorMessage = "incompatible drafter",
     )
     val engine = newEngine(bridge, warnings)
@@ -394,9 +397,10 @@ class AegonEngineDrafterTest {
         speculative = false,
         numThreads = 4,
       )
-      assertEquals(1, bridge.engineCreates.size)
-      val eng = bridge.engineCreates.single()
-      assertEquals(Backend.HEXAGON.nativeCode, eng.backend)
+      assertEquals(1, bridge.loadCalls.size)
+      val eng = bridge.loadCalls.single()
+      assertEquals(modelFile.absolutePath, eng.modelPath)
+      assertEquals(Backend.HEXAGON.nativeCode, eng.route)
       assertEquals(4, eng.numThreads)
       assertEquals(dspDir.absolutePath, eng.dspLibDir)
       assertEquals(File(cacheDir, AegonEngine.VK_CACHE_FILENAME).absolutePath, eng.vkCachePath)
@@ -431,15 +435,14 @@ class AegonEngineDrafterTest {
 
     val hexBridge = FakeNativeBridge(
       modelMaxContextLimit = 9472,
-      resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
+      resolvedBackendCode = AegonNative.ROUTE_NPU,
     )
     val hexEngine = newEngine(hexBridge)
     try {
       hexEngine.load(modelFile.absolutePath, Backend.HEXAGON, contextLen = 16384)
       assertEquals(listOf(modelFile.absolutePath), hexBridge.modelMaxContextCalls)
-      assertEquals(2, hexBridge.engineCreates.size)
-      assertEquals(16384, hexBridge.engineCreates[0].maxContextLen)
-      assertEquals(9472, hexBridge.engineCreates[1].maxContextLen)
+      assertEquals(1, hexBridge.loadCalls.size)
+      assertEquals(9472, hexBridge.loadCalls.single().maxContextLen)
       assertEquals(9472, hexBridge.sessionCreates.single().maxContextLen)
 
       val st = hexEngine.state.value
@@ -453,13 +456,13 @@ class AegonEngineDrafterTest {
 
     val fitBridge = FakeNativeBridge(
       modelMaxContextLimit = 65536,
-      resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
+      resolvedBackendCode = AegonNative.ROUTE_NPU,
     )
     val fitEngine = newEngine(fitBridge)
     try {
       fitEngine.load(modelFile.absolutePath, Backend.HEXAGON, contextLen = 8192)
-      assertEquals(1, fitBridge.engineCreates.size)
-      assertEquals(8192, fitBridge.engineCreates.single().maxContextLen)
+      assertEquals(1, fitBridge.loadCalls.size)
+      assertEquals(8192, fitBridge.loadCalls.single().maxContextLen)
       val st = fitEngine.state.value
       assertEquals(8192, st.contextLen)
       assertEquals(8192, st.requestedContextLen)
@@ -471,13 +474,13 @@ class AegonEngineDrafterTest {
 
     val vkBridge = FakeNativeBridge(
       modelMaxContextLimit = 9472,
-      resolvedBackendCode = AegonNative.BACKEND_VULKAN,
+      resolvedBackendCode = AegonNative.ROUTE_GPU,
     )
     val vkEngine = newEngine(vkBridge)
     try {
       vkEngine.load(modelFile.absolutePath, Backend.VULKAN, contextLen = 32768)
       assertTrue(vkBridge.modelMaxContextCalls.isEmpty())
-      assertEquals(1, vkBridge.engineCreates.size)
+      assertEquals(1, vkBridge.loadCalls.size)
       assertEquals(32768, vkEngine.state.value.contextLen)
       assertFalse(vkEngine.state.value.isContextReduced)
     } finally {
@@ -486,7 +489,7 @@ class AegonEngineDrafterTest {
 
     val autoBridge = FakeNativeBridge(
       sessionMaxContextOverride = 4096,
-      resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
+      resolvedBackendCode = AegonNative.ROUTE_NPU,
     )
     val autoEngine = newEngine(autoBridge)
     try {
@@ -515,7 +518,7 @@ class AegonEngineDrafterTest {
     DrafterStorage.writeCompleteMarker(drafterDir)
 
     val vkWarnings = mutableListOf<String>()
-    val vkBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_VULKAN)
+    val vkBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.ROUTE_GPU)
     val vkEngine = newEngine(vkBridge, vkWarnings)
     try {
       vkEngine.load(modelFile.absolutePath, Backend.VULKAN, speculative = true)
@@ -529,7 +532,7 @@ class AegonEngineDrafterTest {
     }
 
     val hexWarnings = mutableListOf<String>()
-    val hexBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.BACKEND_HEXAGON)
+    val hexBridge = FakeNativeBridge(resolvedBackendCode = AegonNative.ROUTE_NPU)
     val hexEngine = newEngine(hexBridge, hexWarnings)
     try {
       hexEngine.load(modelFile.absolutePath, Backend.HEXAGON, speculative = true)
@@ -562,7 +565,7 @@ class AegonEngineDrafterTest {
       assertTrue(loopedBridge.setLoopsCalls.isEmpty())
 
       loopedEngine.generate("turn 2", loops = 4).toList()
-      assertEquals(1, loopedBridge.engineCreates.size)
+      assertEquals(1, loopedBridge.loadCalls.size)
       assertEquals(2, loopedBridge.createdSessions.size)
       assertEquals(listOf(101L), loopedBridge.destroyedSessions)
       assertEquals(listOf(Triple(102L, 4, false)), loopedBridge.setLoopsCalls)

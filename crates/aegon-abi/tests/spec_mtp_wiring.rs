@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aegon::{
-    AegonBackend, AegonEngine, AegonEngineOpts, AegonModel, AegonSession, AegonSessionOpts,
-    AegonSpecStats, AegonStatus, SpecTestHooks, aegon_decode_step, aegon_engine_create,
-    aegon_engine_destroy, aegon_generate, aegon_last_error, aegon_model_free, aegon_model_load,
-    aegon_prefill, aegon_session_create, aegon_session_destroy, aegon_session_get_spec_stats,
-    aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize,
+    AegonEngine, AegonGenerateParams, AegonOptions, AegonResult, AegonRoute, AegonSession,
+    AegonSessionOpts, AegonSpecStats, AegonStatus, SpecTestHooks, aegon_last_error, aegon_load,
+    aegon_options_init, aegon_session_create, aegon_session_decode_step, aegon_session_destroy,
+    aegon_session_generate, aegon_session_get_spec_stats, aegon_session_prefill,
+    aegon_session_reset, aegon_session_set_draft_model, aegon_tokenize, aegon_unload,
     qwen35_compare_kv_per_position, session_create_vk_gemma4, session_create_vk_qwen35,
     session_gemma4_drafter_state_equals, session_pos, session_qwen35_drafter_state_diff,
     session_qwen35_drafter_state_equals, session_qwen35_gpu_drafter_state_equals,
@@ -87,7 +87,7 @@ unsafe extern "C" fn capture_cb(
     cap.tokens.push(tok as u32);
     let bytes = unsafe { std::slice::from_raw_parts(piece.cast::<u8>(), len) };
     cap.text.push_str(&String::from_utf8_lossy(bytes));
-    0
+    1
 }
 
 fn run_generate(session: *mut AegonSession, prompt: &str, max_new_tokens: u32) -> Capture {
@@ -95,17 +95,21 @@ fn run_generate(session: *mut AegonSession, prompt: &str, max_new_tokens: u32) -
         tokens: Vec::new(),
         text: String::new(),
     };
-    let st = unsafe {
-        aegon_generate(
-            session,
-            prompt.as_ptr().cast(),
-            prompt.len(),
-            max_new_tokens,
-            Some(capture_cb),
-            (&mut cap as *mut Capture).cast(),
-        )
+    let gp = AegonGenerateParams {
+        struct_size: std::mem::size_of::<AegonGenerateParams>(),
+        prompt: prompt.as_ptr().cast(),
+        prompt_len: prompt.len(),
+        listener: Some(capture_cb),
+        listener_user: (&mut cap as *mut Capture).cast(),
+        max_new_tokens,
+        ..AegonGenerateParams::default()
     };
-    assert_eq!(st, AegonStatus::Ok, "aegon_generate failed: {}", last_err());
+    let mut res = AegonResult {
+        struct_size: std::mem::size_of::<AegonResult>(),
+        ..AegonResult::default()
+    };
+    let st = unsafe { aegon_session_generate(session, &gp, &mut res) };
+    assert_eq!(st, AegonStatus::Ok, "aegon_session_generate failed: {}", last_err());
     cap
 }
 
@@ -129,7 +133,6 @@ fn attach_draft(session: *mut AegonSession, draft_dir: &str) {
 
 struct CpuModelGuard {
     engine: *mut AegonEngine,
-    model: *mut AegonModel,
 }
 
 impl CpuModelGuard {
@@ -138,29 +141,19 @@ impl CpuModelGuard {
             eprintln!("[skip] model file missing: {model_path}");
             return None;
         }
-        let eng_opts = AegonEngineOpts {
-            backend: AegonBackend::Cpu,
-            num_threads,
-            dsp_lib_dir: std::ptr::null(),
-            vk_cache_path: std::ptr::null(),
-            max_context_len: 0,
-            speculative_mode: 0,
-        };
-        let mut engine = std::ptr::null_mut();
-        let st = unsafe { aegon_engine_create(&eng_opts, &mut engine) };
-        if st != AegonStatus::Ok {
-            eprintln!("[skip] engine create failed: {}", last_err());
-            return None;
-        }
         let c_path = CString::new(model_path).unwrap();
-        let mut model = std::ptr::null_mut();
-        let st = unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) };
+        let mut opts = AegonOptions::default();
+        unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+        opts.model_path = c_path.as_ptr();
+        opts.route = AegonRoute::Cpu;
+        opts.threads = num_threads as i32;
+        let mut engine = std::ptr::null_mut();
+        let st = unsafe { aegon_load(&opts, &mut engine) };
         if st != AegonStatus::Ok {
             eprintln!("[skip] cpu model load failed: {}", last_err());
-            unsafe { aegon_engine_destroy(engine) };
             return None;
         }
-        Some(Self { engine, model })
+        Some(Self { engine })
     }
 
     fn create_session(
@@ -172,6 +165,7 @@ impl CpuModelGuard {
         draft_dir: Option<&str>,
     ) -> *mut AegonSession {
         let opts = AegonSessionOpts {
+            struct_size: std::mem::size_of::<AegonSessionOpts>(),
             max_context_len: max_ctx,
             temperature,
             top_p: 0.95,
@@ -180,7 +174,7 @@ impl CpuModelGuard {
             speculative_mode: 0,
         };
         let mut session = std::ptr::null_mut();
-        let st = unsafe { aegon_session_create(self.model, &opts, &mut session) };
+        let st = unsafe { aegon_session_create(self.engine, &opts, &mut session) };
         assert_eq!(st, AegonStatus::Ok, "aegon_session_create failed: {}", last_err());
         unsafe { session_set_speculative_enabled(session, speculative) };
         if let Some(dir) = draft_dir {
@@ -193,7 +187,7 @@ impl CpuModelGuard {
         let mut count = 0usize;
         let st = unsafe {
             aegon_tokenize(
-                self.model,
+                self.engine,
                 text.as_ptr().cast(),
                 text.len(),
                 if add_bos { 1 } else { 0 },
@@ -206,7 +200,7 @@ impl CpuModelGuard {
         let mut buf = vec![0i32; count];
         let st = unsafe {
             aegon_tokenize(
-                self.model,
+                self.engine,
                 text.as_ptr().cast(),
                 text.len(),
                 if add_bos { 1 } else { 0 },
@@ -222,10 +216,7 @@ impl CpuModelGuard {
 
 impl Drop for CpuModelGuard {
     fn drop(&mut self) {
-        unsafe {
-            aegon_model_free(self.model);
-            aegon_engine_destroy(self.engine);
-        }
+        unsafe { aegon_unload(self.engine) };
     }
 }
 
@@ -341,11 +332,11 @@ fn run_parity_battery<FNew, FTok>(
             }
         }
         assert_eq!(
-            unsafe { aegon_prefill(s_plain, long_ids.as_ptr(), long_ids.len()) },
+            unsafe { aegon_session_prefill(s_plain, long_ids.as_ptr(), long_ids.len()) },
             AegonStatus::Ok
         );
         assert_eq!(
-            unsafe { aegon_prefill(s_mtp, long_ids.as_ptr(), long_ids.len()) },
+            unsafe { aegon_session_prefill(s_mtp, long_ids.as_ptr(), long_ids.len()) },
             AegonStatus::Ok
         );
         let mut plain_w = Vec::with_capacity(24);
@@ -353,8 +344,8 @@ fn run_parity_battery<FNew, FTok>(
         for _ in 0..24 {
             let mut tp = 0i32;
             let mut tm = 0i32;
-            assert_eq!(unsafe { aegon_decode_step(s_plain, &mut tp) }, AegonStatus::Ok);
-            assert_eq!(unsafe { aegon_decode_step(s_mtp, &mut tm) }, AegonStatus::Ok);
+            assert_eq!(unsafe { aegon_session_decode_step(s_plain, &mut tp) }, AegonStatus::Ok);
+            assert_eq!(unsafe { aegon_session_decode_step(s_mtp, &mut tm) }, AegonStatus::Ok);
             plain_w.push(tp);
             mtp_w.push(tm);
         }
@@ -785,7 +776,7 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
     let missing = CString::new("/tmp/aegon_nonexistent_draft_dir_99999").unwrap();
     assert_eq!(
         unsafe { aegon_session_set_draft_model(s, missing.as_ptr()) },
-        AegonStatus::ErrIo
+        AegonStatus::ErrModelInvalid
     );
     assert!(!last_err().is_empty());
 
@@ -793,7 +784,7 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
         let wrong_arch = CString::new(E2B_DRAFT).unwrap();
         assert_eq!(
             unsafe { aegon_session_set_draft_model(s, wrong_arch.as_ptr()) },
-            AegonStatus::ErrFormat
+            AegonStatus::ErrModelInvalid
         );
         assert!(!last_err().is_empty());
     }
@@ -802,7 +793,7 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
         let wrong_size = CString::new(Q4B_DRAFT).unwrap();
         assert_eq!(
             unsafe { aegon_session_set_draft_model(s, wrong_size.as_ptr()) },
-            AegonStatus::ErrFormat
+            AegonStatus::ErrModelInvalid
         );
         assert!(last_err().contains("mismatch"), "expected mismatch error, got: {}", last_err());
     }
@@ -812,12 +803,12 @@ fn draft_model_validation_errors_are_clear_and_never_crash() {
     assert_eq!(unsafe { aegon_session_set_draft_model(s, empty.as_ptr()) }, AegonStatus::Ok);
 
     let tok = [1i32];
-    assert_eq!(unsafe { aegon_prefill(s, tok.as_ptr(), 1) }, AegonStatus::Ok);
+    assert_eq!(unsafe { aegon_session_prefill(s, tok.as_ptr(), 1) }, AegonStatus::Ok);
     if Path::new(Q2B_DRAFT).is_dir() {
         let ok_dir = CString::new(Q2B_DRAFT).unwrap();
         assert_eq!(
             unsafe { aegon_session_set_draft_model(s, ok_dir.as_ptr()) },
-            AegonStatus::ErrInvalidArg
+            AegonStatus::ErrInvalidUse
         );
     }
 

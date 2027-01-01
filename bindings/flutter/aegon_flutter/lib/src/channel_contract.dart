@@ -2,14 +2,21 @@
 abstract final class AegonChannelContract {
   static const String channelName = 'dev.aegoninfer.aegon.flutter/methods';
 
-  static const String methodCreateEngine = 'createEngine';
-  static const String methodCloseEngine = 'closeEngine';
-  static const String methodModelMaxContext = 'modelMaxContext';
-  static const String methodSetMoeTopK = 'setMoeTopK';
-  static const String methodTrimMemory = 'trimMemory';
-  static const String methodLoadModel = 'loadModel';
-  static const String methodCloseModel = 'closeModel';
+  static const String methodLoad = 'load';
+  static const String methodClose = 'close';
+  static const String methodVerifyModel = 'verifyModel';
+  static const String methodIsSupported = 'isSupported';
+  static const String methodSetLogger = 'setLogger';
+  static const String methodGenerate = 'generate';
+  static const String methodCancel = 'cancel';
+  static const String methodStopGeneration = 'stopGeneration';
+  static const String methodYieldHardware = 'yieldHardware';
+  static const String methodResumeHardware = 'resumeHardware';
+  static const String methodIsHardwareYielded = 'isHardwareYielded';
+  static const String methodGetRoute = 'getRoute';
   static const String methodModelHasVision = 'modelHasVision';
+  static const String methodModelMaxContext = 'modelMaxContext';
+  static const String methodTrimMemory = 'trimMemory';
   static const String methodTokenize = 'tokenize';
   static const String methodCreateSession = 'createSession';
   static const String methodResetSession = 'resetSession';
@@ -22,9 +29,7 @@ abstract final class AegonChannelContract {
   static const String methodPrefill = 'prefill';
   static const String methodPrefillMultimodal = 'prefillMultimodal';
   static const String methodDecodeStep = 'decodeStep';
-  static const String methodGenerate = 'generate';
-  static const String methodGenerateMultimodal = 'generateMultimodal';
-  static const String methodCancelGeneration = 'cancelGeneration';
+  static const String methodSessionGenerate = 'sessionGenerate';
   static const String methodGetStats = 'getStats';
   static const String methodGetSpecStats = 'getSpecStats';
   static const String methodGetVisionStats = 'getVisionStats';
@@ -37,16 +42,21 @@ abstract final class AegonChannelContract {
   static const String methodDeleteDownloadedModel = 'deleteDownloadedModel';
 
   static const String eventToken = 'onToken';
+  static const String eventHardware = 'onHardwareEvent';
+  static const String eventLog = 'onLog';
   static const String eventPackProgress = 'onPackProgress';
   static const String eventDownloadProgress = 'onDownloadProgress';
 
-  static const String errorInvalidArg = 'ERR_INVALID_ARG';
-  static const String errorIo = 'ERR_IO';
-  static const String errorFormat = 'ERR_FORMAT';
-  static const String errorBackend = 'ERR_BACKEND';
-  static const String errorOom = 'ERR_OOM';
-  static const String errorContextFull = 'ERR_CONTEXT_FULL';
+  static const String errorInvalidUse = 'ERR_INVALID_USE';
+  static const String errorOutOfMemory = 'ERR_OUT_OF_MEMORY';
+  static const String errorModelInvalid = 'ERR_MODEL_INVALID';
+  static const String errorHardwareFailed = 'ERR_HARDWARE_FAILED';
+  static const String errorNpuBusy = 'ERR_NPU_BUSY';
+  static const String errorEngineBusy = 'ERR_ENGINE_BUSY';
   static const String errorCancelled = 'ERR_CANCELLED';
+  static const String errorTimeout = 'ERR_TIMEOUT';
+  static const String errorInput = 'ERR_INPUT';
+  static const String errorInputTooLong = 'ERR_INPUT_TOO_LONG';
+  static const String errorPermission = 'ERR_PERMISSION';
   static const String errorInternal = 'ERR_INTERNAL';
-  static const String errorUnknown = 'ERR_UNKNOWN';
 }

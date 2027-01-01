@@ -5,8 +5,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config, with_moe_top_k};
@@ -33,12 +32,15 @@ use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig};
 use aegon_cpu::pool::FastCoreGuard;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
-use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
 use aegon_hexagon::dory2_dsp::{
     Dory2HexStateLayout, Dory2HexagonModel, Dory2HexagonSession, dory2_max_hexagon_ctx,
 };
 use aegon_hexagon::dspark_dsp::{
     DSparkHexagonConfig, DSparkHexagonDrafter, estimate_dspark_dsp_memory,
+};
+use aegon_hexagon::fastrpc::{
+    NpuAcquireErrorKind, NpuLeaseNotice, classify_npu_error, with_npu_lease_observer,
+    with_npu_wait_ms,
 };
 use aegon_hexagon::gemma4_dsp::{
     Gemma4HexagonModel, Gemma4HexagonSession, max_hexagon_ctx as gemma4_max_hexagon_ctx,
@@ -52,35 +54,38 @@ use aegon_hexagon::qwen35_dsp::{
 use aegon_hexagon::qwen4_moe_dsp::{
     Qwen4MoeHexagonModel, Qwen4MoeHexagonSession, max_hexagon_ctx as qwen4_moe_max_hexagon_ctx,
 };
+use aegon_vulkan::vk::{with_vk_cache_path, with_vk_low_priority};
 use aegon_vulkan::{
     DSparkGpuQuant, DSparkVulkanDrafter, Dory2VulkanModel, Dory2VulkanSession,
     Gemma4MtpVulkanDrafter, Gemma4VulkanModel, Gemma4VulkanSession, MtpHeadFormat,
     Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35VulkanModel, Qwen35VulkanSession,
     Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
-use aegon_vulkan::vk::with_vk_cache_path;
+use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
 
-mod types;
-mod engine;
-mod model;
-mod drafter;
-mod test_support;
-mod session_inner;
-mod session;
+mod coord;
 mod decode;
+mod drafter;
+mod engine;
 mod images;
+mod model;
 mod packing;
+mod session;
+mod session_inner;
+mod test_support;
+mod types;
 
-pub use types::*;
-pub use engine::*;
-pub use model::*;
-pub use drafter::*;
-pub use test_support::*;
-use session_inner::*;
-pub use session::*;
+use coord::*;
 pub use decode::*;
+pub use drafter::*;
+pub use engine::*;
 pub use images::*;
+pub use model::*;
 pub use packing::*;
+pub use session::*;
+use session_inner::*;
+pub use test_support::*;
+pub use types::*;
 
 thread_local! {
     static LAST_ERR: RefCell<CString> = RefCell::new(CString::new("").unwrap());

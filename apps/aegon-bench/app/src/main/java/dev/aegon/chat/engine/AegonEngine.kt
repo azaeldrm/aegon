@@ -2,6 +2,9 @@ package dev.aegon.chat.engine
 
 import android.content.Context
 import android.util.Log
+import dev.aegon.chat.AegonChatApp
+import dev.aegon.chat.models.ModelCatalog
+import dev.aegon.chat.models.ModelPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
@@ -14,7 +17,6 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.ExecutorService
@@ -55,21 +57,20 @@ data class EngineState(
 
 internal interface AegonNativeBridge {
   fun getLastError(): String
-  fun createEngine(
-    backend: Int,
+  fun load(
+    modelPath: String,
+    route: Int,
     numThreads: Int,
     dspLibDir: String?,
     vkCachePath: String?,
     maxContextLen: Int,
     speculativeMode: Int,
   ): Long
-  fun destroyEngine(enginePtr: Long)
-  fun loadModel(enginePtr: Long, modelPath: String): Long
-  fun freeModel(modelPtr: Long)
-  fun modelHasVision(modelPtr: Long): Boolean
-  fun modelMaxContext(enginePtr: Long, modelPath: String): Int
+  fun unload(enginePtr: Long)
+  fun modelHasVision(enginePtr: Long): Boolean
+  fun modelMaxContext(route: Int, modelPath: String): Int
   fun createSession(
-    modelPtr: Long,
+    enginePtr: Long,
     maxContextLen: Int,
     temperature: Float,
     topP: Float,
@@ -90,14 +91,16 @@ internal interface AegonNativeBridge {
   fun resetSession(sessionPtr: Long)
   fun destroySession(sessionPtr: Long)
   fun sessionMaxContext(sessionPtr: Long): Int
-  fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
+  fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
   fun generate(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     maxNewTokens: Int,
     callback: TokenCallback?,
   ): Boolean
   fun generateMultimodal(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     imagesRgb: Array<ByteArray>,
@@ -107,37 +110,36 @@ internal interface AegonNativeBridge {
     maxNewTokens: Int,
     callback: TokenCallback?,
   ): Boolean
-  fun cancelGeneration(sessionPtr: Long)
+  fun cancel(enginePtr: Long, job: Long)
   fun getStats(sessionPtr: Long): NativeStats
   fun getVisionStats(sessionPtr: Long): NativeVisionStats
 }
 
 private object DefaultAegonNativeBridge : AegonNativeBridge {
   override fun getLastError(): String = AegonNative.nativeGetLastError()
-  override fun createEngine(
-    backend: Int,
+  override fun load(
+    modelPath: String,
+    route: Int,
     numThreads: Int,
     dspLibDir: String?,
     vkCachePath: String?,
     maxContextLen: Int,
     speculativeMode: Int,
-  ): Long = AegonNative.nativeCreateEngine(
-    backend,
+  ): Long = AegonNative.nativeLoad(
+    modelPath,
+    route,
     numThreads,
     dspLibDir,
     vkCachePath,
     maxContextLen,
     speculativeMode,
   )
-  override fun destroyEngine(enginePtr: Long) = AegonNative.nativeDestroyEngine(enginePtr)
-  override fun loadModel(enginePtr: Long, modelPath: String): Long =
-    AegonNative.nativeLoadModel(enginePtr, modelPath)
-  override fun freeModel(modelPtr: Long) = AegonNative.nativeFreeModel(modelPtr)
-  override fun modelHasVision(modelPtr: Long): Boolean = AegonNative.nativeModelHasVision(modelPtr)
-  override fun modelMaxContext(enginePtr: Long, modelPath: String): Int =
-    AegonNative.nativeModelMaxContext(enginePtr, modelPath)
+  override fun unload(enginePtr: Long) = AegonNative.nativeUnload(enginePtr)
+  override fun modelHasVision(enginePtr: Long): Boolean = AegonNative.nativeModelHasVision(enginePtr)
+  override fun modelMaxContext(route: Int, modelPath: String): Int =
+    AegonNative.nativeModelMaxContext(route, modelPath)
   override fun createSession(
-    modelPtr: Long,
+    enginePtr: Long,
     maxContextLen: Int,
     temperature: Float,
     topP: Float,
@@ -145,7 +147,7 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
     seed: Long,
     speculativeMode: Int,
   ): Long = AegonNative.nativeCreateSession(
-    modelPtr,
+    enginePtr,
     maxContextLen,
     temperature,
     topP,
@@ -174,15 +176,17 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
   override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
   override fun destroySession(sessionPtr: Long) = AegonNative.nativeDestroySession(sessionPtr)
   override fun sessionMaxContext(sessionPtr: Long): Int = AegonNative.nativeSessionMaxContext(sessionPtr)
-  override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
-    AegonNative.nativeTokenize(modelPtr, textUtf8, addBos)
+  override fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
+    AegonNative.nativeTokenize(enginePtr, textUtf8, addBos)
   override fun generate(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     maxNewTokens: Int,
     callback: TokenCallback?,
-  ): Boolean = AegonNative.nativeGenerate(sessionPtr, promptUtf8, maxNewTokens, callback)
+  ): Boolean = AegonNative.nativeGenerate(enginePtr, sessionPtr, promptUtf8, maxNewTokens, callback)
   override fun generateMultimodal(
+    enginePtr: Long,
     sessionPtr: Long,
     promptUtf8: ByteArray,
     imagesRgb: Array<ByteArray>,
@@ -192,6 +196,7 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
     maxNewTokens: Int,
     callback: TokenCallback?,
   ): Boolean = AegonNative.nativeGenerateMultimodal(
+    enginePtr,
     sessionPtr,
     promptUtf8,
     imagesRgb,
@@ -201,7 +206,7 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
     maxNewTokens,
     callback,
   )
-  override fun cancelGeneration(sessionPtr: Long) = AegonNative.nativeCancelGeneration(sessionPtr)
+  override fun cancel(enginePtr: Long, job: Long) = AegonNative.nativeCancel(enginePtr, job)
   override fun getStats(sessionPtr: Long): NativeStats = AegonNative.nativeGetStats(sessionPtr)
   override fun getVisionStats(sessionPtr: Long): NativeVisionStats =
     AegonNative.nativeGetVisionStats(sessionPtr)
@@ -212,6 +217,7 @@ class AegonEngine internal constructor(
   private val dspExtractor: (Backend) -> File?,
   private val native: AegonNativeBridge = DefaultAegonNativeBridge,
   private val warnLog: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
+  private val catalogProvider: () -> List<ModelPreset> = { ModelCatalog.presets },
 ) : ChatEngine {
 
   constructor(context: Context) : this(
@@ -221,6 +227,11 @@ class AegonEngine internal constructor(
       if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appCtx) else null
     },
     native = DefaultAegonNativeBridge,
+    catalogProvider = {
+      val app = (context.applicationContext ?: context) as? AegonChatApp
+      app?.let { runCatching { it.catalogRepository.state.value.presets }.getOrNull() }
+        ?: ModelCatalog.presets
+    },
   )
 
   companion object {
@@ -254,8 +265,7 @@ class AegonEngine internal constructor(
   }
   private val dispatcher = executor.asCoroutineDispatcher()
 
-  private var enginePtr: Long = 0L
-  private var modelPtr: Long = 0L
+  private val enginePtr = AtomicLong(0L)
   private val sessionPtr = AtomicLong(0L)
   private var currentSampling: SamplingConfig? = null
   private var currentLoops: Int = 1
@@ -311,36 +321,24 @@ class AegonEngine internal constructor(
       val specMode = speculativeMode(speculative)
 
       var newEngine = 0L
-      var newModel = 0L
       var newSession = 0L
       try {
         var effectiveCtx = normalizedCtx
-        newEngine = native.createEngine(
-          backend = backend.nativeCode,
+        if (backend == Backend.HEXAGON) {
+          val modelLimit = native.modelMaxContext(backend.nativeCode, modelFile.absolutePath)
+          if (modelLimit in 1 until effectiveCtx) {
+            effectiveCtx = modelLimit
+          }
+        }
+        newEngine = native.load(
+          modelPath = modelFile.absolutePath,
+          route = backend.nativeCode,
           numThreads = numThreads,
           dspLibDir = dspDir?.absolutePath,
           vkCachePath = vkCachePath,
           maxContextLen = effectiveCtx,
           speculativeMode = specMode,
         )
-        if (backend == Backend.HEXAGON) {
-          val modelLimit = native.modelMaxContext(newEngine, modelFile.absolutePath)
-          if (modelLimit > 0 && modelLimit < effectiveCtx) {
-            effectiveCtx = modelLimit
-            val oldEngine = newEngine
-            newEngine = 0L
-            native.destroyEngine(oldEngine)
-            newEngine = native.createEngine(
-              backend = backend.nativeCode,
-              numThreads = numThreads,
-              dspLibDir = dspDir?.absolutePath,
-              vkCachePath = vkCachePath,
-              maxContextLen = effectiveCtx,
-              speculativeMode = specMode,
-            )
-          }
-        }
-        newModel = native.loadModel(newEngine, modelFile.absolutePath)
 
         val initialSampling = SamplingConfig(
           temperature = DEFAULT_TEMPERATURE,
@@ -349,7 +347,7 @@ class AegonEngine internal constructor(
           seed = 0L,
         )
         newSession = native.createSession(
-          modelPtr = newModel,
+          enginePtr = newEngine,
           maxContextLen = effectiveCtx,
           temperature = initialSampling.temperature,
           topP = initialSampling.topP,
@@ -360,7 +358,7 @@ class AegonEngine internal constructor(
 
         val stats = native.getStats(newSession)
         val resolvedBackend = Backend.fromNativeCode(stats.activeBackend)
-        val modelHasVision = native.modelHasVision(newModel)
+        val modelHasVision = native.modelHasVision(newEngine)
         val actualContextLen = native.sessionMaxContext(newSession)
           .takeIf { it > 0 }
           ?: effectiveCtx
@@ -368,8 +366,7 @@ class AegonEngine internal constructor(
         val activeLoops = loopInfo.getOrElse(0) { 1 }.coerceAtLeast(1)
         val detectedMaxLoops = loopInfo.getOrElse(1) { 1 }.coerceAtLeast(1)
 
-        enginePtr = newEngine
-        modelPtr = newModel
+        enginePtr.set(newEngine)
         sessionPtr.set(newSession)
         currentSampling = initialSampling
         currentLoops = activeLoops
@@ -391,8 +388,7 @@ class AegonEngine internal constructor(
         resolvedBackend
       } catch (t: Throwable) {
         if (newSession != 0L) runCatching { native.destroySession(newSession) }
-        if (newModel != 0L) runCatching { native.freeModel(newModel) }
-        if (newEngine != 0L) runCatching { native.destroyEngine(newEngine) }
+        if (newEngine != 0L) runCatching { native.unload(newEngine) }
         _state.value = EngineState()
         throw t
       }
@@ -416,9 +412,9 @@ class AegonEngine internal constructor(
 
     val runCancel = AtomicBoolean(false)
     currentCancelFlag.getAndSet(runCancel)?.set(true)
-    val existingSession = sessionPtr.get()
-    if (existingSession != 0L) {
-      native.cancelGeneration(existingSession)
+    val existingEngine = enginePtr.get()
+    if (existingEngine != 0L) {
+      native.cancel(existingEngine, 0L)
     }
 
     val job = launch(dispatcher) {
@@ -439,13 +435,14 @@ class AegonEngine internal constructor(
                   decodeTokens = 0,
                   decodeMs = 0.0,
                   cancelled = true,
-                )
-              )
+                ),
+              ),
             )
           }
           return@launch
         }
 
+        val eng = enginePtr.get()
         val sess = ensureSessionForSamplingLocked(
           SamplingConfig(
             temperature = temperature,
@@ -455,7 +452,7 @@ class AegonEngine internal constructor(
           ),
           desiredLoops = loops,
         )
-        if (sess == 0L) {
+        if (eng == 0L || sess == 0L) {
           trySend(GenerationEvent.Error("No model loaded"))
           return@launch
         }
@@ -488,6 +485,7 @@ class AegonEngine internal constructor(
         val maxNew = maxTokens.coerceAtLeast(1)
         val nativeCancelled = if (images.isEmpty()) {
           native.generate(
+            enginePtr = eng,
             sessionPtr = sess,
             promptUtf8 = promptBytes,
             maxNewTokens = maxNew,
@@ -495,6 +493,7 @@ class AegonEngine internal constructor(
           )
         } else {
           native.generateMultimodal(
+            enginePtr = eng,
             sessionPtr = sess,
             promptUtf8 = promptBytes,
             imagesRgb = Array(images.size) { images[it].rgb },
@@ -569,9 +568,9 @@ class AegonEngine internal constructor(
     } finally {
       if (job.isActive) {
         runCancel.set(true)
-        val s = sessionPtr.get()
-        if (s != 0L) {
-          native.cancelGeneration(s)
+        val e = enginePtr.get()
+        if (e != 0L) {
+          native.cancel(e, 0L)
         }
       }
     }
@@ -579,9 +578,9 @@ class AegonEngine internal constructor(
 
   override fun cancel() {
     currentCancelFlag.get()?.set(true)
-    val s = sessionPtr.get()
-    if (s != 0L) {
-      native.cancelGeneration(s)
+    val e = enginePtr.get()
+    if (e != 0L) {
+      native.cancel(e, 0L)
     }
   }
 
@@ -599,9 +598,9 @@ class AegonEngine internal constructor(
   override suspend fun tokenize(text: String, addBos: Boolean): IntArray {
     check(!closed.get()) { "AegonEngine has been closed" }
     return withContext(dispatcher) {
-      val m = modelPtr
-      check(m != 0L) { "No model loaded" }
-      native.tokenize(m, text.toByteArray(Charsets.UTF_8), addBos)
+      val e = enginePtr.get()
+      check(e != 0L) { "No model loaded" }
+      native.tokenize(e, text.toByteArray(Charsets.UTF_8), addBos)
     }
   }
 
@@ -628,8 +627,8 @@ class AegonEngine internal constructor(
     desired: SamplingConfig,
     desiredLoops: Int? = null,
   ): Long {
-    val m = modelPtr
-    if (m == 0L) return 0L
+    val e = enginePtr.get()
+    if (e == 0L) return 0L
 
     val targetLoops = if (maxLoops > 1 && desiredLoops != null) {
       desiredLoops.coerceIn(1, maxLoops)
@@ -664,7 +663,7 @@ class AegonEngine internal constructor(
 
     val currentState = _state.value
     val created = native.createSession(
-      modelPtr = m,
+      enginePtr = e,
       maxContextLen = currentState.contextLen,
       temperature = desired.temperature,
       topP = desired.topP,
@@ -719,6 +718,7 @@ class AegonEngine internal constructor(
       modelFile = modelFile,
       speculative = currentState.speculative,
       backend = currentState.activeBackend ?: currentState.requestedBackend,
+      catalog = catalogProvider(),
       attacher = { ptr, dir -> native.setDraftModel(ptr, dir) },
       lastErrorProvider = { native.getLastError() },
       warnLog = warnLog,
@@ -731,15 +731,9 @@ class AegonEngine internal constructor(
     if (s != 0L) {
       runCatching { native.destroySession(s) }
     }
-    if (modelPtr != 0L) {
-      val m = modelPtr
-      modelPtr = 0L
-      runCatching { native.freeModel(m) }
-    }
-    if (enginePtr != 0L) {
-      val e = enginePtr
-      enginePtr = 0L
-      runCatching { native.destroyEngine(e) }
+    val e = enginePtr.getAndSet(0L)
+    if (e != 0L) {
+      runCatching { native.unload(e) }
     }
     currentSampling = null
     currentLoops = 1

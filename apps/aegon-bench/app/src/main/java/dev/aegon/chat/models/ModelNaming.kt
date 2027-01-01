@@ -9,21 +9,47 @@ val InstalledModel.profileLabel: String
   get() = quantTag?.lowercase(Locale.US) ?: "default"
 
 val InstalledModel.shortLabel: String
-  get() = "$shortName · $profileLabel"
+  get() = if (tier != null) "$shortName · ${tier.code}" else "$shortName · $profileLabel"
 
 val ModelPreset.shortName: String
   get() = ModelNaming.shortName(displayName)
 
+val ModelPreset.baseShortName: String
+  get() = ModelNaming.baseShortName(displayName)
+
 object ModelNaming {
   private val SIZE_REGEX = Regex("""(?<![a-z0-9.])(e?\d+(?:\.\d+)?b)(?![a-z0-9])""")
   private val ACTIVE_EXPERTS_REGEX = Regex("""-a\d+(?:\.\d+)?b(?![a-z0-9])""")
+  private val DISPLAY_TIER_SUFFIX_REGEX = Regex("""\s+\((S|M|L)\)$""")
+  private val FILE_TIER_SUFFIX_REGEX = Regex("""-(S|M|L)$""")
 
   fun shortName(label: String): String =
     label.trim().lowercase(Locale.US).replace(Regex("""[\s_]+"""), "-")
 
+  fun baseShortName(displayName: String): String =
+    shortName(displayName.trim().replace(DISPLAY_TIER_SUFFIX_REGEX, ""))
+
   fun shortNameForFile(fileName: String): String {
     val parsed = ModelLabelParser.parse(fileName.substringAfterLast('/'))
     return shortName(parsed.familyLabel)
+  }
+
+  fun tierOfFile(fileName: String): ModelTier? {
+    val trimmed = fileName.substringAfterLast('/').trim()
+    val lower = trimmed.lowercase(Locale.US)
+    val stem = when {
+      lower.endsWith(ModelFormat.AEGON.extension) -> trimmed.dropLast(ModelFormat.AEGON.extension.length)
+      lower.endsWith(ModelUrlValidator.GGUF_EXTENSION) -> trimmed.dropLast(ModelUrlValidator.GGUF_EXTENSION.length)
+      else -> trimmed
+    }
+    val code = FILE_TIER_SUFFIX_REGEX.find(stem)?.groupValues?.get(1)
+    return ModelTier.fromCode(code)
+  }
+
+  fun transferNameForFile(fileName: String): String {
+    val base = shortNameForFile(fileName)
+    val tier = tierOfFile(fileName)
+    return if (tier != null) "$base · ${tier.code}" else base
   }
 
   fun badge(shortName: String): String? = when {

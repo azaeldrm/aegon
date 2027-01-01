@@ -8,9 +8,9 @@ use aegon_core::vision_image::{RgbImage, preprocess};
 use aegon_core::vision_model::{VisionArch, VisionWeights};
 use aegon_cpu::vision::VisionEncoder;
 use aegon_vulkan::VulkanVisionEncoder;
-use aegon_vulkan::vk::{VkContext, with_vk_cache_path};
+use aegon_vulkan::vk::{VkContext, with_vk_cache_path, with_vk_low_priority};
 
-use crate::AegonBackend;
+use crate::AegonRoute;
 
 pub(crate) enum VisionDevice {
     Cpu,
@@ -28,6 +28,7 @@ pub(crate) struct VisionRuntime {
     device: VisionDevice,
     num_threads: usize,
     vk_cache_path: Option<PathBuf>,
+    low_priority: bool,
     encoder: Mutex<Option<Encoder>>,
 }
 
@@ -37,12 +38,12 @@ pub(crate) struct VisionTotals {
     pub image_tokens: u32,
     pub encode_ms: f64,
     pub load_ms: f64,
-    pub backend: AegonBackend,
+    pub route: AegonRoute,
 }
 
 impl Default for VisionTotals {
     fn default() -> Self {
-        Self { images: 0, image_tokens: 0, encode_ms: 0.0, load_ms: 0.0, backend: AegonBackend::Cpu }
+        Self { images: 0, image_tokens: 0, encode_ms: 0.0, load_ms: 0.0, route: AegonRoute::Cpu }
     }
 }
 
@@ -59,12 +60,14 @@ impl VisionRuntime {
         device: VisionDevice,
         num_threads: usize,
         vk_cache_path: Option<PathBuf>,
+        low_priority: bool,
     ) -> Self {
         Self {
             weights,
             device,
             num_threads: encoder_threads(num_threads),
             vk_cache_path,
+            low_priority,
             encoder: Mutex::new(None),
         }
     }
@@ -75,8 +78,10 @@ impl VisionRuntime {
 
     fn load_encoder(&self) -> Result<Encoder, String> {
         if let VisionDevice::Vulkan(ctx) = &self.device {
-            let res = with_vk_cache_path(self.vk_cache_path.as_deref(), || {
-                VulkanVisionEncoder::load(&self.weights, ctx.clone())
+            let res = with_vk_low_priority(self.low_priority, || {
+                with_vk_cache_path(self.vk_cache_path.as_deref(), || {
+                    VulkanVisionEncoder::load(&self.weights, ctx.clone())
+                })
             });
             match res {
                 Ok(e) => return Ok(Encoder::Vulkan(e)),
@@ -123,11 +128,11 @@ impl VisionRuntime {
             };
             out.push(embeds);
         }
-        totals.backend = match encoder {
-            Encoder::Cpu(_) => AegonBackend::Cpu,
+        totals.route = match encoder {
+            Encoder::Cpu(_) => AegonRoute::Cpu,
             Encoder::Vulkan(e) => {
                 e.release_workspace();
-                AegonBackend::Vulkan
+                AegonRoute::Gpu
             }
         };
         totals.images += out.len() as u32;
@@ -334,7 +339,7 @@ mod tests {
 
         let ws = WeightSource::open(&path).unwrap();
         let vw = VisionWeights::from_model(&ws).unwrap().expect("vision weights");
-        let mut rt = VisionRuntime::new(vw, VisionDevice::Cpu, 1, None);
+        let mut rt = VisionRuntime::new(vw, VisionDevice::Cpu, 1, None, true);
 
         let rgb = vec![128u8; 8 * 8 * 3];
         let img = RgbImage::new(&rgb, 8, 8, 0).unwrap();

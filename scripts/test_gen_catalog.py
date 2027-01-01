@@ -62,7 +62,39 @@ class RealCatalog(CatalogTest):
             self.assertNotIn("hybrid", (REAL(path) or "").lower())
 
     def test_fitq_and_dory2_entries_present(self):
-        self.assertEqual(len(self.data["models"]), 12)
+        self.assertEqual(len(self.data["models"]), 16)
+        qwen35_4b_s = find(self.data, "qwen3.5-4b-s")
+        self.assertEqual(qwen35_4b_s["quant"], "fitq")
+        self.assertEqual(qwen35_4b_s["tier"], "S")
+        self.assertEqual(qwen35_4b_s["repo"], "AegonInfer/Qwen3.5-4B-S-aegon")
+        self.assertEqual(qwen35_4b_s["fileName"], "Qwen3.5-4B-S.aegon")
+        self.assertTrue(qwen35_4b_s["hasVision"])
+        self.assertFalse(qwen35_4b_s["isMoE"])
+        self.assertFalse(qwen35_4b_s["vulkanOnly"])
+        self.assertFalse(qwen35_4b_s["supportsLoops"])
+        gemma_e2b_s = find(self.data, "gemma-4-e2b-s")
+        self.assertEqual(gemma_e2b_s["quant"], "fitq")
+        self.assertEqual(gemma_e2b_s["tier"], "S")
+        self.assertEqual(gemma_e2b_s["repo"], "AegonInfer/Gemma-4-E2B-S-aegon")
+        self.assertEqual(gemma_e2b_s["fileName"], "Gemma-4-E2B-S.aegon")
+        self.assertTrue(gemma_e2b_s["hasVision"])
+        self.assertFalse(gemma_e2b_s["isMoE"])
+        dory2_s = find(self.data, "nemotron-dory2.0-4b-s")
+        self.assertEqual(dory2_s["quant"], "fitq")
+        self.assertEqual(dory2_s["tier"], "S")
+        self.assertEqual(dory2_s["repo"], "AegonInfer/Nemotron-Dory2.0-4B-S-aegon")
+        self.assertEqual(dory2_s["fileName"], "Nemotron-Dory2.0-4B-S.aegon")
+        self.assertEqual(dory2_s["archId"], 5)
+        self.assertTrue(dory2_s["supportsLoops"])
+        self.assertFalse(dory2_s["hasVision"])
+        gemma_e4b_m = find(self.data, "gemma-4-e4b-m")
+        self.assertEqual(gemma_e4b_m["quant"], "fitq")
+        self.assertEqual(gemma_e4b_m["tier"], "M")
+        self.assertEqual(gemma_e4b_m["repo"], "AegonInfer/Gemma-4-E4B-M-aegon")
+        self.assertEqual(gemma_e4b_m["fileName"], "Gemma-4-E4B-M.aegon")
+        self.assertEqual(gemma_e4b_m["minRamGb"], 8)
+        self.assertTrue(gemma_e4b_m["hasVision"])
+        self.assertFalse(gemma_e4b_m["isMoE"])
         granite_m = find(self.data, "granite-4.2-8b-m")
         self.assertEqual(granite_m["quant"], "fitq")
         self.assertEqual(granite_m["tier"], "M")
@@ -94,6 +126,14 @@ class RealCatalog(CatalogTest):
         self.assertTrue(dory2["supportsLoops"])
         self.assertFalse(dory2["isMoE"])
         self.assertIn("quant: 'q4' | 'fitq';", REAL(gen.EXPO_TS) or "")
+
+    def test_bench_catalog_all_lists_all_published_models(self):
+        bench = REAL(gen.BENCH_KOTLIN) or ""
+        self.assertIn("val ALL: List<CatalogModel> = listOf(", bench)
+        all_block = bench.split("val ALL: List<CatalogModel> = listOf(", 1)[1].split(")", 1)[0]
+        listed = [line.strip().rstrip(",") for line in all_block.splitlines() if line.strip()]
+        expected = [gen.constant_name(m["id"]) for m in self.data["models"] if m["published"]]
+        self.assertEqual(listed, expected)
 
 
 class Schema(CatalogTest):

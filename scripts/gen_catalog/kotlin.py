@@ -68,7 +68,7 @@ public data class AegonModelSpec(
     public val hasVision: Boolean,
     /** Whether the model is a mixture of experts streamed from storage. */
     public val isMoE: Boolean,
-    /** Whether the model is too large for the Hexagon NPU and needs [Backend.VULKAN]. */
+    /** Whether the model is too large for the Hexagon NPU and needs [Route.GPU]. */
     public val vulkanOnly: Boolean,
     /** Whether the model supports a configurable loop count. */
     public val supportsLoops: Boolean,
@@ -134,18 +134,25 @@ data class CatalogFile(
 )
 
 data class CatalogDrafter(
+  val kind: String,
   val dirName: String,
   val config: CatalogFile,
   val weights: CatalogFile,
 )
 
 data class CatalogModel(
+  val id: String,
   val name: String,
+  val family: String,
   val repo: String,
   val quant: String,
+  val tier: String,
+  val minRamGb: Int,
   val file: CatalogFile,
   val hasVision: Boolean,
+  val isMoE: Boolean,
   val vulkanOnly: Boolean,
+  val supportsLoops: Boolean,
   val drafter: CatalogDrafter? = null,
 )
 
@@ -187,23 +194,33 @@ def bench_file(label: str, item: dict[str, Any], indent: int) -> list[str]:
 
 def render_bench(models: list[dict[str, Any]]) -> str:
     blocks = []
+    names = []
     for model in models:
         if not model["published"]:
             continue
+        const = constant_name(model["id"])
+        names.append(const)
         lines = [
-            f"  val {constant_name(model['id'])} = CatalogModel(",
-            *kotlin_fields(model, ("name", "repo", "quant"), 4),
+            f"  val {const} = CatalogModel(",
+            *kotlin_fields(model, ("id", "name", "family", "repo", "quant", "tier", "minRamGb"), 4),
             *bench_file("file", {**model, "name": model["fileName"]}, 4),
-            *kotlin_fields(model, ("hasVision", "vulkanOnly"), 4),
+            *kotlin_fields(model, ("hasVision", "isMoE", "vulkanOnly", "supportsLoops"), 4),
         ]
         if "drafter" in model:
             config, weights = model["drafter"]["files"]
             lines += [
                 "    drafter = CatalogDrafter(",
-                *kotlin_fields(model["drafter"], ("dirName",), 6),
+                *kotlin_fields(model["drafter"], ("kind", "dirName"), 6),
                 *bench_file("config", config, 6),
                 *bench_file("weights", weights, 6),
                 "    ),",
             ]
         blocks.append("\n".join([*lines, "  )"]))
+    if names:
+        all_lines = [
+            "  val ALL: List<CatalogModel> = listOf(",
+            *(f"    {name}," for name in names),
+            "  )",
+        ]
+        blocks.append("\n".join(all_lines))
     return BENCH_HEAD + "\n\n".join(blocks) + "\n}\n"

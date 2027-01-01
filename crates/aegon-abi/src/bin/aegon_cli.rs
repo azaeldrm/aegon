@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
@@ -6,13 +6,14 @@ use std::time::Instant;
 use aegon_core::chat::ChatTemplate;
 
 use aegon::{
-    AegonBackend, AegonEngineOpts, AegonImage, AegonSessionOpts, AegonSpecStats,
-    AegonSpeculativeMode, AegonStats, AegonStatus, AegonVisionStats, aegon_engine_create,
-    aegon_engine_destroy, aegon_generate, aegon_generate_multimodal, aegon_last_error,
-    aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
+    AegonGenerateParams, AegonImage, AegonOptions, AegonResult, AegonRoute, AegonSessionOpts,
+    AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus, AegonVisionStats,
+    aegon_generate_params_init, aegon_last_error, aegon_load, aegon_options_init,
+    aegon_session_create, aegon_session_destroy, aegon_session_generate,
     aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
-    aegon_session_max_context, aegon_session_set_draft_model, aegon_session_set_loops, parse_ppm,
-    read_proc_self_memory_kib, session_prewarm_wait_pending, session_wait_prewarm,
+    aegon_session_max_context, aegon_session_opts_init, aegon_session_set_draft_model,
+    aegon_session_set_loops, aegon_unload, parse_ppm, read_proc_self_memory_kib,
+    session_prewarm_wait_pending, session_wait_prewarm,
 };
 
 unsafe extern "C" fn print_cb(
@@ -20,12 +21,13 @@ unsafe extern "C" fn print_cb(
     piece: *const c_char,
     len: usize,
     _ud: *mut c_void,
-) -> c_int {
+) -> i32 {
+    // SAFETY: `piece` points to `len` readable bytes during the callback.
     let bytes = unsafe { std::slice::from_raw_parts(piece.cast::<u8>(), len) };
     let mut out = std::io::stdout();
     let _ = out.write_all(bytes);
     let _ = out.flush();
-    0
+    1
 }
 
 fn last_err() -> String {
@@ -40,7 +42,7 @@ fn last_err() -> String {
 struct CliArgs {
     model_path: String,
     prompt: String,
-    backend: AegonBackend,
+    route: AegonRoute,
     dsp_dir: String,
     draft_model_dir: Option<String>,
     max_tokens: u32,
@@ -72,7 +74,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
     }
     let model_path = args[1].clone();
     let mut prompt = "What is the capital of France? Answer in one short sentence.".to_string();
-    let mut backend = AegonBackend::Auto;
+    let mut route = AegonRoute::Auto;
     let mut dsp_dir = "/data/local/tmp/aegon".to_string();
     let mut draft_model_dir: Option<String> = None;
     let mut max_tokens = 64u32;
@@ -94,12 +96,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
     while i < args.len() {
         let flag = args[i].as_str();
         match flag {
-            "--backend" => {
-                backend = match next_flag_value(args, &mut i, flag)? {
-                    "cpu" => AegonBackend::Cpu,
-                    "hexagon" | "dsp" | "npu" => AegonBackend::Hexagon,
-                    "vulkan" | "gpu" => AegonBackend::Vulkan,
-                    _ => AegonBackend::Auto,
+            "--backend" | "--route" => {
+                route = match next_flag_value(args, &mut i, flag)? {
+                    "cpu" => AegonRoute::Cpu,
+                    "hexagon" | "dsp" | "npu" => AegonRoute::Npu,
+                    "vulkan" | "gpu" => AegonRoute::Gpu,
+                    _ => AegonRoute::Auto,
                 };
             }
             "--dsp-dir" => {
@@ -148,7 +150,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>
     Ok(CliArgs {
         model_path,
         prompt,
-        backend,
+        route,
         dsp_dir,
         draft_model_dir,
         max_tokens,
@@ -177,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let CliArgs {
         model_path,
         mut prompt,
-        backend,
+        route,
         dsp_dir,
         draft_model_dir,
         max_tokens,
@@ -205,7 +207,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .zip(&image_paths)
         .map(|(bytes, p)| {
             let (width, height, rgb) = parse_ppm(bytes).map_err(|e| format!("{p}: {e}"))?;
-            Ok(AegonImage { rgb: rgb.as_ptr(), width, height, stride: 0, max_tokens: image_tokens })
+            Ok(AegonImage {
+                struct_size: std::mem::size_of::<AegonImage>(),
+                rgb: rgb.as_ptr(),
+                width,
+                height,
+                stride: 0,
+                max_tokens: image_tokens,
+            })
         })
         .collect::<Result<Vec<_>, String>>()?;
     if !raw_prompt {
@@ -215,44 +224,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let c_dsp = CString::new(dsp_dir)?;
     let c_path = CString::new(model_path.clone())?;
 
-    let eng_opts = AegonEngineOpts {
-        backend,
-        num_threads,
-        dsp_lib_dir: c_dsp.as_ptr(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: max_ctx,
-        speculative_mode: AegonSpeculativeMode::Default as u32,
-    };
-    let mut engine = std::ptr::null_mut();
-    let st = unsafe { aegon_engine_create(&eng_opts, &mut engine) };
-    if st != AegonStatus::Ok {
-        return Err(format!("aegon_engine_create failed: {}", last_err()).into());
-    }
+    let mut eng_opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut eng_opts, std::mem::size_of::<AegonOptions>()) };
+    eng_opts.model_path = c_path.as_ptr();
+    eng_opts.route = route;
+    eng_opts.threads = num_threads as i32;
+    eng_opts.dsp_lib_dir = c_dsp.as_ptr();
+    eng_opts.max_context_len = max_ctx;
+    eng_opts.speculative_mode = AegonSpeculativeMode::Default as u32;
 
     let t_load = Instant::now();
-    let mut model = std::ptr::null_mut();
-    let st = unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) };
+    let mut engine = std::ptr::null_mut();
+    let st = unsafe { aegon_load(&eng_opts, &mut engine) };
     if st != AegonStatus::Ok {
-        unsafe { aegon_engine_destroy(engine) };
-        return Err(format!("aegon_model_load failed: {}", last_err()).into());
+        return Err(format!("aegon_load failed: {}", last_err()).into());
     }
     eprintln!("Loaded {model_path} in {:.1} ms", t_load.elapsed().as_secs_f64() * 1e3);
 
-    let sess_opts = AegonSessionOpts {
-        max_context_len: if max_ctx > 0 { max_ctx } else { 8192 },
-        temperature: temp,
-        top_p: 0.95,
-        top_k: 64,
-        seed,
-        speculative_mode: AegonSpeculativeMode::Default as u32,
-    };
+    let mut sess_opts = AegonSessionOpts::default();
+    unsafe { aegon_session_opts_init(&mut sess_opts, std::mem::size_of::<AegonSessionOpts>()) };
+    sess_opts.max_context_len = if max_ctx > 0 { max_ctx } else { 8192 };
+    sess_opts.temperature = temp;
+    sess_opts.top_p = 0.95;
+    sess_opts.top_k = 64;
+    sess_opts.seed = seed;
+    sess_opts.speculative_mode = AegonSpeculativeMode::Default as u32;
     let mut session = std::ptr::null_mut();
-    let st = unsafe { aegon_session_create(model, &sess_opts, &mut session) };
+    let st = unsafe { aegon_session_create(engine, &sess_opts, &mut session) };
     if st != AegonStatus::Ok {
-        unsafe {
-            aegon_model_free(model);
-            aegon_engine_destroy(engine);
-        }
+        unsafe { aegon_unload(engine) };
         return Err(format!("aegon_session_create failed: {}", last_err()).into());
     }
     eprintln!(
@@ -266,8 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let err = last_err();
             unsafe {
                 aegon_session_destroy(session);
-                aegon_model_free(model);
-                aegon_engine_destroy(engine);
+                aegon_unload(engine);
             }
             return Err(format!("aegon_session_set_loops failed: {err}").into());
         }
@@ -281,8 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let err = last_err();
             unsafe {
                 aegon_session_destroy(session);
-                aegon_model_free(model);
-                aegon_engine_destroy(engine);
+                aegon_unload(engine);
             }
             return Err(format!("aegon_session_set_draft_model failed: {err}").into());
         }
@@ -327,18 +325,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut gen_err = false;
-    let st = unsafe {
-        aegon_generate_multimodal(
-            session,
-            full_prompt.as_ptr().cast(),
-            full_prompt.len(),
-            images.as_ptr(),
-            images.len(),
-            max_tokens,
-            Some(print_cb),
-            std::ptr::null_mut(),
-        )
-    };
+    let mut gen_params = AegonGenerateParams::default();
+    unsafe {
+        aegon_generate_params_init(&mut gen_params, std::mem::size_of::<AegonGenerateParams>());
+    }
+    gen_params.prompt = full_prompt.as_ptr().cast();
+    gen_params.prompt_len = full_prompt.len();
+    gen_params.images = if images.is_empty() { std::ptr::null() } else { images.as_ptr() };
+    gen_params.image_count = images.len();
+    gen_params.max_new_tokens = max_tokens;
+    gen_params.listener = Some(print_cb);
+    let mut gen_res = AegonResult::default();
+    let st = unsafe { aegon_session_generate(session, &gen_params, &mut gen_res) };
     println!();
     if st != AegonStatus::Ok {
         eprintln!("Generation error: {}", last_err());
@@ -351,9 +349,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(tmpl) => tmpl.format_followup_turn(f, think),
             };
             eprintln!("\n--- Turn {} ---", ti + 2);
-            let st = unsafe {
-                aegon_generate(session, turn.as_ptr().cast(), turn.len(), max_tokens, Some(print_cb), std::ptr::null_mut())
-            };
+            let mut turn_params = AegonGenerateParams::default();
+            unsafe {
+                aegon_generate_params_init(
+                    &mut turn_params,
+                    std::mem::size_of::<AegonGenerateParams>(),
+                );
+            }
+            turn_params.prompt = turn.as_ptr().cast();
+            turn_params.prompt_len = turn.len();
+            turn_params.max_new_tokens = max_tokens;
+            turn_params.listener = Some(print_cb);
+            let mut turn_res = AegonResult::default();
+            let st = unsafe { aegon_session_generate(session, &turn_params, &mut turn_res) };
             println!();
             if st != AegonStatus::Ok {
                 eprintln!("Generation error (turn {}): {}", ti + 2, last_err());
@@ -364,7 +372,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut stats = AegonStats {
-        active_backend: AegonBackend::Auto,
+        struct_size: std::mem::size_of::<AegonStats>(),
+        route: AegonRoute::Auto,
         prefill_tokens: 0,
         prefill_ms: 0.0,
         decode_tokens: 0,
@@ -380,7 +389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let net_tok_s = stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6);
     eprintln!(
         "\n--- Stats ({:?}, VTCM={:.1} MB) ---\n  Prefill: {} tokens in {:.1} ms ({:.2} tok/s)\n  Decode:  {} tokens in {:.1} ms ({:.2} tok/s)",
-        stats.active_backend,
+        stats.route,
         stats.vtcm_bytes as f64 / (1024.0 * 1024.0),
         stats.prefill_tokens,
         stats.prefill_ms,
@@ -421,11 +430,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if !images.is_empty() {
-        let mut vs = AegonVisionStats { images: 0, image_tokens: 0, encode_ms: 0.0, load_ms: 0.0, encoder_backend: AegonBackend::Cpu };
+        let mut vs = AegonVisionStats {
+            struct_size: std::mem::size_of::<AegonVisionStats>(),
+            images: 0,
+            image_tokens: 0,
+            encode_ms: 0.0,
+            load_ms: 0.0,
+            encoder_route: AegonRoute::Cpu,
+        };
         unsafe { aegon_session_get_vision_stats(session, &mut vs) };
         eprintln!(
             "  Vision:  {} image(s), {} tokens in {:.1} ms on {:?} (+ {:.1} ms to load the encoder)",
-            vs.images, vs.image_tokens, vs.encode_ms, vs.encoder_backend, vs.load_ms
+            vs.images, vs.image_tokens, vs.encode_ms, vs.encoder_route, vs.load_ms
         );
     }
     if let Some(mem) = mem_kib {
@@ -449,8 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     unsafe {
         aegon_session_destroy(session);
-        aegon_model_free(model);
-        aegon_engine_destroy(engine);
+        aegon_unload(engine);
     }
     if gen_err {
         std::process::exit(1);

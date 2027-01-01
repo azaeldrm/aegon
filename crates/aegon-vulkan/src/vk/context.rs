@@ -202,7 +202,12 @@ impl GlobalPriority {
 
     pub(super) fn from_env() -> Result<Option<Self>, String> {
         match std::env::var("AEGON_VK_GLOBAL_PRIORITY").as_deref() {
-            Err(_) | Ok("") => Ok(cfg!(target_os = "android").then_some(Self::Low)),
+            Err(_) | Ok("") => {
+                let low = VK_LOW_PRIORITY_OVERRIDE
+                    .with(|cell| *cell.borrow())
+                    .unwrap_or(cfg!(target_os = "android"));
+                Ok(low.then_some(Self::Low))
+            }
             Ok("low") => Ok(Some(Self::Low)),
             Ok("medium") => Ok(Some(Self::Medium)),
             Ok("default") => Ok(None),

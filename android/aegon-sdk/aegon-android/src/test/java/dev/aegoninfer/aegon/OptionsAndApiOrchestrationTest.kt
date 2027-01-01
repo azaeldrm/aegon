@@ -17,40 +17,144 @@ import java.util.concurrent.atomic.AtomicReference
 
 class OptionsAndApiOrchestrationTest {
     @Test
-    fun engineOptionsValidation() {
-        val defaults = AegonEngineOptions()
-        assertEquals(Backend.AUTO, defaults.backend)
-        assertEquals(0, defaults.numThreads)
+    fun optionsDefaultsAndValidation() {
+        val defaults = AegonOptions()
+        assertEquals(Route.AUTO, defaults.route)
+        assertEquals(0, defaults.threads)
+        assertTrue(defaults.lowPriority)
+        assertEquals(2000, defaults.npuWaitMs)
+        assertEquals(emptySet<Route>(), defaults.skipRoutes)
+        assertNull(defaults.dspLibDir)
+        assertNull(defaults.vkCachePath)
         assertEquals(0, defaults.maxContextLen)
         assertEquals(SpeculativeMode.DEFAULT, defaults.speculativeMode)
-        assertNull(defaults.vkCachePath)
+        assertEquals(0, defaults.moeTopK)
 
-        val custom = AegonEngineOptions(
-            backend = Backend.HEXAGON,
-            numThreads = 4,
+        val custom = AegonOptions(
+            route = Route.NPU,
+            threads = 4,
+            lowPriority = false,
+            npuWaitMs = 500,
+            skipRoutes = setOf(Route.GPU),
+            dspLibDir = "/tmp/dsp",
+            vkCachePath = "/tmp/custom-cache.bin",
             maxContextLen = 4096,
             speculativeMode = SpeculativeMode.OFF,
-            vkCachePath = "/tmp/custom-cache.bin",
+            moeTopK = 2,
         )
-        assertEquals(Backend.HEXAGON, custom.backend)
-        assertEquals(4, custom.numThreads)
+        assertEquals(Route.NPU, custom.route)
+        assertEquals(4, custom.threads)
+        assertFalse(custom.lowPriority)
+        assertEquals(500, custom.npuWaitMs)
+        assertEquals(setOf(Route.GPU), custom.skipRoutes)
+        assertEquals("/tmp/dsp", custom.dspLibDir)
+        assertEquals("/tmp/custom-cache.bin", custom.vkCachePath)
         assertEquals(4096, custom.maxContextLen)
         assertEquals(SpeculativeMode.OFF, custom.speculativeMode)
-        assertEquals("/tmp/custom-cache.bin", custom.vkCachePath)
-    }
+        assertEquals(2, custom.moeTopK)
 
-    @Test(expected = IllegalArgumentException::class)
-    fun engineOptionsRejectsNegativeThreads() {
-        AegonEngineOptions(numThreads = -1)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
-    fun engineOptionsRejectsNegativeMaxContextLen() {
-        AegonEngineOptions(maxContextLen = -1)
+        val genDefaults = GenerateOptions()
+        assertTrue(genDefaults.job >= 1L)
+        assertTrue(genDefaults.job < (1L shl 53))
+        assertEquals(256, genDefaults.maxNewTokens)
+        assertEquals(0, genDefaults.maxContextLen)
+        assertEquals(0.0f, genDefaults.temperature, 0f)
+        assertEquals(0.95f, genDefaults.topP, 0f)
+        assertEquals(64, genDefaults.topK)
+        assertEquals(0L, genDefaults.seed)
+        assertEquals(SpeculativeMode.DEFAULT, genDefaults.speculativeMode)
+        assertTrue(genDefaults.images.isEmpty())
     }
 
     @Test
-    fun sessionOptionsValidation() {
+    fun skipRoutesMaskEncodingForwardingAndInvalidUseRejection() {
+        assertEquals(0, validateAndEncodeSkipRoutes(emptySet()))
+        assertEquals(2, validateAndEncodeSkipRoutes(setOf(Route.NPU)))
+        assertEquals(4, validateAndEncodeSkipRoutes(setOf(Route.GPU)))
+        assertEquals(8, validateAndEncodeSkipRoutes(setOf(Route.CPU)))
+        assertEquals(6, validateAndEncodeSkipRoutes(setOf(Route.NPU, Route.GPU)))
+        assertEquals(10, validateAndEncodeSkipRoutes(setOf(Route.NPU, Route.CPU)))
+        assertEquals(12, validateAndEncodeSkipRoutes(setOf(Route.GPU, Route.CPU)))
+
+        val fake = FakeNativeBridge()
+        val modelFile = File("/tmp/skip-test.aegon")
+
+        Aegon.loadInternal(
+            model = modelFile,
+            options = AegonOptions(route = Route.AUTO, skipRoutes = setOf(Route.GPU)),
+            extractedDspDir = null,
+            cacheDir = null,
+            native = fake,
+        ).close()
+        assertEquals(4, fake.lastSkipRoutes)
+
+        Aegon.loadInternal(
+            model = modelFile,
+            options = AegonOptions(route = Route.CPU, skipRoutes = setOf(Route.NPU, Route.CPU)),
+            extractedDspDir = null,
+            cacheDir = null,
+            native = fake,
+        ).close()
+        assertEquals(10, fake.lastSkipRoutes)
+
+        val invalidSets = listOf(
+            setOf(Route.AUTO),
+            setOf(Route.AUTO, Route.GPU),
+            setOf(Route.NPU, Route.GPU, Route.CPU),
+        )
+        for (route in listOf(Route.AUTO, Route.NPU, Route.GPU, Route.CPU)) {
+            for (bad in invalidSets) {
+                val spy = FakeNativeBridge()
+                try {
+                    Aegon.loadInternal(
+                        model = modelFile,
+                        options = AegonOptions(route = route, skipRoutes = bad),
+                        extractedDspDir = null,
+                        cacheDir = null,
+                        native = spy,
+                    )
+                    fail("Expected INVALID_USE for route=$route skipRoutes=$bad")
+                } catch (e: AegonException) {
+                    assertEquals(ErrorKind.INVALID_USE, e.kind)
+                    assertFalse(e.retryable)
+                }
+                assertEquals(-1, spy.lastSkipRoutes)
+            }
+        }
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun optionsRejectsNegativeThreads() {
+        AegonOptions(threads = -1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun optionsRejectsNegativeNpuWait() {
+        AegonOptions(npuWaitMs = -1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun optionsRejectsNegativeMaxContextLen() {
+        AegonOptions(maxContextLen = -1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun optionsRejectsNegativeMoeTopK() {
+        AegonOptions(moeTopK = -1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun generateOptionsRejectsNegativeJob() {
+        GenerateOptions(job = -1L)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun generateOptionsRejectsNaNTemperature() {
+        GenerateOptions(temperature = Float.NaN)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun sessionOptionsValidationAndRejection() {
         val defaults = AegonSessionOptions()
         assertEquals(0, defaults.maxContextLen)
         assertEquals(0.0f, defaults.temperature, 0f)
@@ -58,37 +162,26 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(64, defaults.topK)
         assertEquals(0L, defaults.seed)
         assertEquals(SpeculativeMode.DEFAULT, defaults.speculativeMode)
-
-        val custom = AegonSessionOptions(
-            maxContextLen = 8192,
-            temperature = 0.7f,
-            topP = 1.0f,
-            topK = 0,
-            seed = 12345L,
-            speculativeMode = SpeculativeMode.ON,
-        )
-        assertEquals(8192, custom.maxContextLen)
-        assertEquals(SpeculativeMode.ON, custom.speculativeMode)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
-    fun sessionOptionsRejectsNegativeContext() {
-        AegonSessionOptions(maxContextLen = -1)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
-    fun sessionOptionsRejectsNaNTemperature() {
-        AegonSessionOptions(temperature = Float.NaN)
-    }
-
-    @Test(expected = IllegalArgumentException::class)
-    fun sessionOptionsRejectsOutOfRangeTopP() {
         AegonSessionOptions(topP = 1.05f)
     }
 
-    @Test(expected = IllegalArgumentException::class)
-    fun sessionOptionsRejectsNegativeTopK() {
-        AegonSessionOptions(topK = -2)
+    @Test
+    fun modelInfoDefaults() {
+        val info = ModelInfo(
+            id = "my-model",
+            name = "My Model",
+            family = "qwen35",
+            license = "",
+        )
+        assertEquals("my-model", info.id)
+        assertEquals("", info.license)
+        assertEquals(0L, info.memoryBytes)
+        assertEquals(0, info.maxContextLen)
+        assertEquals(0, info.vocabSize)
+        assertFalse(info.hasVision)
+        assertFalse(info.isMoE)
+        assertEquals(1, info.maxLoops)
+        assertEquals(0L, info.vtcmBytes)
     }
 
     @Test
@@ -129,17 +222,17 @@ class OptionsAndApiOrchestrationTest {
     @Test
     fun extractNativeLibsFlagCheckWarnsOnlyWhenDisabled() {
         val flag = ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS
-        assertTrue(AegonEngine.isExtractNativeLibsEnabled(flag))
-        assertTrue(AegonEngine.isExtractNativeLibsEnabled(flag or ApplicationInfo.FLAG_DEBUGGABLE))
-        assertFalse(AegonEngine.isExtractNativeLibsEnabled(0))
-        assertFalse(AegonEngine.isExtractNativeLibsEnabled(ApplicationInfo.FLAG_DEBUGGABLE))
+        assertTrue(Aegon.isExtractNativeLibsEnabled(flag))
+        assertTrue(Aegon.isExtractNativeLibsEnabled(flag or ApplicationInfo.FLAG_DEBUGGABLE))
+        assertFalse(Aegon.isExtractNativeLibsEnabled(0))
+        assertFalse(Aegon.isExtractNativeLibsEnabled(ApplicationInfo.FLAG_DEBUGGABLE))
 
         val warningsWhenEnabled = mutableListOf<String>()
-        AegonEngine.warnIfExtractNativeLibsDisabled(flag) { warningsWhenEnabled += it }
+        Aegon.warnIfExtractNativeLibsDisabled(flag) { warningsWhenEnabled += it }
         assertTrue(warningsWhenEnabled.isEmpty())
 
         val warningsWhenDisabled = mutableListOf<String>()
-        AegonEngine.warnIfExtractNativeLibsDisabled(ApplicationInfo.FLAG_DEBUGGABLE) {
+        Aegon.warnIfExtractNativeLibsDisabled(ApplicationInfo.FLAG_DEBUGGABLE) {
             warningsWhenDisabled += it
         }
         assertEquals(1, warningsWhenDisabled.size)
@@ -149,46 +242,126 @@ class OptionsAndApiOrchestrationTest {
     }
 
     @Test
-    fun fullEngineModelSessionAndPackerLifecycleWithFakeBridge() {
+    fun isSupportedRespectsRouteAndAbi() {
+        assertTrue(Aegon.isSupportedForDevice(Route.AUTO, arrayOf("x86_64"), hexagonAvailable = false))
+        assertTrue(Aegon.isSupportedForDevice(Route.CPU, arrayOf("x86_64"), hexagonAvailable = false))
+        assertFalse(Aegon.isSupportedForDevice(Route.NPU, arrayOf("arm64-v8a"), hexagonAvailable = false))
+        assertTrue(Aegon.isSupportedForDevice(Route.NPU, arrayOf("arm64-v8a"), hexagonAvailable = true))
+        assertFalse(Aegon.isSupportedForDevice(Route.GPU, arrayOf("x86_64"), hexagonAvailable = false))
+        assertTrue(Aegon.isSupportedForDevice(Route.GPU, arrayOf("arm64-v8a"), hexagonAvailable = false))
+    }
+
+    @Test
+    fun fullAegonSessionAndPackerLifecycleWithFakeBridge() {
         val fake = FakeNativeBridge()
         val dspDir = File("/tmp/fake-aegon-dsp")
         val cacheDir = File("/tmp/fake-aegon-cache")
+        val modelFile = File("/data/local/tmp/custom-chat.aegon")
 
-        val engine = AegonEngine.createInternal(
-            options = AegonEngineOptions(
-                backend = Backend.HEXAGON,
-                numThreads = 4,
+        val engine = Aegon.loadInternal(
+            model = modelFile,
+            options = AegonOptions(
+                route = Route.NPU,
+                threads = 4,
+                lowPriority = false,
+                npuWaitMs = 1500,
                 maxContextLen = 4096,
                 speculativeMode = SpeculativeMode.OFF,
+                moeTopK = 3,
             ),
-            dspDir = dspDir,
+            extractedDspDir = dspDir,
             cacheDir = cacheDir,
             native = fake,
         )
 
-        assertEquals(Backend.HEXAGON.nativeCode, fake.lastBackend)
-        assertEquals(4, fake.lastNumThreads)
+        assertEquals(Route.NPU.nativeValue, fake.lastRoute)
+        assertEquals(4, fake.lastThreads)
+        assertFalse(fake.lastLowPriority)
+        assertEquals(1500, fake.lastNpuWaitMs)
         assertEquals(dspDir.absolutePath, fake.lastDspLibDir)
-        assertEquals(
-            File(cacheDir, "aegon_vk_pipeline_cache.bin").absolutePath,
-            fake.lastVkCachePath,
+        assertEquals(File(cacheDir, "aegon_vk_pipeline_cache.bin").absolutePath, fake.lastVkCachePath)
+        assertEquals(4096, fake.lastMaxContextLen)
+        assertEquals(SpeculativeMode.OFF.nativeCode, fake.lastSpeculativeMode)
+        assertEquals(3, fake.lastMoeTopK)
+        assertEquals("custom-chat", engine.model.id)
+        assertEquals("", engine.model.license)
+        assertEquals(Route.NPU, engine.route)
+        assertFalse(engine.isHardwareYielded)
+        assertTrue(engine.hasVision)
+        assertArrayEquals(intArrayOf(1, 2, 3), engine.tokenize("hi", addBos = true))
+
+        assertEquals(8192, Aegon.modelMaxContextInternal(Route.NPU, modelFile, fake))
+        assertEquals(Route.NPU.nativeValue, fake.lastMaxContextRoute)
+
+        Aegon.verifyModelInternal(modelFile, fake)
+        assertEquals(modelFile.absolutePath, fake.lastVerifiedModelPath)
+
+        val logged = mutableListOf<Pair<LogLevel, String>>()
+        Aegon.setLoggerInternal({ level, message -> logged += level to message }, fake)
+        fake.lastLogCallback?.onRawLog(LogLevel.WARN.nativeValue, "watch out")
+        assertEquals(listOf(LogLevel.WARN to "watch out"), logged)
+        Aegon.setLoggerInternal(null, fake)
+        assertNull(fake.lastLogCallback)
+
+        val events = mutableListOf<HardwareEvent>()
+        engine.hardwareListener = HardwareListener { event -> events += event }
+        fake.lastHardwareCallback?.onRawHardwareEvent(
+            HardwareEventType.FELL_BACK.nativeValue,
+            Route.GPU.nativeValue,
+            HardwareReason.NPU_BUSY.nativeValue,
+            7L,
+            42.5,
         )
-        assertEquals(4096, fake.lastEngineMaxContextLen)
-        assertEquals(SpeculativeMode.OFF.nativeCode, fake.lastEngineSpeculativeMode)
+        assertEquals(1, events.size)
+        assertEquals(HardwareEventType.FELL_BACK, events[0].type)
+        assertEquals(Route.GPU, events[0].route)
+        assertEquals(HardwareReason.NPU_BUSY, events[0].reason)
+        assertEquals(7L, events[0].job)
+        assertEquals(42.5, events[0].waitedMs, 1e-9)
 
-        assertEquals(8192, engine.modelMaxContext("/data/local/tmp/gemma4.aegon"))
-        assertEquals("/data/local/tmp/gemma4.aegon", fake.lastModelMaxContextPath)
-        assertEquals(8192, engine.modelMaxContext(File("/data/local/tmp/gemma4.aegon")))
-        engine.setMoeTopK(4)
-        assertEquals(4, fake.lastMoeTopK)
-        engine.setMoeTopK(0)
-        assertEquals(0, fake.lastMoeTopK)
+        engine.hardwareListener = HardwareListener { throw RuntimeException("listener boom") }
+        fake.lastHardwareCallback?.onRawHardwareEvent(
+            HardwareEventType.YIELDED.nativeValue,
+            Route.NPU.nativeValue,
+            HardwareReason.APP_REQUEST.nativeValue,
+            0L,
+            1.0,
+        )
 
-        val model = engine.loadModel("/data/local/tmp/gemma4.aegon")
-        assertTrue(model.hasVision)
-        assertArrayEquals(intArrayOf(1, 2, 3), model.tokenize("hi", addBos = true))
+        val emojiBytes = "🔥".toByteArray(Charsets.UTF_8)
+        fake.scriptedTokens = listOf(
+            10 to emojiBytes.copyOfRange(0, 2),
+            11 to emojiBytes.copyOfRange(2, 4),
+            12 to "!".toByteArray(Charsets.UTF_8),
+        )
+        val pieces = mutableListOf<String>()
+        val result = engine.generate("prompt", GenerateOptions(job = 11L, maxNewTokens = 16)) { _, text ->
+            pieces += text
+            true
+        }
+        assertFalse(result.stopped)
+        assertEquals(11L, result.job)
+        assertEquals(listOf("🔥", "!"), pieces)
 
-        val session = model.createSession(
+        val earlyPieces = mutableListOf<String>()
+        val stoppedResult = engine.generate("prompt", GenerateOptions(job = 12L, maxNewTokens = 16)) { _, text ->
+            earlyPieces += text
+            false
+        }
+        assertTrue(stoppedResult.stopped)
+        assertEquals(listOf("🔥"), earlyPieces)
+
+        fake.yieldResult = false
+        assertFalse(engine.yieldHardware(0))
+        assertEquals(0, fake.lastYieldTimeoutMs)
+        fake.yieldResult = true
+        assertTrue(engine.yieldHardware(500))
+        assertEquals(500, fake.lastYieldTimeoutMs)
+        assertTrue(engine.isHardwareYielded)
+        engine.resumeHardware()
+        assertFalse(engine.isHardwareYielded)
+
+        val session = engine.createSession(
             AegonSessionOptions(
                 maxContextLen = 4096,
                 temperature = 0.2f,
@@ -202,13 +375,8 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(0.95f, fake.lastSamplingTopP, 0f)
         assertEquals(40, fake.lastSamplingTopK)
         assertEquals(0L, fake.lastSamplingSeed)
-        session.setSampling(temperature = 0.8f, topP = 0.9f, topK = 64, seed = 77L)
-        assertEquals(0.8f, fake.lastSamplingTemperature, 0f)
-        assertEquals(0.9f, fake.lastSamplingTopP, 0f)
-        assertEquals(64, fake.lastSamplingTopK)
-        assertEquals(77L, fake.lastSamplingSeed)
 
-        assertEquals(1024L, AegonEngine.trimMemoryInternal(AegonTrimLevel.BACKGROUND, fake))
+        assertEquals(1024L, Aegon.trimMemoryInternal(AegonTrimLevel.BACKGROUND, fake))
         assertEquals(AegonTrimLevel.BACKGROUND.nativeCode, fake.lastTrimLevel)
         session.setDraftModel("/data/local/tmp/draft")
         assertEquals("/data/local/tmp/draft", fake.lastDraftDir)
@@ -218,66 +386,43 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(AegonLoops(loops = 2, maxLoops = 4), session.getLoops())
         session.setLoops(3, shareAttentionCache = true)
         assertEquals(3, fake.lastLoops)
-        assertEquals(true, fake.lastShareAttentionCache)
+        assertTrue(fake.lastShareAttentionCache)
         assertEquals(AegonLoops(loops = 3, maxLoops = 4), session.getLoops())
 
         session.prefill(intArrayOf(1, 2))
         assertEquals(42, session.decodeStep())
-
-        val emojiBytes = "🔥".toByteArray(Charsets.UTF_8)
-        fake.scriptedTokens = listOf(
-            10 to emojiBytes.copyOfRange(0, 2),
-            11 to emojiBytes.copyOfRange(2, 4),
-            12 to "!".toByteArray(Charsets.UTF_8),
-        )
-        val pieces = mutableListOf<String>()
-        val stopped = session.generate("prompt", maxNewTokens = 16) { _, piece ->
-            pieces += piece
-            false
-        }
-        assertFalse(stopped)
-        assertEquals(listOf("🔥", "!"), pieces)
-
-        val earlyPieces = mutableListOf<String>()
-        val earlyStopped = session.generate("prompt", maxNewTokens = 16) { _, piece ->
-            earlyPieces += piece
-            true
-        }
-        assertTrue(earlyStopped)
-        assertEquals(listOf("🔥"), earlyPieces)
 
         val image = AegonImage(rgb = ByteArray(12), width = 2, height = 2)
         session.prefillMultimodal("Describe $AEGON_IMAGE_MARKER", listOf(image))
         assertEquals(1, fake.lastMultimodalImageCount)
 
         val mmPieces = mutableListOf<String>()
-        session.generateWithImages("Describe $AEGON_IMAGE_MARKER", listOf(image), 8) { _, piece ->
-            mmPieces += piece
-            false
+        val mmResult = session.generate(
+            "Describe $AEGON_IMAGE_MARKER",
+            GenerateOptions(job = 13L, maxNewTokens = 8, images = listOf(image)),
+        ) { _, text ->
+            mmPieces += text
+            true
         }
+        assertFalse(mmResult.stopped)
         assertEquals(listOf("🔥", "!"), mmPieces)
-
-        assertEquals(Backend.HEXAGON, session.getStats().activeBackend)
+        assertEquals(Route.NPU, session.getStats().route)
         assertEquals(5L, session.getSpecStats().mtpAccepted)
         assertEquals(1, session.getVisionStats().images)
+        assertEquals(Route.GPU, session.getVisionStats().encoderRoute)
 
         session.reset()
         assertEquals(1, fake.resetCount)
-
         session.close()
         session.close()
         assertTrue(session.isClosed)
         assertEquals(1, fake.destroyedSessions)
 
-        model.close()
-        model.close()
-        assertTrue(model.isClosed)
-        assertEquals(1, fake.freedModels)
-
         engine.close()
         engine.close()
         assertTrue(engine.isClosed)
-        assertEquals(1, fake.destroyedEngines)
+        assertNull(engine.hardwareListener)
+        assertEquals(1, fake.unloadedEngines)
 
         AegonPacker.packFileInternal(fake, "/in.gguf", "/out.aegon", AegonPackProfile.Q3_M, null, null)
         assertEquals("pack", fake.lastPackKind)
@@ -286,28 +431,53 @@ class OptionsAndApiOrchestrationTest {
     }
 
     @Test
-    fun closeDefersNativeDestroyUntilInFlightGenerateCompletes() {
+    fun yieldHardwareInsideJobListenerAllowsZeroAndRejectsNonZero() {
+        val fake = FakeNativeBridge()
+        val engine = Aegon.loadInternal(File("/tmp/test.aegon"), AegonOptions(), null, null, fake)
+        fake.scriptedTokens = listOf(1 to "a".toByteArray(Charsets.UTF_8))
+
+        val zeroResult = AtomicBoolean(true)
+        fake.yieldResult = false
+        val nonZeroError = AtomicReference<AegonException?>()
+        engine.generate("hi", GenerateOptions(job = 21L)) { _, _ ->
+            zeroResult.set(engine.yieldHardware(0))
+            try {
+                engine.yieldHardware(100)
+            } catch (e: AegonException) {
+                nonZeroError.set(e)
+            }
+            true
+        }
+        assertFalse(zeroResult.get())
+        assertEquals(0, fake.lastYieldTimeoutMs)
+        assertEquals(ErrorKind.INVALID_USE, nonZeroError.get()?.kind)
+        engine.close()
+    }
+
+    @Test
+    fun closeWaitsForInFlightGenerateAndUnloadsBeforeReturning() {
         val fake = FakeNativeBridge()
         val enteredGenerate = CountDownLatch(1)
         val releaseGenerate = CountDownLatch(1)
-        val destroyedDuringGenerate = AtomicBoolean(false)
+        val closeReturned = CountDownLatch(1)
+        val unloadedDuringGenerate = AtomicBoolean(false)
         val cancelledDuringGenerate = AtomicBoolean(false)
         val workerFailure = AtomicReference<Throwable?>(null)
+        val closerFailure = AtomicReference<Throwable?>(null)
 
-        fake.onGenerate = { ptr, _ ->
+        fake.onGenerate = { ptr, job, _ ->
             enteredGenerate.countDown()
             assertTrue(releaseGenerate.await(5, TimeUnit.SECONDS))
-            destroyedDuringGenerate.set(fake.destroyedSessionCount.get() > 0)
-            cancelledDuringGenerate.set(fake.cancelledSessionCount.get() > 0)
-            assertFalse("Native handle must stay live while generate() is in flight", fake.isSessionDestroyed(ptr))
-            true
+            unloadedDuringGenerate.set(fake.unloadedEngineCount.get() > 0)
+            cancelledDuringGenerate.set(fake.cancelledCount.get() > 0)
+            assertFalse(fake.isEngineUnloaded(ptr))
+            NativeResult(job, Route.CPU.nativeValue, false, 0, 0.0, 1.0, 2.0, false, 1, 1.0, 1, 1.0, 0L)
         }
 
-        val session = AegonSession(sessionPtr = 300L, options = AegonSessionOptions(), native = fake)
+        val engine = Aegon.loadInternal(File("/tmp/test.aegon"), AegonOptions(), null, null, fake)
         val worker = Thread {
             try {
-                val stopped = session.generate("hello", maxNewTokens = 16) { _, _ -> false }
-                assertTrue(stopped)
+                engine.generate("hello", GenerateOptions(job = 99L, maxNewTokens = 16)) { _, _ -> true }
             } catch (t: Throwable) {
                 workerFailure.set(t)
             }
@@ -315,172 +485,213 @@ class OptionsAndApiOrchestrationTest {
         worker.start()
         assertTrue(enteredGenerate.await(5, TimeUnit.SECONDS))
 
-        session.close()
-        session.close()
-        assertTrue(session.isClosed)
-        assertEquals(1, fake.cancelledSessionCount.get())
-        assertEquals(0, fake.destroyedSessionCount.get())
+        val closer = Thread {
+            try {
+                engine.close()
+                engine.close()
+            } catch (t: Throwable) {
+                closerFailure.set(t)
+            } finally {
+                closeReturned.countDown()
+            }
+        }
+        closer.start()
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!engine.isClosed || fake.cancelledCount.get() < 1) {
+            if (System.nanoTime() > deadline) {
+                fail("Timed out waiting for close() to mark closed and cancel")
+            }
+            Thread.sleep(5)
+        }
+        assertFalse(closeReturned.await(50, TimeUnit.MILLISECONDS))
+        assertEquals(0, fake.unloadedEngineCount.get())
 
         try {
-            session.decodeStep()
-            fail("Expected IllegalStateException after close()")
-        } catch (_: IllegalStateException) {
+            engine.generate("after close")
+            fail("Expected AegonException after close()")
+        } catch (e: AegonException) {
+            assertEquals(ErrorKind.INVALID_USE, e.kind)
         }
+        engine.cancel()
 
         releaseGenerate.countDown()
+        assertTrue(closeReturned.await(5, TimeUnit.SECONDS))
+        closer.join(5_000)
         worker.join(5_000)
+        assertFalse(closer.isAlive)
         assertFalse(worker.isAlive)
+        closerFailure.get()?.let { throw it }
         workerFailure.get()?.let { throw it }
 
-        assertFalse(destroyedDuringGenerate.get())
+        assertFalse(unloadedDuringGenerate.get())
         assertTrue(cancelledDuringGenerate.get())
-        assertEquals(1, fake.destroyedSessionCount.get())
+        assertEquals(1, fake.unloadedEngineCount.get())
     }
 
     @Test
-    fun closeDefersNativeDestroyUntilInFlightPrefillCompletes() {
+    fun overlappingGenerateDoesNotCancelActiveJob() {
         val fake = FakeNativeBridge()
-        val enteredPrefill = CountDownLatch(1)
-        val releasePrefill = CountDownLatch(1)
-        val workerFailure = AtomicReference<Throwable?>(null)
+        val enteredFirst = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val activeCalls = AtomicInteger(0)
+        val firstFailure = AtomicReference<Throwable?>(null)
 
-        fake.onPrefill = { ptr ->
-            enteredPrefill.countDown()
-            assertTrue(releasePrefill.await(5, TimeUnit.SECONDS))
-            assertFalse("Native handle must stay live while prefill() is in flight", fake.isSessionDestroyed(ptr))
+        fake.onGenerate = { _, job, _ ->
+            if (activeCalls.incrementAndGet() > 1) {
+                activeCalls.decrementAndGet()
+                throw AegonException(ErrorKind.ENGINE_BUSY, retryable = true, detail = "busy")
+            }
+            try {
+                enteredFirst.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                NativeResult(job, Route.CPU.nativeValue, false, 0, 0.0, 1.0, 2.0, false, 1, 1.0, 1, 1.0, 0L)
+            } finally {
+                activeCalls.decrementAndGet()
+            }
         }
 
-        val session = AegonSession(sessionPtr = 301L, options = AegonSessionOptions(), native = fake)
+        val engine = Aegon.loadInternal(File("/tmp/test.aegon"), AegonOptions(), null, null, fake)
+        val first = Thread {
+            try {
+                engine.generate("first", GenerateOptions(job = 101L))
+            } catch (t: Throwable) {
+                firstFailure.set(t)
+            }
+        }
+        first.start()
+        assertTrue(enteredFirst.await(5, TimeUnit.SECONDS))
+
+        try {
+            engine.generate("second", GenerateOptions(job = 102L))
+            fail("Expected ENGINE_BUSY on overlapping generate")
+        } catch (e: AegonException) {
+            assertEquals(ErrorKind.ENGINE_BUSY, e.kind)
+        }
+        assertEquals(0, fake.cancelledCount.get())
+
+        releaseFirst.countDown()
+        first.join(5_000)
+        assertFalse(first.isAlive)
+        firstFailure.get()?.let { throw it }
+        assertEquals(0, fake.cancelledCount.get())
+        engine.close()
+    }
+
+    @Test
+    fun closingIdleSessionDoesNotCancelRunningEngineJob() {
+        val fake = FakeNativeBridge()
+        val enteredGenerate = CountDownLatch(1)
+        val releaseGenerate = CountDownLatch(1)
+        val workerFailure = AtomicReference<Throwable?>(null)
+
+        fake.onGenerate = { _, job, _ ->
+            enteredGenerate.countDown()
+            assertTrue(releaseGenerate.await(5, TimeUnit.SECONDS))
+            NativeResult(job, Route.CPU.nativeValue, false, 0, 0.0, 1.0, 2.0, false, 1, 1.0, 1, 1.0, 0L)
+        }
+
+        val engine = Aegon.loadInternal(File("/tmp/test.aegon"), AegonOptions(), null, null, fake)
+        val idleSession = engine.createSession()
         val worker = Thread {
             try {
-                session.prefill(intArrayOf(1, 2, 3))
+                engine.generate("running", GenerateOptions(job = 201L))
             } catch (t: Throwable) {
                 workerFailure.set(t)
             }
         }
         worker.start()
-        assertTrue(enteredPrefill.await(5, TimeUnit.SECONDS))
+        assertTrue(enteredGenerate.await(5, TimeUnit.SECONDS))
 
-        session.close()
-        assertTrue(session.isClosed)
-        assertEquals(0, fake.destroyedSessionCount.get())
+        idleSession.close()
+        assertEquals(0, fake.cancelledCount.get())
+        assertEquals(1, fake.destroyedSessionCount.get())
 
-        releasePrefill.countDown()
+        releaseGenerate.countDown()
         worker.join(5_000)
         assertFalse(worker.isAlive)
         workerFailure.get()?.let { throw it }
-        assertEquals(1, fake.destroyedSessionCount.get())
-    }
-
-    @Test
-    fun sdkExposesNoEnvMutatorsAndForwardsExplicitVkCachePathOverride() {
-        val nativeMethodNames = AegonNative::class.java.declaredMethods.map { it.name }
-        assertTrue(nativeMethodNames.none { it.contains("SetEnv", ignoreCase = true) })
-        val bridgeMethodNames = AegonNativeBridge::class.java.declaredMethods.map { it.name }
-        assertTrue(bridgeMethodNames.none { it.contains("setEnv", ignoreCase = true) })
-
-        val fake = FakeNativeBridge()
-        val engine = AegonEngine.createInternal(
-            options = AegonEngineOptions(
-                backend = Backend.VULKAN,
-                vkCachePath = "/custom/vk_cache.bin",
-            ),
-            dspDir = null,
-            cacheDir = File("/tmp/ignored-cache"),
-            native = fake,
-        )
-        assertEquals("/custom/vk_cache.bin", fake.lastVkCachePath)
-        assertNull(fake.lastDspLibDir)
-        assertEquals(0, fake.lastEngineMaxContextLen)
-        assertEquals(SpeculativeMode.DEFAULT.nativeCode, fake.lastEngineSpeculativeMode)
         engine.close()
     }
 
     @Test
-    fun newEngineAndSessionValidationAndClosedGuards() {
+    fun closedGuardsThrowInvalidUse() {
         val fake = FakeNativeBridge()
-        val engine = AegonEngine.createInternal(
-            options = AegonEngineOptions(),
-            dspDir = null,
-            cacheDir = null,
-            native = fake,
-        )
-
-        try {
-            engine.modelMaxContext("   ")
-            fail("Expected IllegalArgumentException for blank modelPath")
-        } catch (_: IllegalArgumentException) {
-        }
-
-        try {
-            engine.setMoeTopK(-1)
-            fail("Expected IllegalArgumentException for negative topK")
-        } catch (_: IllegalArgumentException) {
-        }
-
-        val session = AegonSession(sessionPtr = 305L, options = AegonSessionOptions(), native = fake)
-
-        for (badTemp in floatArrayOf(-0.1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
-            try {
-                session.setSampling(temperature = badTemp)
-                fail("Expected IllegalArgumentException for temperature=$badTemp")
-            } catch (_: IllegalArgumentException) {
-            }
-        }
-
-        for (badTopP in floatArrayOf(-0.01f, 1.01f, Float.NaN, Float.POSITIVE_INFINITY)) {
-            try {
-                session.setSampling(temperature = 0.5f, topP = badTopP)
-                fail("Expected IllegalArgumentException for topP=$badTopP")
-            } catch (_: IllegalArgumentException) {
-            }
-        }
-
-        try {
-            session.setSampling(temperature = 0.5f, topK = -1)
-            fail("Expected IllegalArgumentException for negative topK")
-        } catch (_: IllegalArgumentException) {
-        }
+        val engine = Aegon.loadInternal(File("/tmp/test.aegon"), AegonOptions(), null, null, fake)
+        val session = engine.createSession()
 
         session.close()
         try {
             session.maxContext()
-            fail("Expected IllegalStateException on closed session maxContext()")
-        } catch (_: IllegalStateException) {
-        }
-        try {
-            session.setSampling(temperature = 0.5f)
-            fail("Expected IllegalStateException on closed session setSampling()")
-        } catch (_: IllegalStateException) {
+            fail("Expected AegonException on closed session")
+        } catch (e: AegonException) {
+            assertEquals(ErrorKind.INVALID_USE, e.kind)
         }
 
         engine.close()
-        try {
-            engine.modelMaxContext("/data/local/tmp/model.aegon")
-            fail("Expected IllegalStateException on closed engine modelMaxContext()")
-        } catch (_: IllegalStateException) {
+        val checks = listOf<() -> Unit>(
+            { engine.route },
+            { engine.isHardwareYielded },
+            { engine.hasVision },
+            { engine.yieldHardware(100) },
+            { engine.resumeHardware() },
+            { engine.tokenize("hi") },
+            { engine.createSession() },
+        )
+        for (check in checks) {
+            try {
+                check()
+                fail("Expected AegonException on closed Aegon")
+            } catch (e: AegonException) {
+                assertEquals(ErrorKind.INVALID_USE, e.kind)
+            }
         }
-        try {
-            engine.setMoeTopK(2)
-            fail("Expected IllegalStateException on closed engine setMoeTopK()")
-        } catch (_: IllegalStateException) {
-        }
+        engine.cancel(0L)
+    }
 
-        for (level in AegonTrimLevel.entries) {
-            assertEquals(1024L, AegonEngine.trimMemoryInternal(level, fake))
-            assertEquals(level.nativeCode, fake.lastTrimLevel)
+    @Test
+    fun listenerExceptionStopsGenerationAndIsRethrown() {
+        val fake = FakeNativeBridge()
+        val engine = Aegon.loadInternal(File("/tmp/test.aegon"), AegonOptions(), null, null, fake)
+        fake.scriptedTokens = listOf(
+            1 to "first".toByteArray(Charsets.UTF_8),
+            2 to "second".toByteArray(Charsets.UTF_8),
+        )
+        val seen = mutableListOf<String>()
+        try {
+            engine.generate("hi", GenerateOptions(job = 55L)) { _, text ->
+                seen += text
+                throw IllegalStateException("user boom")
+            }
+            fail("Expected IllegalStateException")
+        } catch (e: IllegalStateException) {
+            assertEquals("user boom", e.message)
         }
+        assertEquals(listOf("first"), seen)
+        engine.close()
+    }
+
+    @Test
+    fun sdkExposesNoRetiredEnvMutators() {
+        val nativeMethodNames = AegonNative::class.java.declaredMethods.map { it.name }
+        assertTrue(nativeMethodNames.none { it.contains("SetEnv", ignoreCase = true) })
+        val bridgeMethodNames = AegonNativeBridge::class.java.declaredMethods.map { it.name }
+        assertTrue(bridgeMethodNames.none { it.contains("setEnv", ignoreCase = true) })
     }
 
     private class FakeNativeBridge : AegonNativeBridge {
-        var lastBackend: Int = -1
-        var lastNumThreads: Int = -1
+        var lastRoute: Int = -1
+        var lastThreads: Int = -1
+        var lastLowPriority: Boolean = true
+        var lastNpuWaitMs: Int = -1
+        var lastSkipRoutes: Int = -1
         var lastDspLibDir: String? = null
         var lastVkCachePath: String? = null
-        var lastEngineMaxContextLen: Int = -1
-        var lastEngineSpeculativeMode: Int = -1
-        var lastModelMaxContextPath: String? = null
+        var lastMaxContextLen: Int = -1
+        var lastSpeculativeMode: Int = -1
         var lastMoeTopK: Int = -1
+        var lastMaxContextRoute: Int = -1
+        var lastVerifiedModelPath: String? = null
         var lastTrimLevel: Int = -1
         var lastSessionSpeculativeMode: Int = -1
         var lastSamplingTemperature: Float = -1f
@@ -493,67 +704,167 @@ class OptionsAndApiOrchestrationTest {
         var lastShareAttentionCache: Boolean = false
         var lastMultimodalImageCount: Int = -1
         var lastPackKind: String = ""
+        var lastYieldTimeoutMs: Int = -1
+        var yieldResult: Boolean = true
+        var yieldedState: Boolean = false
+        var lastLogCallback: RawLogCallback? = null
+        var lastHardwareCallback: RawHardwareCallback? = null
         var resetCount: Int = 0
         val destroyedSessionCount = AtomicInteger(0)
-        val cancelledSessionCount = AtomicInteger(0)
-        val destroyedSessions: Int
-            get() = destroyedSessionCount.get()
-        private val destroyedSessionPtrs = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
-        var freedModels: Int = 0
-        var destroyedEngines: Int = 0
+        val cancelledCount = AtomicInteger(0)
+        val unloadedEngineCount = AtomicInteger(0)
+        val destroyedSessions: Int get() = destroyedSessionCount.get()
+        val unloadedEngines: Int get() = unloadedEngineCount.get()
+        private val unloadedEnginePtrs = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         var scriptedTokens: List<Pair<Int, ByteArray>> = emptyList()
-        var onGenerate: ((Long, RawTokenCallback?) -> Boolean)? = null
-        var onPrefill: ((Long) -> Unit)? = null
+        var onGenerate: ((Long, Long, RawTokenCallback?) -> NativeResult)? = null
 
-        fun isSessionDestroyed(ptr: Long): Boolean = destroyedSessionPtrs.contains(ptr)
+        fun isEngineUnloaded(ptr: Long): Boolean = unloadedEnginePtrs.contains(ptr)
 
-        override fun getLastError(): String = ""
+        override fun abiVersion(): Int = 1
+
+        override fun statusName(status: Int): String = ErrorKind.fromNativeValueOrNull(status)?.name ?: "OK"
+
+        override fun setLogger(callback: RawLogCallback?) {
+            lastLogCallback = callback
+        }
+
+        override fun verifyModel(modelPath: String) {
+            lastVerifiedModelPath = modelPath
+        }
+
+        override fun load(
+            modelPath: String,
+            route: Int,
+            threads: Int,
+            lowPriority: Boolean,
+            npuWaitMs: Int,
+            skipRoutes: Int,
+            dspLibDir: String?,
+            vkCachePath: String?,
+            maxContextLen: Int,
+            speculativeMode: Int,
+            moeTopK: Int,
+        ): Long {
+            lastRoute = route
+            lastThreads = threads
+            lastLowPriority = lowPriority
+            lastNpuWaitMs = npuWaitMs
+            lastSkipRoutes = skipRoutes
+            lastDspLibDir = dspLibDir
+            lastVkCachePath = vkCachePath
+            lastMaxContextLen = maxContextLen
+            lastSpeculativeMode = speculativeMode
+            lastMoeTopK = moeTopK
+            return 100L
+        }
+
+        override fun unload(enginePtr: Long) {
+            unloadedEnginePtrs.add(enginePtr)
+            unloadedEngineCount.incrementAndGet()
+        }
+
+        override fun getModelInfo(enginePtr: Long): NativeModelInfo =
+            NativeModelInfo(
+                id = "",
+                name = "",
+                family = "",
+                license = "",
+                memoryBytes = 1_000_000L,
+                route = lastRoute,
+                maxContextLen = 4096,
+                vocabSize = 32000,
+                hasVision = true,
+                isMoE = false,
+                maxLoops = 1,
+                vtcmBytes = 0L,
+            )
+
+        override fun getRoute(enginePtr: Long): Int = lastRoute
+
+        override fun isYielded(enginePtr: Long): Boolean = yieldedState
+
+        override fun generate(
+            enginePtr: Long,
+            promptUtf8: ByteArray,
+            job: Long,
+            maxNewTokens: Int,
+            maxContextLen: Int,
+            temperature: Float,
+            topP: Float,
+            topK: Int,
+            seed: Long,
+            speculativeMode: Int,
+            imagesRgb: Array<ByteArray>,
+            widths: IntArray,
+            heights: IntArray,
+            strides: IntArray,
+            maxTokensPerImage: IntArray,
+            callback: RawTokenCallback?,
+        ): NativeResult {
+            lastMultimodalImageCount = imagesRgb.size
+            onGenerate?.let { return it(enginePtr, job, callback) }
+            var stopped = false
+            if (callback != null) {
+                for ((id, bytes) in scriptedTokens) {
+                    if (!callback.onTokenBytes(id, bytes)) {
+                        stopped = true
+                        break
+                    }
+                }
+            }
+            return NativeResult(
+                job = job,
+                route = lastRoute.takeIf { it >= 0 } ?: Route.CPU.nativeValue,
+                fellBack = false,
+                fallbackReason = 0,
+                hardwareWaitMs = 0.0,
+                firstOutputMs = 10.0,
+                totalMs = 50.0,
+                stopped = stopped,
+                prefillTokens = 4,
+                prefillMs = 10.0,
+                decodeTokens = 2,
+                decodeMs = 40.0,
+                vtcmBytes = 0L,
+            )
+        }
+
+        override fun cancel(enginePtr: Long, job: Long) {
+            cancelledCount.incrementAndGet()
+        }
+
+        override fun yieldHardware(enginePtr: Long, timeoutMs: Int): Boolean {
+            lastYieldTimeoutMs = timeoutMs
+            yieldedState = true
+            return yieldResult
+        }
+
+        override fun resumeHardware(enginePtr: Long) {
+            yieldedState = false
+        }
+
+        override fun setHardwareListener(enginePtr: Long, callback: RawHardwareCallback?) {
+            lastHardwareCallback = callback
+        }
+
+        override fun modelHasVision(enginePtr: Long): Boolean = true
+
+        override fun modelMaxContext(route: Int, modelPath: String): Int {
+            lastMaxContextRoute = route
+            return 8192
+        }
+
+        override fun tokenize(enginePtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
+            intArrayOf(1, 2, 3)
 
         override fun trimMemory(level: Int): Long {
             lastTrimLevel = level
             return 1024L
         }
 
-        override fun createEngine(
-            backend: Int,
-            numThreads: Int,
-            dspLibDir: String?,
-            vkCachePath: String?,
-            maxContextLen: Int,
-            speculativeMode: Int,
-        ): Long {
-            lastBackend = backend
-            lastNumThreads = numThreads
-            lastDspLibDir = dspLibDir
-            lastVkCachePath = vkCachePath
-            lastEngineMaxContextLen = maxContextLen
-            lastEngineSpeculativeMode = speculativeMode
-            return 100L
-        }
-
-        override fun destroyEngine(enginePtr: Long) {
-            destroyedEngines += 1
-        }
-
-        override fun modelMaxContext(enginePtr: Long, modelPath: String): Int {
-            lastModelMaxContextPath = modelPath
-            return 8192
-        }
-
-        override fun setMoeTopK(enginePtr: Long, topK: Int) {
-            lastMoeTopK = topK
-        }
-
-        override fun loadModel(enginePtr: Long, modelPath: String): Long = 200L
-
-        override fun freeModel(modelPtr: Long) {
-            freedModels += 1
-        }
-
-        override fun modelHasVision(modelPtr: Long): Boolean = true
-
-        override fun createSession(
-            modelPtr: Long,
+        override fun sessionCreate(
+            enginePtr: Long,
             maxContextLen: Int,
             temperature: Float,
             topP: Float,
@@ -565,18 +876,17 @@ class OptionsAndApiOrchestrationTest {
             return 300L
         }
 
-        override fun resetSession(sessionPtr: Long) {
-            resetCount += 1
+        override fun sessionDestroy(sessionPtr: Long) {
+            destroyedSessionCount.incrementAndGet()
         }
 
-        override fun destroySession(sessionPtr: Long) {
-            destroyedSessionPtrs.add(sessionPtr)
-            destroyedSessionCount.incrementAndGet()
+        override fun sessionReset(sessionPtr: Long) {
+            resetCount += 1
         }
 
         override fun sessionMaxContext(sessionPtr: Long): Int = 4096
 
-        override fun setSampling(
+        override fun sessionSetSampling(
             sessionPtr: Long,
             temperature: Float,
             topP: Float,
@@ -589,25 +899,9 @@ class OptionsAndApiOrchestrationTest {
             lastSamplingSeed = seed
         }
 
-        override fun setDraftModel(sessionPtr: Long, draftDir: String?) {
-            lastDraftDir = draftDir
-        }
+        override fun sessionPrefill(sessionPtr: Long, tokens: IntArray) = Unit
 
-        override fun setLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) {
-            lastLoops = loops
-            lastShareAttentionCache = shareAttentionCache
-        }
-
-        override fun getLoops(sessionPtr: Long): IntArray = intArrayOf(lastLoops, lastMaxLoops)
-
-        override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
-            intArrayOf(1, 2, 3)
-
-        override fun prefill(sessionPtr: Long, tokens: IntArray) {
-            onPrefill?.invoke(sessionPtr)
-        }
-
-        override fun prefillMultimodal(
+        override fun sessionPrefillMultimodal(
             sessionPtr: Long,
             promptUtf8: ByteArray,
             imagesRgb: Array<ByteArray>,
@@ -619,51 +913,63 @@ class OptionsAndApiOrchestrationTest {
             lastMultimodalImageCount = imagesRgb.size
         }
 
-        override fun decodeStep(sessionPtr: Long): Int = 42
+        override fun sessionDecodeStep(sessionPtr: Long): Int = 42
 
-        override fun generate(
+        override fun sessionGenerate(
             sessionPtr: Long,
             promptUtf8: ByteArray,
+            job: Long,
             maxNewTokens: Int,
-            callback: RawTokenCallback?,
-        ): Boolean {
-            onGenerate?.let { return it(sessionPtr, callback) }
-            if (callback == null) return false
-            for ((id, bytes) in scriptedTokens) {
-                if (callback.onTokenBytes(id, bytes)) {
-                    return true
-                }
-            }
-            return false
-        }
-
-        override fun generateMultimodal(
-            sessionPtr: Long,
-            promptUtf8: ByteArray,
+            maxContextLen: Int,
+            temperature: Float,
+            topP: Float,
+            topK: Int,
+            seed: Long,
+            speculativeMode: Int,
             imagesRgb: Array<ByteArray>,
             widths: IntArray,
             heights: IntArray,
             strides: IntArray,
             maxTokensPerImage: IntArray,
-            maxNewTokens: Int,
             callback: RawTokenCallback?,
-        ): Boolean {
-            lastMultimodalImageCount = imagesRgb.size
-            return generate(sessionPtr, promptUtf8, maxNewTokens, callback)
+        ): NativeResult = generate(
+            enginePtr = 100L,
+            promptUtf8 = promptUtf8,
+            job = job,
+            maxNewTokens = maxNewTokens,
+            maxContextLen = maxContextLen,
+            temperature = temperature,
+            topP = topP,
+            topK = topK,
+            seed = seed,
+            speculativeMode = speculativeMode,
+            imagesRgb = imagesRgb,
+            widths = widths,
+            heights = heights,
+            strides = strides,
+            maxTokensPerImage = maxTokensPerImage,
+            callback = callback,
+        )
+
+        override fun sessionGetStats(sessionPtr: Long): NativeStats =
+            NativeStats(Route.NPU.nativeValue, 16, 10.0, 32, 400.0, 4_000_000L)
+
+        override fun sessionSetDraftModel(sessionPtr: Long, draftDir: String?) {
+            lastDraftDir = draftDir
         }
 
-        override fun cancelGeneration(sessionPtr: Long) {
-            cancelledSessionCount.incrementAndGet()
-        }
-
-        override fun getStats(sessionPtr: Long): NativeStats =
-            NativeStats(Backend.HEXAGON.nativeCode, 16, 10.0, 32, 400.0, 4_000_000L)
-
-        override fun getSpecStats(sessionPtr: Long): NativeSpecStats =
+        override fun sessionGetSpecStats(sessionPtr: Long): NativeSpecStats =
             NativeSpecStats(1, 2, 1, 3, 9, 5, 4, 10.0, 20.0, 30.0)
 
-        override fun getVisionStats(sessionPtr: Long): NativeVisionStats =
-            NativeVisionStats(1, 256, 55.0, 12.0, Backend.VULKAN.nativeCode)
+        override fun sessionGetVisionStats(sessionPtr: Long): NativeVisionStats =
+            NativeVisionStats(1, 256, 55.0, 12.0, Route.GPU.nativeValue)
+
+        override fun sessionSetLoops(sessionPtr: Long, loops: Int, shareAttentionCache: Boolean) {
+            lastLoops = loops
+            lastShareAttentionCache = shareAttentionCache
+        }
+
+        override fun sessionGetLoops(sessionPtr: Long): IntArray = intArrayOf(lastLoops, lastMaxLoops)
 
         override fun packFile(
             inputPath: String,

@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aegon::{
-    AegonBackend, AegonEngineOpts, AegonStatus, aegon_engine_create, aegon_engine_destroy,
-    aegon_engine_set_moe_top_k, aegon_last_error, aegon_model_free, aegon_model_load,
-    aegon_trim_memory,
+    AegonOptions, AegonRoute, AegonStatus, aegon_last_error, aegon_load, aegon_options_init,
+    aegon_trim_memory, aegon_unload,
 };
 use aegon_core::config::{MoeFfnConfig, Qwen35Config};
 use aegon_core::format::{
@@ -288,53 +287,47 @@ fn last_err_str() -> String {
     }
 }
 
-fn try_abi_load(path: &Path, backend: AegonBackend) -> (AegonStatus, *mut aegon::AegonModel, *mut aegon::AegonEngine, String) {
+fn try_abi_load_with_top_k(path: &Path, route: AegonRoute, moe_top_k: u32) -> (AegonStatus, *mut aegon::AegonEngine, String) {
     let c_dsp = CString::new("/nonexistent/dsp").unwrap();
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
-    let opts = AegonEngineOpts {
-        backend,
-        num_threads: 1,
-        dsp_lib_dir: c_dsp.as_ptr(),
-        vk_cache_path: std::ptr::null(),
-        max_context_len: 0,
-        speculative_mode: 0,
-    };
+    let mut opts = AegonOptions::default();
+    unsafe { aegon_options_init(&mut opts, std::mem::size_of::<AegonOptions>()) };
+    opts.model_path = c_path.as_ptr();
+    opts.route = route;
+    opts.threads = 1;
+    opts.dsp_lib_dir = c_dsp.as_ptr();
+    opts.moe_top_k = moe_top_k;
     let mut engine = std::ptr::null_mut();
-    let st = unsafe { aegon_engine_create(&opts, &mut engine) };
-    assert_eq!(st, AegonStatus::Ok);
-    let mut model = std::ptr::null_mut();
-    let st = unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) };
+    let st = unsafe { aegon_load(&opts, &mut engine) };
     let err = if st != AegonStatus::Ok {
         last_err_str()
     } else {
         String::new()
     };
-    (st, model, engine, err)
+    (st, engine, err)
+}
+
+fn try_abi_load(path: &Path, route: AegonRoute) -> (AegonStatus, *mut aegon::AegonEngine, String) {
+    try_abi_load_with_top_k(path, route, 0)
 }
 
 #[test]
 fn engine_moe_top_k_applies_to_the_next_model_load() {
     let tmp = build_tiny_gqa_dense_moe_file("top_k");
-    let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Cpu);
-    assert_eq!(st, AegonStatus::Ok, "{err}");
-    unsafe { aegon_model_free(model) };
-    let path = CString::new(tmp.0.to_str().unwrap()).unwrap();
-    for (top_k, want) in [(1, AegonStatus::Ok), (3, AegonStatus::ErrInvalidArg), (0, AegonStatus::Ok)] {
-        let mut model = std::ptr::null_mut();
-        unsafe {
-            assert_eq!(aegon_engine_set_moe_top_k(engine, top_k), AegonStatus::Ok);
-            assert_eq!(aegon_model_load(engine, path.as_ptr(), &mut model), want, "top_k={top_k}");
-        }
+    for (top_k, want) in [
+        (1u32, AegonStatus::Ok),
+        (3u32, AegonStatus::ErrInvalidUse),
+        (0u32, AegonStatus::Ok),
+    ] {
+        let (st, engine, err) = try_abi_load_with_top_k(&tmp.0, AegonRoute::Cpu, top_k);
+        assert_eq!(st, want, "top_k={top_k} err={err}");
         if want == AegonStatus::Ok {
-            unsafe { aegon_model_free(model) };
+            assert!(!engine.is_null());
+            unsafe { aegon_unload(engine) };
         } else {
-            assert!(model.is_null());
-            assert!(last_err_str().contains("1..=2"), "{}", last_err_str());
+            assert!(engine.is_null());
+            assert!(err.contains("1..=2"), "{err}");
         }
-    }
-    unsafe {
-        aegon_engine_destroy(engine);
-        assert_eq!(aegon_engine_set_moe_top_k(std::ptr::null_mut(), 1), AegonStatus::ErrInvalidArg);
     }
 }
 
@@ -351,41 +344,35 @@ fn mem_guard_refuses_tiny_fake_mem_available_and_allocates_nothing() {
     let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
 
     let rpc_before = rpcmem_alloc_count();
-    let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Hexagon);
-    assert_eq!(st, AegonStatus::ErrBackend, "expected ErrBackend, err={err}");
-    assert!(model.is_null());
+    let (st, engine, err) = try_abi_load(&tmp.0, AegonRoute::Npu);
+    assert_eq!(st, AegonStatus::ErrHardwareFailed, "expected ErrHardwareFailed, err={err}");
+    assert!(engine.is_null());
     assert!(err.contains("pinned memory"), "unexpected err: {err}");
     assert!(err.contains("MemAvailable"), "unexpected err: {err}");
     assert_eq!(rpcmem_alloc_count(), rpc_before, "Hexagon allocated rpcmem despite guard refusal");
-    unsafe { aegon_engine_destroy(engine) };
 
     {
         let _uma = ScopedVkUmaOverride::new(true);
         let vk_before = vk_alloc_count();
-        let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Vulkan);
-        assert_eq!(st, AegonStatus::ErrBackend, "expected ErrBackend, err={err}");
-        assert!(model.is_null());
+        let (st, engine, err) = try_abi_load(&tmp.0, AegonRoute::Gpu);
+        assert_eq!(st, AegonStatus::ErrOutOfMemory, "expected ErrOutOfMemory, err={err}");
+        assert!(engine.is_null());
         assert!(err.contains("pinned memory"), "unexpected err: {err}");
         assert!(err.contains("try --backend hexagon"), "unexpected err: {err}");
         assert_eq!(vk_alloc_count(), vk_before, "Vulkan allocated buffers despite guard refusal");
-        unsafe { aegon_engine_destroy(engine) };
     }
 
     {
         let _dgpu = ScopedVkUmaOverride::new(false);
-        let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Vulkan);
+        let (st, engine, err) = try_abi_load(&tmp.0, AegonRoute::Gpu);
         if st == AegonStatus::Ok {
-            assert!(!model.is_null());
-            unsafe {
-                aegon_model_free(model);
-                aegon_engine_destroy(engine);
-            }
+            assert!(!engine.is_null());
+            unsafe { aegon_unload(engine) };
         } else {
             assert!(
                 !err.contains("pinned memory"),
                 "discrete GPU should not trigger pinned-memory guard, got: {err}"
             );
-            unsafe { aegon_engine_destroy(engine) };
         }
     }
 }
@@ -544,11 +531,10 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
         let _m = ScopedMemAvailableOverride::new(Some(margin + 512 * 1024));
         let floor_planned = planned_qwen35_hexagon_bytes(&weights, 512).unwrap();
         assert!(floor_planned > 512 * 1024);
-        let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Hexagon);
-        assert_eq!(st, AegonStatus::ErrBackend, "expected ErrBackend below floor, err={err}");
-        assert!(model.is_null());
+        let (st, engine, err) = try_abi_load(&tmp.0, AegonRoute::Npu);
+        assert_eq!(st, AegonStatus::ErrHardwareFailed, "expected ErrHardwareFailed below floor, err={err}");
+        assert!(engine.is_null());
         assert!(err.contains("pinned memory"), "unexpected err: {err}");
-        unsafe { aegon_engine_destroy(engine) };
     }
 }
 
@@ -731,10 +717,9 @@ fn qwen35_aegon_moe_bounded_trim_memory_and_uma_refusal() {
         let _uma = ScopedVkUmaOverride::new(true);
         let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
         let vk_before = vk_alloc_count();
-        let (st, m_ptr, eng, err) = try_abi_load(&tmp.0, AegonBackend::Vulkan);
-        assert_eq!(st, AegonStatus::ErrBackend, "expected Vulkan ErrBackend, err={err}");
-        assert!(m_ptr.is_null());
+        let (st, eng, err) = try_abi_load(&tmp.0, AegonRoute::Gpu);
+        assert_eq!(st, AegonStatus::ErrOutOfMemory, "expected Vulkan ErrOutOfMemory, err={err}");
+        assert!(eng.is_null());
         assert_eq!(vk_alloc_count(), vk_before);
-        unsafe { aegon_engine_destroy(eng) };
     }
 }

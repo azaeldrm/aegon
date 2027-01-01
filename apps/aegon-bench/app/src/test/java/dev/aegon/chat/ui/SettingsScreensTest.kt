@@ -13,10 +13,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import dev.aegon.chat.AegonChatApp
@@ -26,7 +28,10 @@ import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.server.LocalServerState
+import dev.aegon.chat.server.ServerActivity
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.LocalServerAccess
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
@@ -48,7 +53,7 @@ class SettingsScreensTest {
   val rule = createEmptyComposeRule()
 
   private val harness = ScreenHarness(rule)
-  private val actions = SettingsActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+  private val actions = SettingsActions({}, {}, {}, {}, {}, {}, {}, {}, {}, {})
 
   @Composable
   private fun Settings() = AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
@@ -85,6 +90,15 @@ class SettingsScreensTest {
   }
 
   @Test
+  fun settingsScreenHasNoModelProfilePicker() {
+    harness.interact({ Settings() }) {
+      val nodes = rule.onAllNodesWithText("Model profile", substring = true, ignoreCase = true)
+        .fetchSemanticsNodes()
+      assertTrue("Expected no Model profile row in Settings", nodes.isEmpty())
+    }
+  }
+
+  @Test
   fun loopsSettingShownOnlyForDory2Model() {
     harness.interact({ Settings() }) {
       val hidden = rule.onAllNodesWithText("More loops think harder but run slower").fetchSemanticsNodes()
@@ -110,7 +124,6 @@ class SettingsScreensTest {
     var chosenLoops = -1
     val dory2Actions = SettingsActions(
       onThemeChange = {},
-      onProfileChange = {},
       onImportFile = {},
       onOpenBackends = {},
       onOpenModels = {},
@@ -131,6 +144,47 @@ class SettingsScreensTest {
       assertEquals(1, help.size)
       rule.onNodeWithText("4").performClick()
       assertEquals(4, chosenLoops)
+    }
+  }
+
+  @Test
+  fun localServerRowShowsModeSubtitleAndRunningValue() {
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(
+          settings = AppSettings(localServerAccess = LocalServerAccess.TAILSCALE),
+          models = SampleData.models,
+          deviceName = SampleData.device.name,
+          actions = actions,
+          localServerValue = LocalServerSnippets.settingsRowValue(
+            LocalServerState.Running(8080, ServerActivity.Idle(), LocalServerAccess.TAILSCALE),
+          ),
+        )
+      }
+    }) {
+      rule.onNodeWithText("OpenAI-compatible endpoint for your Tailscale devices")
+        .performScrollTo()
+        .assertIsDisplayed()
+      rule.onNodeWithText("On · Tailscale").performScrollTo().assertIsDisplayed()
+    }
+
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(
+          settings = AppSettings(localServerAccess = LocalServerAccess.LAN),
+          models = SampleData.models,
+          deviceName = SampleData.device.name,
+          actions = actions,
+          localServerValue = LocalServerSnippets.settingsRowValue(
+            LocalServerState.Running(8080, ServerActivity.Idle(), LocalServerAccess.LAN),
+          ),
+        )
+      }
+    }) {
+      rule.onNodeWithText("OpenAI-compatible endpoint for devices on your network")
+        .performScrollTo()
+        .assertIsDisplayed()
+      rule.onNodeWithText("On · Network").performScrollTo().assertIsDisplayed()
     }
   }
 

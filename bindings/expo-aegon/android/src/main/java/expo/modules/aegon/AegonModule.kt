@@ -5,6 +5,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
+import android.util.Log
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
@@ -22,11 +24,12 @@ import java.util.concurrent.atomic.AtomicLong
 internal class AegonCodedException(
   code: String,
   message: String,
-  cause: Throwable? = null
+  cause: Throwable? = null,
 ) : CodedException(code, message, cause)
 
 class AegonModule : Module() {
   companion object {
+    private const val LOG_TAG = "Aegon"
     private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
     private const val PACKER_STACK_SIZE_BYTES = 8L * 1024L * 1024L
     private const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
@@ -50,19 +53,66 @@ class AegonModule : Module() {
       else -> throw IllegalArgumentException("Unsupported Aegon speculativeMode: '$value'")
     }
 
-    private fun parseBackend(name: String?): Int = when (name?.lowercase()) {
-      null, "", "auto" -> AegonNative.BACKEND_AUTO
-      "cpu" -> AegonNative.BACKEND_CPU
-      "hexagon" -> AegonNative.BACKEND_HEXAGON
-      "vulkan" -> AegonNative.BACKEND_VULKAN
-      else -> throw IllegalArgumentException("Unsupported Aegon backend: '$name'")
+    private fun parseRoute(name: String?): Int = when (name?.lowercase()) {
+      null, "", "auto" -> AegonNative.ROUTE_AUTO
+      "npu" -> AegonNative.ROUTE_NPU
+      "gpu" -> AegonNative.ROUTE_GPU
+      "cpu" -> AegonNative.ROUTE_CPU
+      else -> throw IllegalArgumentException("Unsupported Aegon route: '$name'")
     }
 
-    private fun backendToString(code: Int): String = when (code) {
-      AegonNative.BACKEND_CPU -> "cpu"
-      AegonNative.BACKEND_HEXAGON -> "hexagon"
-      AegonNative.BACKEND_VULKAN -> "vulkan"
+    private fun parseSkipRoutes(raw: Any?): Int {
+      if (raw == null) return 0
+      val list = raw as? List<*>
+        ?: throw IllegalArgumentException("skipRoutes must be a list of route names")
+      var mask = 0
+      for (item in list) {
+        val name = item as? String
+          ?: throw IllegalArgumentException("skipRoutes entries must be route strings")
+        val code = parseRoute(name)
+        if (code == AegonNative.ROUTE_AUTO) {
+          throw IllegalArgumentException("skipRoutes must not contain 'auto'")
+        }
+        mask = mask or (1 shl code)
+      }
+      val allMask =
+        (1 shl AegonNative.ROUTE_NPU) or
+          (1 shl AegonNative.ROUTE_GPU) or
+          (1 shl AegonNative.ROUTE_CPU)
+      if ((mask and allMask.inv()) != 0 || mask == allMask) {
+        throw IllegalArgumentException("skipRoutes cannot exclude all routes (npu, gpu, cpu)")
+      }
+      return mask
+    }
+
+    private fun routeToString(code: Int): String = when (code) {
+      AegonNative.ROUTE_NPU -> "npu"
+      AegonNative.ROUTE_GPU -> "gpu"
+      AegonNative.ROUTE_CPU -> "cpu"
       else -> "auto"
+    }
+
+    private fun eventTypeToString(code: Int): String = when (code) {
+      AegonNative.EVENT_YIELDED -> "yielded"
+      AegonNative.EVENT_RESUMED -> "resumed"
+      AegonNative.EVENT_WAITING -> "waiting"
+      AegonNative.EVENT_FELL_BACK -> "fellBack"
+      AegonNative.EVENT_RETURNED -> "returned"
+      AegonNative.EVENT_NPU_DROPPED -> "npuDropped"
+      else -> "yielded"
+    }
+
+    private fun reasonToStringOrNull(code: Int): String? = when (code) {
+      AegonNative.REASON_NPU_BUSY -> "npuBusy"
+      AegonNative.REASON_NPU_FAILED -> "npuFailed"
+      AegonNative.REASON_NOT_SUPPORTED -> "notSupported"
+      AegonNative.REASON_APP_REQUEST -> "appRequest"
+      else -> null
+    }
+
+    private fun logLevelToString(code: Int): String = when (code) {
+      AegonNative.LOG_LEVEL_WARN -> "warn"
+      else -> "info"
     }
 
     private fun parsePackProfile(name: String?): Int = when (name?.lowercase()) {
@@ -72,15 +122,26 @@ class AegonModule : Module() {
       else -> throw IllegalArgumentException("Unsupported Aegon pack profile: '$name'")
     }
 
-    private fun statusErrorCode(status: Int): String = when (status) {
-      AegonNative.STATUS_ERR_INVALID_ARG -> "ERR_INVALID_ARG"
-      AegonNative.STATUS_ERR_IO -> "ERR_IO"
-      AegonNative.STATUS_ERR_FORMAT -> "ERR_FORMAT"
-      AegonNative.STATUS_ERR_BACKEND -> "ERR_BACKEND"
-      AegonNative.STATUS_ERR_OOM -> "ERR_OOM"
-      AegonNative.STATUS_ERR_CONTEXT_FULL -> "ERR_CONTEXT_FULL"
-      AegonNative.STATUS_ERR_CANCELLED -> "ERR_CANCELLED"
-      else -> "ERR_UNKNOWN"
+    private fun statusErrorKind(status: Int): String = when (status) {
+      AegonNative.STATUS_ERR_INVALID_USE -> "invalidUse"
+      AegonNative.STATUS_ERR_OUT_OF_MEMORY -> "outOfMemory"
+      AegonNative.STATUS_ERR_MODEL_INVALID -> "modelInvalid"
+      AegonNative.STATUS_ERR_HARDWARE_FAILED -> "hardwareFailed"
+      AegonNative.STATUS_ERR_NPU_BUSY -> "npuBusy"
+      AegonNative.STATUS_ERR_ENGINE_BUSY -> "engineBusy"
+      AegonNative.STATUS_ERR_CANCELLED -> "cancelled"
+      AegonNative.STATUS_ERR_TIMEOUT -> "timeout"
+      AegonNative.STATUS_ERR_INPUT -> "input"
+      AegonNative.STATUS_ERR_INPUT_TOO_LONG -> "inputTooLong"
+      AegonNative.STATUS_ERR_PERMISSION -> "permission"
+      else -> "internal"
+    }
+
+    private fun imageErrorKind(code: String): String = when (code) {
+      "ERR_INVALID_ARG" -> "invalidUse"
+      "ERR_OOM" -> "outOfMemory"
+      "ERR_IO", "ERR_FORMAT" -> "input"
+      else -> "internal"
     }
 
     private fun normalizeLocalPath(path: String): String {
@@ -91,13 +152,43 @@ class AegonModule : Module() {
       }
     }
 
+    private fun modelInfoToMap(info: NativeModelInfo): Map<String, Any> = mapOf(
+      "id" to info.id,
+      "name" to info.name,
+      "family" to info.family,
+      "license" to info.license,
+      "memoryBytes" to info.memoryBytes.toDouble(),
+      "maxContextLen" to info.maxContextLen,
+      "vocabSize" to info.vocabSize,
+      "hasVision" to info.hasVision,
+      "isMoE" to info.isMoE,
+      "maxLoops" to info.maxLoops,
+      "vtcmBytes" to info.vtcmBytes.toDouble(),
+    )
+
+    private fun generateResultToMap(result: NativeGenerateResult): Map<String, Any?> = mapOf(
+      "job" to result.job.toDouble(),
+      "route" to routeToString(result.route),
+      "fellBack" to result.fellBack,
+      "fallbackReason" to reasonToStringOrNull(result.fallbackReason),
+      "hardwareWaitMs" to result.hardwareWaitMs,
+      "firstOutputMs" to result.firstOutputMs,
+      "totalMs" to result.totalMs,
+      "stopped" to result.stopped,
+      "prefillTokens" to result.prefillTokens,
+      "prefillMs" to result.prefillMs,
+      "decodeTokens" to result.decodeTokens,
+      "decodeMs" to result.decodeMs,
+      "vtcmBytes" to result.vtcmBytes.toDouble(),
+    )
+
     private fun statsToMap(stats: NativeStats): Map<String, Any> = mapOf(
-      "activeBackend" to backendToString(stats.activeBackend),
+      "route" to routeToString(stats.route),
       "prefillTokens" to stats.prefillTokens,
       "prefillMs" to stats.prefillMs,
       "decodeTokens" to stats.decodeTokens,
       "decodeMs" to stats.decodeMs,
-      "vtcmBytes" to stats.vtcmBytes.toDouble()
+      "vtcmBytes" to stats.vtcmBytes.toDouble(),
     )
 
     private fun specStatsToMap(stats: NativeSpecStats): Map<String, Any> = mapOf(
@@ -110,7 +201,7 @@ class AegonModule : Module() {
       "plainSteps" to stats.plainSteps.toDouble(),
       "draftMs" to stats.draftMs,
       "verifyMs" to stats.verifyMs,
-      "plainMs" to stats.plainMs
+      "plainMs" to stats.plainMs,
     )
 
     private fun visionStatsToMap(stats: NativeVisionStats): Map<String, Any> = mapOf(
@@ -118,7 +209,7 @@ class AegonModule : Module() {
       "imageTokens" to stats.imageTokens,
       "encodeMs" to stats.encodeMs,
       "loadMs" to stats.loadMs,
-      "encoderBackend" to backendToString(stats.encoderBackend)
+      "encoderRoute" to routeToString(stats.encoderRoute),
     )
 
     private fun resolveModelsDir(context: Context, modelDir: String?): File {
@@ -136,7 +227,7 @@ class AegonModule : Module() {
       if (raw !is Map<*, *>) {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.INVALID,
-          "Invalid $label."
+          "Invalid $label.",
         )
       }
       val result = HashMap<String, Any?>(raw.size)
@@ -144,7 +235,7 @@ class AegonModule : Module() {
         if (k !is String) {
           throw ModelFileDownloadException(
             ModelFileDownloadException.Kind.INVALID,
-            "Invalid $label key."
+            "Invalid $label key.",
           )
         }
         result[k] = v
@@ -157,7 +248,7 @@ class AegonModule : Module() {
       if (value !is String || value.isBlank()) {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.INVALID,
-          "Missing or invalid $label."
+          "Missing or invalid $label.",
         )
       }
       return value
@@ -168,21 +259,21 @@ class AegonModule : Module() {
       if (value !is Number) {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.INVALID,
-          "Missing or invalid $label."
+          "Missing or invalid $label.",
         )
       }
       val d = value.toDouble()
       if (!d.isFinite() || d % 1.0 != 0.0 || d <= 0.0 || d > Long.MAX_VALUE.toDouble()) {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.INVALID,
-          "Invalid $label."
+          "Invalid $label.",
         )
       }
       val parsed = value.toLong()
       if (parsed <= 0L) {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.INVALID,
-          "Invalid $label."
+          "Invalid $label.",
         )
       }
       return parsed
@@ -191,13 +282,13 @@ class AegonModule : Module() {
     private data class ParsedDownloadPlan(
       val modelFile: File,
       val drafterDir: File?,
-      val requests: List<ModelFileRequest>
+      val requests: List<ModelFileRequest>,
     )
 
     private fun parseDownloadPlan(
       dir: File,
       spec: Map<String, Any?>,
-      includeDrafter: Boolean
+      includeDrafter: Boolean,
     ): ParsedDownloadPlan {
       val specId = parseRequiredString(spec, "id", "model id")
       val fileName = parseRequiredString(spec, "fileName", "model fileName")
@@ -210,8 +301,8 @@ class AegonModule : Module() {
           fileName = fileName,
           url = url,
           sizeBytes = sizeBytes,
-          sha256 = sha256
-        )
+          sha256 = sha256,
+        ),
       )
       var drafterDir: File? = null
       val rawDrafter = spec["drafter"]
@@ -221,7 +312,7 @@ class AegonModule : Module() {
         if (rawFiles !is List<*>) {
           throw ModelFileDownloadException(
             ModelFileDownloadException.Kind.INVALID,
-            "Missing or invalid drafter files."
+            "Missing or invalid drafter files.",
           )
         }
         if (rawFiles.isNotEmpty()) {
@@ -235,7 +326,7 @@ class AegonModule : Module() {
               fileName = parseRequiredString(fileMap, "name", "drafter file name"),
               url = parseRequiredString(fileMap, "url", "drafter file url"),
               sizeBytes = parseRequiredPositiveLong(fileMap, "sizeBytes", "drafter file sizeBytes"),
-              sha256 = parseRequiredString(fileMap, "sha256", "drafter file sha256")
+              sha256 = parseRequiredString(fileMap, "sha256", "drafter file sha256"),
             )
           }
           drafterDir = targetDrafterDir
@@ -244,7 +335,7 @@ class AegonModule : Module() {
       return ParsedDownloadPlan(
         modelFile = File(dir, fileName),
         drafterDir = drafterDir,
-        requests = requests
+        requests = requests,
       )
     }
 
@@ -259,11 +350,11 @@ class AegonModule : Module() {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.IO,
           "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
-          e
+          e,
         )
       } ?: throw ModelFileDownloadException(
         ModelFileDownloadException.Kind.IO,
-        "ConnectivityManager is unavailable."
+        "ConnectivityManager is unavailable.",
       )
       val network = try {
         cm.activeNetwork
@@ -271,11 +362,11 @@ class AegonModule : Module() {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.IO,
           "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
-          e
+          e,
         )
       } ?: throw ModelFileDownloadException(
         ModelFileDownloadException.Kind.IO,
-        "No active Wi-Fi or Ethernet connection."
+        "No active Wi-Fi or Ethernet connection.",
       )
       val capabilities = try {
         cm.getNetworkCapabilities(network)
@@ -283,7 +374,7 @@ class AegonModule : Module() {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.IO,
           "wifiOnly requires android.permission.ACCESS_NETWORK_STATE permission.",
-          e
+          e,
         )
       }
       val isWifiOrEthernet = capabilities != null &&
@@ -295,24 +386,33 @@ class AegonModule : Module() {
       if (!isWifiOrEthernet) {
         throw ModelFileDownloadException(
           ModelFileDownloadException.Kind.IO,
-          "wifiOnly is set, but the active network is not Wi-Fi or Ethernet."
+          "wifiOnly is set, but the active network is not Wi-Fi or Ethernet.",
         )
       }
       return { url -> network.openConnection(url) as HttpURLConnection }
     }
+
+    private fun defaultLogcat(level: Int, message: String) {
+      if (level == AegonNative.LOG_LEVEL_WARN) {
+        Log.w(LOG_TAG, message)
+      } else {
+        Log.i(LOG_TAG, message)
+      }
+    }
   }
 
   private val idCounter = AtomicLong(0L)
+  private val inferenceThreadCounter = AtomicLong(0L)
   private val downloadThreadCounter = AtomicLong(0L)
   private val engines = ConcurrentHashMap<String, Long>()
-  private val models = ConcurrentHashMap<String, Long>()
   private val sessions = ConcurrentHashMap<String, Long>()
-  private val activeCancellations = ConcurrentHashMap<String, AtomicBoolean>()
+  private val activeStopFlags = ConcurrentHashMap<String, AtomicBoolean>()
   private val activePackCancellations = ConcurrentHashMap<String, AtomicBoolean>()
   private val activeDownloadCancellations = ConcurrentHashMap<String, ModelFileDownloadControl>()
 
-  private val inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-    Thread(null, runnable, "aegon-inference", INFERENCE_STACK_SIZE_BYTES).apply {
+  private val inferenceExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+    val threadNum = inferenceThreadCounter.incrementAndGet()
+    Thread(null, runnable, "aegon-worker-$threadNum", INFERENCE_STACK_SIZE_BYTES).apply {
       isDaemon = true
     }
   }
@@ -343,10 +443,10 @@ class AegonModule : Module() {
       val msg = err.message?.takeIf { it.isNotBlank() }
         ?: runCatching { AegonNative.nativeGetLastError() }.getOrNull()?.takeIf { it.isNotBlank() }
         ?: "Native Aegon error (${err.statusCode})"
-      AegonCodedException(statusErrorCode(err.statusCode), msg, err)
+      AegonCodedException(statusErrorKind(err.statusCode), msg, err)
     }
     is ImageDecodeException -> {
-      AegonCodedException(err.errorCode, err.message ?: "Image decode failed", err)
+      AegonCodedException(imageErrorKind(err.errorCode), err.message ?: "Image decode failed", err)
     }
     is ModelFileDownloadException -> {
       val code = when (err.kind) {
@@ -357,16 +457,16 @@ class AegonModule : Module() {
       AegonCodedException(code, err.message ?: "Download failed", err)
     }
     is IllegalArgumentException -> {
-      AegonCodedException("ERR_INVALID_ARG", err.message ?: "Invalid argument", err)
+      AegonCodedException("invalidUse", err.message ?: "Invalid argument", err)
     }
     is IOException -> {
-      AegonCodedException("ERR_IO", err.message ?: "I/O error", err)
+      AegonCodedException("input", err.message ?: "I/O error", err)
     }
     is OutOfMemoryError -> {
-      AegonCodedException("ERR_OOM", err.message ?: "Out of memory", err)
+      AegonCodedException("outOfMemory", err.message ?: "Out of memory", err)
     }
     else -> {
-      AegonCodedException("ERR_INTERNAL", err.message ?: err.javaClass.simpleName, err)
+      AegonCodedException("internal", err.message ?: err.javaClass.simpleName, err)
     }
   }
 
@@ -389,81 +489,39 @@ class AegonModule : Module() {
     }
   }
 
-  private fun runOnInferenceThread(promise: Promise, block: () -> Any?) {
-    runOnExecutor(inferenceExecutor, promise, block)
+  private fun decodeImages(
+    context: Context,
+    rawImages: Any?,
+  ): List<DecodedImageRgb> {
+    if (rawImages == null) return emptyList()
+    val list = rawImages as? List<*>
+      ?: throw IllegalArgumentException("images must be a list")
+    return list.map { raw ->
+      val entry = raw as? Map<*, *>
+        ?: throw IllegalArgumentException("Each image entry must be a map")
+      val uri = (entry["uri"] as? String)
+        ?: throw IllegalArgumentException("Each image entry must contain a string 'uri'")
+      val maxTokens = (entry["maxTokens"] as? Number)?.toInt() ?: 0
+      ImageDecoder.decodeToRgb(context, uri, maxTokens)
+    }
   }
 
-  private fun executeGenerate(
-    sessionId: String,
-    prompt: String,
-    decodedImages: List<DecodedImageRgb>,
-    maxNewTokens: Int,
+  private fun buildTokenCallback(
     requestId: String,
-    cancelFlag: AtomicBoolean
-  ): Map<String, Any> {
-    val sessionPtr = sessions[sessionId]
-      ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-
-    val promptBytes = prompt.toByteArray(Charsets.UTF_8)
-    val outputBuilder = StringBuilder()
-    var tokenIndex = 0
-    var nativeCancelled = false
-
-    if (!cancelFlag.get()) {
-      val callback = TokenCallback { tokenId, piece ->
-        if (cancelFlag.get()) {
-          return@TokenCallback true
-        }
-
-        if (piece.isNotEmpty()) {
-          outputBuilder.append(piece)
-        }
-
-        val currentIndex = tokenIndex
-        tokenIndex += 1
-
-        sendEvent(
-          "onToken",
-          mapOf(
-            "requestId" to requestId,
-            "sessionId" to sessionId,
-            "tokenId" to tokenId,
-            "piece" to piece,
-            "index" to currentIndex
-          )
-        )
-
-        cancelFlag.get()
-      }
-
-      nativeCancelled = if (decodedImages.isEmpty()) {
-        AegonNative.nativeGenerate(
-          sessionPtr,
-          promptBytes,
-          maxNewTokens,
-          callback
-        )
-      } else {
-        AegonNative.nativeGenerateMultimodal(
-          sessionPtr,
-          promptBytes,
-          Array(decodedImages.size) { decodedImages[it].rgb },
-          IntArray(decodedImages.size) { decodedImages[it].width },
-          IntArray(decodedImages.size) { decodedImages[it].height },
-          IntArray(decodedImages.size) { decodedImages[it].maxTokens },
-          maxNewTokens,
-          callback
-        )
-      }
+    stopFlag: AtomicBoolean,
+  ): TokenCallback = TokenCallback { tokenId, text ->
+    if (stopFlag.get()) {
+      return@TokenCallback false
     }
-
-    val stats = AegonNative.nativeGetStats(sessionPtr)
-    return mapOf(
-      "text" to outputBuilder.toString(),
-      "tokenCount" to tokenIndex,
-      "cancelled" to (nativeCancelled || cancelFlag.get()),
-      "stats" to statsToMap(stats)
+    sendEvent(
+      "onToken",
+      mapOf(
+        "requestId" to requestId,
+        "tokenId" to tokenId,
+        "text" to text,
+      ),
     )
+    !stopFlag.get()
   }
 
   override fun definition() = ModuleDefinition {
@@ -473,7 +531,11 @@ class AegonModule : Module() {
       AegonNative.IMAGE_MARKER
     }
 
-    Events("onToken", "onPackProgress", "onDownloadProgress")
+    Property("CURRENT_JOB") {
+      AegonNative.CURRENT_JOB.toDouble()
+    }
+
+    Events("onToken", "onHardwareEvent", "onLog", "onPackProgress", "onDownloadProgress")
 
     Function("getDeviceTotalRamBytes") {
       val context = requireContext()
@@ -489,7 +551,49 @@ class AegonModule : Module() {
       HexagonSupport.isHexagonAvailable()
     }
 
-    AsyncFunction("createEngine") { options: Map<String, Any?>?, promise: Promise ->
+    Function("isSupported") { route: String ->
+      when (parseRoute(route)) {
+        AegonNative.ROUTE_AUTO, AegonNative.ROUTE_CPU -> true
+        AegonNative.ROUTE_NPU -> HexagonSupport.isHexagonAvailable()
+        AegonNative.ROUTE_GPU -> Build.SUPPORTED_ABIS?.contains("arm64-v8a") == true
+        else -> false
+      }
+    }
+
+    Function("abiVersion") {
+      AegonNative.nativeAbiVersion()
+    }
+
+    Function("statusName") { status: Int ->
+      AegonNative.nativeStatusName(status)
+    }
+
+    Function("setLogger") { enabled: Boolean ->
+      if (enabled) {
+        AegonNative.nativeLogSet { level, message ->
+          runCatching {
+            sendEvent(
+              "onLog",
+              mapOf(
+                "level" to logLevelToString(level),
+                "message" to message,
+              ),
+            )
+          }
+        }
+      } else {
+        AegonNative.nativeLogSet(::defaultLogcat)
+      }
+    }
+
+    AsyncFunction("verifyModel") { modelPath: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        AegonNative.nativeVerifyModel(normalizeLocalPath(modelPath))
+        null
+      }
+    }
+
+    AsyncFunction("load") { modelPath: String, options: Map<String, Any?>?, promise: Promise ->
       val context = try {
         requireContext()
       } catch (t: Throwable) {
@@ -497,9 +601,12 @@ class AegonModule : Module() {
         return@AsyncFunction
       }
 
-      runOnInferenceThread(promise) {
-        val backend = parseBackend(options?.get("backend") as? String)
-        val numThreads = (options?.get("numThreads") as? Number)?.toInt() ?: 0
+      runOnExecutor(inferenceExecutor, promise) {
+        val route = parseRoute(options?.get("route") as? String)
+        val threads = (options?.get("threads") as? Number)?.toInt() ?: 0
+        val lowPriority = (options?.get("lowPriority") as? Boolean) ?: true
+        val npuWaitMs = (options?.get("npuWaitMs") as? Number)?.toInt() ?: 2000
+        val skipRoutes = parseSkipRoutes(options?.get("skipRoutes"))
         val explicitDspDir = (options?.get("dspLibDir") as? String)
           ?.takeIf { it.isNotBlank() }
           ?.let(::normalizeLocalPath)
@@ -508,192 +615,147 @@ class AegonModule : Module() {
           ?.let(::normalizeLocalPath)
         val maxContextLen = (options?.get("maxContextLen") as? Number)?.toInt() ?: 0
         val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
+        val moeTopK = (options?.get("moeTopK") as? Number)?.toInt() ?: 0
 
-        val dspLibDir = explicitDspDir ?: DspAssets.ensureExtracted(context)
+        val needsDsp = route == AegonNative.ROUTE_NPU ||
+          (route == AegonNative.ROUTE_AUTO && (skipRoutes and (1 shl AegonNative.ROUTE_NPU)) == 0)
+        val dspLibDir = if (needsDsp) {
+          explicitDspDir ?: DspAssets.ensureExtracted(context)
+        } else {
+          explicitDspDir
+        }
         val vkCachePath = explicitVkCache ?: File(context.cacheDir, VK_CACHE_FILENAME).absolutePath
 
-        val enginePtr = AegonNative.nativeCreateEngine(
-          backend,
-          numThreads,
-          dspLibDir,
-          vkCachePath,
-          maxContextLen,
-          speculativeMode
+        val enginePtr = AegonNative.nativeLoad(
+          modelPath = normalizeLocalPath(modelPath),
+          route = route,
+          threads = threads,
+          lowPriority = lowPriority,
+          npuWaitMs = npuWaitMs,
+          skipRoutes = skipRoutes,
+          dspLibDir = dspLibDir,
+          vkCachePath = vkCachePath,
+          maxContextLen = maxContextLen,
+          speculativeMode = speculativeMode,
+          moeTopK = moeTopK,
         )
-        val handle = nextHandle("eng")
-        engines[handle] = enginePtr
-        handle
+        val engineId = nextHandle("eng")
+        engines[engineId] = enginePtr
+        AegonNative.nativeSetHardwareListener(enginePtr) { type, eventRoute, reason, waitedMs, job ->
+          runCatching {
+            sendEvent(
+              "onHardwareEvent",
+              mapOf(
+                "engineId" to engineId,
+                "type" to eventTypeToString(type),
+                "route" to routeToString(eventRoute),
+                "reason" to reasonToStringOrNull(reason),
+                "waitedMs" to waitedMs,
+                "job" to job.toDouble(),
+              ),
+            )
+          }
+        }
+        val info = AegonNative.nativeGetModelInfo(enginePtr)
+        val resolvedRoute = AegonNative.nativeGetRoute(enginePtr)
+        mapOf(
+          "engineId" to engineId,
+          "route" to routeToString(resolvedRoute),
+          "model" to modelInfoToMap(info),
+        )
       }
     }
 
-    AsyncFunction("destroyEngine") { engineId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
+    AsyncFunction("unload") { engineId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
         val ptr = engines.remove(engineId)
         if (ptr != null) {
-          AegonNative.nativeDestroyEngine(ptr)
+          AegonNative.nativeUnload(ptr)
         }
         null
       }
     }
 
-    AsyncFunction("loadModel") { engineId: String, modelPath: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val enginePtr = engines[engineId]
-          ?: throw IllegalArgumentException("Unknown or destroyed engine handle: $engineId")
-        val modelPtr = AegonNative.nativeLoadModel(enginePtr, normalizeLocalPath(modelPath))
-        val handle = nextHandle("mdl")
-        models[handle] = modelPtr
-        handle
+    AsyncFunction("getModelInfo") { engineId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        modelInfoToMap(AegonNative.nativeGetModelInfo(ptr))
       }
     }
 
-    AsyncFunction("freeModel") { modelId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val ptr = models.remove(modelId)
-        if (ptr != null) {
-          AegonNative.nativeFreeModel(ptr)
-        }
+    AsyncFunction("getRoute") { engineId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        routeToString(AegonNative.nativeGetRoute(ptr))
+      }
+    }
+
+    AsyncFunction("isHardwareYielded") { engineId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        AegonNative.nativeIsYielded(ptr)
+      }
+    }
+
+    AsyncFunction("yieldHardware") { engineId: String, timeoutMs: Int, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        AegonNative.nativeYield(ptr, timeoutMs)
+      }
+    }
+
+    AsyncFunction("resumeHardware") { engineId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        AegonNative.nativeResume(ptr)
         null
       }
     }
 
-    AsyncFunction("modelHasVision") { modelId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val modelPtr = models[modelId]
-          ?: throw IllegalArgumentException("Unknown or freed model handle: $modelId")
-        AegonNative.nativeModelHasVision(modelPtr)
+    AsyncFunction("cancel") { engineId: String, job: Double ->
+      val ptr = engines[engineId] ?: return@AsyncFunction
+      AegonNative.nativeCancel(ptr, job.toLong())
+    }
+
+    AsyncFunction("stopGeneration") { requestId: String ->
+      val flag = activeStopFlags[requestId] ?: return@AsyncFunction false
+      flag.set(true)
+      true
+    }
+
+    AsyncFunction("modelHasVision") { engineId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        AegonNative.nativeModelHasVision(ptr)
       }
     }
 
-    AsyncFunction("createSession") { modelId: String, options: Map<String, Any?>?, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val modelPtr = models[modelId]
-          ?: throw IllegalArgumentException("Unknown or freed model handle: $modelId")
-        val maxContextLen = (options?.get("maxContextLen") as? Number)?.toInt() ?: 0
-        val temperature = (options?.get("temperature") as? Number)?.toFloat() ?: 0.0f
-        val topP = (options?.get("topP") as? Number)?.toFloat() ?: 0.95f
-        val topK = (options?.get("topK") as? Number)?.toInt() ?: 64
-        val seed = (options?.get("seed") as? Number)?.toLong() ?: 0L
-        val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
-
-        val sessionPtr = AegonNative.nativeCreateSession(
-          modelPtr,
-          maxContextLen,
-          temperature,
-          topP,
-          topK,
-          seed,
-          speculativeMode
-        )
-        val handle = nextHandle("ses")
-        sessions[handle] = sessionPtr
-        handle
+    AsyncFunction("modelMaxContext") { route: String, modelPath: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        AegonNative.nativeModelMaxContext(parseRoute(route), normalizeLocalPath(modelPath))
       }
     }
 
-    AsyncFunction("setDraftModel") { sessionId: String, draftModelDir: String?, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        val normalizedDir = draftModelDir
-          ?.takeIf { it.isNotBlank() }
-          ?.let(::normalizeLocalPath)
-        AegonNative.nativeSetDraftModel(sessionPtr, normalizedDir)
-        null
-      }
-    }
-
-    AsyncFunction("setLoops") { sessionId: String, loops: Int, shareAttentionCache: Boolean, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        AegonNative.nativeSetLoops(sessionPtr, loops, shareAttentionCache)
-        null
-      }
-    }
-
-    AsyncFunction("getLoops") { sessionId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        val pair = AegonNative.nativeGetLoops(sessionPtr)
-        mapOf(
-          "loops" to pair[0],
-          "maxLoops" to pair[1]
-        )
-      }
-    }
-
-    AsyncFunction("resetSession") { sessionId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        AegonNative.nativeResetSession(sessionPtr)
-        null
-      }
-    }
-
-    AsyncFunction("destroySession") { sessionId: String, promise: Promise ->
-      activeCancellations[sessionId]?.set(true)
-      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
-      runOnInferenceThread(promise) {
-        val ptr = sessions.remove(sessionId)
-        if (ptr != null) {
-          AegonNative.nativeDestroySession(ptr)
-        }
-        null
-      }
-    }
-
-    AsyncFunction("tokenize") { modelId: String, text: String, addBos: Boolean, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val modelPtr = models[modelId]
-          ?: throw IllegalArgumentException("Unknown or freed model handle: $modelId")
-        val tokens = AegonNative.nativeTokenize(
-          modelPtr,
-          text.toByteArray(Charsets.UTF_8),
-          addBos
-        )
-        tokens.toList()
+    AsyncFunction("tokenize") { engineId: String, text: String, addBos: Boolean, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        AegonNative.nativeTokenize(ptr, text.toByteArray(Charsets.UTF_8), addBos).toList()
       }
     }
 
     AsyncFunction("generate") {
-        sessionId: String,
+        engineId: String,
         prompt: String,
-        maxNewTokens: Int,
+        options: Map<String, Any?>?,
         requestId: String,
         promise: Promise ->
-
-      val cancelFlag = AtomicBoolean(false)
-      val previousFlag = activeCancellations.put(sessionId, cancelFlag)
-      previousFlag?.set(true)
-      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
-
-      runOnInferenceThread(promise) {
-        try {
-          executeGenerate(
-            sessionId = sessionId,
-            prompt = prompt,
-            decodedImages = emptyList(),
-            maxNewTokens = maxNewTokens,
-            requestId = requestId,
-            cancelFlag = cancelFlag
-          )
-        } finally {
-          activeCancellations.remove(sessionId, cancelFlag)
-        }
-      }
-    }
-
-    AsyncFunction("generateMultimodal") {
-        sessionId: String,
-        prompt: String,
-        images: List<Map<String, Any?>>,
-        maxNewTokens: Int,
-        requestId: String,
-        promise: Promise ->
-
       val context = try {
         requireContext()
       } catch (t: Throwable) {
@@ -701,65 +763,270 @@ class AegonModule : Module() {
         return@AsyncFunction
       }
 
-      val cancelFlag = AtomicBoolean(false)
-      val previousFlag = activeCancellations.put(sessionId, cancelFlag)
-      previousFlag?.set(true)
-      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
+      val stopFlag = AtomicBoolean(false)
+      activeStopFlags[requestId] = stopFlag
 
-      runOnInferenceThread(promise) {
+      runOnExecutor(inferenceExecutor, promise) {
         try {
-          val decoded = images.map { entry ->
-            val uri = (entry["uri"] as? String)
-              ?: throw IllegalArgumentException("Each image entry must contain a string 'uri'")
-            val maxTokens = (entry["maxTokens"] as? Number)?.toInt() ?: 0
-            ImageDecoder.decodeToRgb(context, uri, maxTokens)
-          }
-          executeGenerate(
-            sessionId = sessionId,
-            prompt = prompt,
-            decodedImages = decoded,
+          val enginePtr = engines[engineId]
+            ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+          val decoded = decodeImages(context, options?.get("images"))
+          val job = (options?.get("job") as? Number)?.toLong() ?: AegonNative.CURRENT_JOB
+          val maxNewTokens = (options?.get("maxNewTokens") as? Number)?.toInt() ?: 256
+          val maxContextLen = (options?.get("maxContextLen") as? Number)?.toInt() ?: 0
+          val temperature = (options?.get("temperature") as? Number)?.toFloat() ?: 0.0f
+          val topP = (options?.get("topP") as? Number)?.toFloat() ?: 0.95f
+          val topK = (options?.get("topK") as? Number)?.toInt() ?: 64
+          val seed = (options?.get("seed") as? Number)?.toLong() ?: 0L
+          val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
+
+          val result = AegonNative.nativeGenerate(
+            enginePtr = enginePtr,
+            promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
+            imagesRgb = if (decoded.isEmpty()) null else Array(decoded.size) { decoded[it].rgb },
+            widths = if (decoded.isEmpty()) null else IntArray(decoded.size) { decoded[it].width },
+            heights = if (decoded.isEmpty()) null else IntArray(decoded.size) { decoded[it].height },
+            maxTokensPerImage = if (decoded.isEmpty()) null else IntArray(decoded.size) { decoded[it].maxTokens },
+            job = job,
             maxNewTokens = maxNewTokens,
-            requestId = requestId,
-            cancelFlag = cancelFlag
+            maxContextLen = maxContextLen,
+            temperature = temperature,
+            topP = topP,
+            topK = topK,
+            seed = seed,
+            speculativeMode = speculativeMode,
+            callback = buildTokenCallback(requestId, stopFlag),
           )
+          generateResultToMap(result)
         } finally {
-          activeCancellations.remove(sessionId, cancelFlag)
+          activeStopFlags.remove(requestId, stopFlag)
         }
       }
     }
 
-    AsyncFunction("cancelGeneration") { sessionId: String ->
-      val flag = activeCancellations[sessionId]
-      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
-      if (flag != null) {
-        flag.set(true)
-        true
-      } else {
-        false
+    AsyncFunction("trimMemory") { level: Int, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        AegonNative.nativeTrimMemory(level).toDouble()
+      }
+    }
+
+    AsyncFunction("createSession") { engineId: String, options: Map<String, Any?>?, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val enginePtr = engines[engineId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed engine handle: $engineId")
+        val maxContextLen = (options?.get("maxContextLen") as? Number)?.toInt() ?: 0
+        val temperature = (options?.get("temperature") as? Number)?.toFloat() ?: 0.0f
+        val topP = (options?.get("topP") as? Number)?.toFloat() ?: 0.95f
+        val topK = (options?.get("topK") as? Number)?.toInt() ?: 64
+        val seed = (options?.get("seed") as? Number)?.toLong() ?: 0L
+        val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
+
+        val sessionPtr = AegonNative.nativeSessionCreate(
+          enginePtr = enginePtr,
+          maxContextLen = maxContextLen,
+          temperature = temperature,
+          topP = topP,
+          topK = topK,
+          seed = seed,
+          speculativeMode = speculativeMode,
+        )
+        val handle = nextHandle("ses")
+        sessions[handle] = sessionPtr
+        handle
+      }
+    }
+
+    AsyncFunction("destroySession") { sessionId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions.remove(sessionId)
+        if (ptr != null) {
+          AegonNative.nativeSessionDestroy(ptr)
+        }
+        null
+      }
+    }
+
+    AsyncFunction("resetSession") { sessionId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        AegonNative.nativeSessionReset(ptr)
+        null
+      }
+    }
+
+    AsyncFunction("sessionMaxContext") { sessionId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        AegonNative.nativeSessionMaxContext(ptr)
+      }
+    }
+
+    AsyncFunction("setSampling") {
+        sessionId: String,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+        promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        AegonNative.nativeSessionSetSampling(ptr, temperature, topP, topK, seed)
+        null
+      }
+    }
+
+    AsyncFunction("setDraftModel") { sessionId: String, draftModelDir: String?, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        val normalizedDir = draftModelDir
+          ?.takeIf { it.isNotBlank() }
+          ?.let(::normalizeLocalPath)
+        AegonNative.nativeSessionSetDraftModel(ptr, normalizedDir)
+        null
+      }
+    }
+
+    AsyncFunction("setLoops") { sessionId: String, loops: Int, shareAttentionCache: Boolean, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        AegonNative.nativeSessionSetLoops(ptr, loops, shareAttentionCache)
+        null
+      }
+    }
+
+    AsyncFunction("getLoops") { sessionId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        val pair = AegonNative.nativeSessionGetLoops(ptr)
+        mapOf("loops" to pair[0], "maxLoops" to pair[1])
+      }
+    }
+
+    AsyncFunction("prefill") { sessionId: String, tokens: List<Int>, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        AegonNative.nativeSessionPrefill(ptr, tokens.toIntArray())
+        null
+      }
+    }
+
+    AsyncFunction("prefillMultimodal") {
+        sessionId: String,
+        prompt: String,
+        images: List<Map<String, Any?>>,
+        promise: Promise ->
+      val context = try {
+        requireContext()
+      } catch (t: Throwable) {
+        rejectWithError(promise, t)
+        return@AsyncFunction
+      }
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        val decoded = decodeImages(context, images)
+        AegonNative.nativeSessionPrefillMultimodal(
+          sessionPtr = ptr,
+          promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
+          imagesRgb = Array(decoded.size) { decoded[it].rgb },
+          widths = IntArray(decoded.size) { decoded[it].width },
+          heights = IntArray(decoded.size) { decoded[it].height },
+          maxTokensPerImage = IntArray(decoded.size) { decoded[it].maxTokens },
+        )
+        null
+      }
+    }
+
+    AsyncFunction("decodeStep") { sessionId: String, promise: Promise ->
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        AegonNative.nativeSessionDecodeStep(ptr)
+      }
+    }
+
+    AsyncFunction("sessionGenerate") {
+        sessionId: String,
+        prompt: String,
+        options: Map<String, Any?>?,
+        requestId: String,
+        promise: Promise ->
+      val context = try {
+        requireContext()
+      } catch (t: Throwable) {
+        rejectWithError(promise, t)
+        return@AsyncFunction
+      }
+
+      val stopFlag = AtomicBoolean(false)
+      activeStopFlags[requestId] = stopFlag
+
+      runOnExecutor(inferenceExecutor, promise) {
+        try {
+          val sessionPtr = sessions[sessionId]
+            ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+          val decoded = decodeImages(context, options?.get("images"))
+          val job = (options?.get("job") as? Number)?.toLong() ?: AegonNative.CURRENT_JOB
+          val maxNewTokens = (options?.get("maxNewTokens") as? Number)?.toInt() ?: 256
+          val maxContextLen = (options?.get("maxContextLen") as? Number)?.toInt() ?: 0
+          val temperature = (options?.get("temperature") as? Number)?.toFloat() ?: 0.0f
+          val topP = (options?.get("topP") as? Number)?.toFloat() ?: 0.95f
+          val topK = (options?.get("topK") as? Number)?.toInt() ?: 64
+          val seed = (options?.get("seed") as? Number)?.toLong() ?: 0L
+          val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
+
+          val result = AegonNative.nativeSessionGenerate(
+            sessionPtr = sessionPtr,
+            promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
+            imagesRgb = if (decoded.isEmpty()) null else Array(decoded.size) { decoded[it].rgb },
+            widths = if (decoded.isEmpty()) null else IntArray(decoded.size) { decoded[it].width },
+            heights = if (decoded.isEmpty()) null else IntArray(decoded.size) { decoded[it].height },
+            maxTokensPerImage = if (decoded.isEmpty()) null else IntArray(decoded.size) { decoded[it].maxTokens },
+            job = job,
+            maxNewTokens = maxNewTokens,
+            maxContextLen = maxContextLen,
+            temperature = temperature,
+            topP = topP,
+            topK = topK,
+            seed = seed,
+            speculativeMode = speculativeMode,
+            callback = buildTokenCallback(requestId, stopFlag),
+          )
+          generateResultToMap(result)
+        } finally {
+          activeStopFlags.remove(requestId, stopFlag)
+        }
       }
     }
 
     AsyncFunction("getStats") { sessionId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        statsToMap(AegonNative.nativeGetStats(sessionPtr))
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        statsToMap(AegonNative.nativeSessionGetStats(ptr))
       }
     }
 
     AsyncFunction("getSpecStats") { sessionId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        specStatsToMap(AegonNative.nativeGetSpecStats(sessionPtr))
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        specStatsToMap(AegonNative.nativeSessionGetSpecStats(ptr))
       }
     }
 
     AsyncFunction("getVisionStats") { sessionId: String, promise: Promise ->
-      runOnInferenceThread(promise) {
-        val sessionPtr = sessions[sessionId]
-          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        visionStatsToMap(AegonNative.nativeGetVisionStats(sessionPtr))
+      runOnExecutor(inferenceExecutor, promise) {
+        val ptr = sessions[sessionId]
+          ?: throw AegonCodedException("invalidUse", "Unknown or closed session handle: $sessionId")
+        visionStatsToMap(AegonNative.nativeSessionGetVisionStats(ptr))
       }
     }
 
@@ -769,14 +1036,13 @@ class AegonModule : Module() {
         options: Map<String, Any?>?,
         requestId: String,
         promise: Promise ->
-
       val cancelFlag = AtomicBoolean(false)
       activePackCancellations[requestId] = cancelFlag
 
       runOnExecutor(packExecutor, promise) {
         try {
           if (cancelFlag.get()) {
-            throw AegonCodedException("ERR_CANCELLED", "Packing cancelled before start")
+            throw AegonCodedException("cancelled", "Packing cancelled before start")
           }
 
           val normalizedInput = normalizeLocalPath(inputPath)
@@ -790,17 +1056,17 @@ class AegonModule : Module() {
 
           val listener = PackProgressListener { fraction, stage ->
             if (cancelFlag.get()) {
-              return@PackProgressListener true
+              return@PackProgressListener false
             }
             sendEvent(
               "onPackProgress",
               mapOf(
                 "requestId" to requestId,
                 "fraction" to fraction.coerceIn(0f, 1f).toDouble(),
-                "stage" to stage
-              )
+                "stage" to stage,
+              ),
             )
-            cancelFlag.get()
+            !cancelFlag.get()
           }
 
           AegonNative.nativePackFileWithVision(
@@ -808,7 +1074,7 @@ class AegonModule : Module() {
             visionPath,
             normalizedOutput,
             profile,
-            listener
+            listener,
           )
           null
         } finally {
@@ -841,7 +1107,6 @@ class AegonModule : Module() {
         options: Map<String, Any?>?,
         requestId: String,
         promise: Promise ->
-
       val context = try {
         requireContext()
       } catch (t: Throwable) {
@@ -857,7 +1122,7 @@ class AegonModule : Module() {
           if (control.isCancelled) {
             throw ModelFileDownloadException(
               ModelFileDownloadException.Kind.CANCELLED,
-              "Download cancelled before start."
+              "Download cancelled before start.",
             )
           }
           val includeDrafter = (options?.get("includeDrafter") as? Boolean) ?: true
@@ -881,14 +1146,14 @@ class AegonModule : Module() {
                   "fileName" to progress.fileName,
                   "bytesDone" to progress.bytesDone.toDouble(),
                   "totalBytes" to progress.totalBytes.toDouble(),
-                  "fraction" to progress.fraction.toDouble()
-                )
+                  "fraction" to progress.fraction.toDouble(),
+                ),
               )
-            }
+            },
           )
           mapOf(
             "modelPath" to plan.modelFile.absolutePath,
-            "drafterDir" to plan.drafterDir?.absolutePath
+            "drafterDir" to plan.drafterDir?.absolutePath,
           )
         } finally {
           activeDownloadCancellations.remove(requestId, control)
@@ -919,7 +1184,6 @@ class AegonModule : Module() {
         spec: Map<String, Any?>,
         options: Map<String, Any?>?,
         promise: Promise ->
-
       val context = try {
         requireContext()
       } catch (t: Throwable) {
@@ -940,7 +1204,6 @@ class AegonModule : Module() {
         spec: Map<String, Any?>,
         options: Map<String, Any?>?,
         promise: Promise ->
-
       val context = try {
         requireContext()
       } catch (t: Throwable) {
@@ -966,35 +1229,26 @@ class AegonModule : Module() {
     }
 
     OnDestroy {
-      activeCancellations.values.forEach { it.set(true) }
-      activeCancellations.clear()
-      sessions.values.forEach { ptr ->
-        runCatching { AegonNative.nativeCancelGeneration(ptr) }
-      }
+      activeStopFlags.values.forEach { it.set(true) }
+      activeStopFlags.clear()
       activePackCancellations.values.forEach { it.set(true) }
       activePackCancellations.clear()
       activeDownloadCancellations.values.forEach { it.cancel() }
       activeDownloadCancellations.clear()
 
-      runCatching {
-        inferenceExecutor.execute {
-          sessions.keys.toList().forEach { id ->
-            sessions.remove(id)?.let { ptr ->
-              runCatching { AegonNative.nativeDestroySession(ptr) }
-            }
-          }
-          models.keys.toList().forEach { id ->
-            models.remove(id)?.let { ptr ->
-              runCatching { AegonNative.nativeFreeModel(ptr) }
-            }
-          }
-          engines.keys.toList().forEach { id ->
-            engines.remove(id)?.let { ptr ->
-              runCatching { AegonNative.nativeDestroyEngine(ptr) }
-            }
-          }
+      runCatching { AegonNative.nativeLogSet(null) }
+
+      sessions.keys.toList().forEach { id ->
+        sessions.remove(id)?.let { ptr ->
+          runCatching { AegonNative.nativeSessionDestroy(ptr) }
         }
       }
+      engines.keys.toList().forEach { id ->
+        engines.remove(id)?.let { ptr ->
+          runCatching { AegonNative.nativeUnload(ptr) }
+        }
+      }
+
       inferenceExecutor.shutdown()
       packExecutor.shutdown()
       downloadExecutor.shutdown()

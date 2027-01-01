@@ -117,12 +117,14 @@ pub fn session_create_vk_gemma4(
     let cap = spec_max_k + 1;
     Box::into_raw(Box::new(AegonSession {
         inner,
+        coord: Arc::new(EngineCoordinator::new(AegonRoute::Gpu)),
+        npu_wait_ms: DEFAULT_NPU_WAIT_MS as u32,
         model_path,
         num_threads,
         vision: None,
         vision_totals: VisionTotals::default(),
         sampler: Sampler::new(temperature, top_k, top_p, seed),
-        active_backend: AegonBackend::Vulkan,
+        active_route: AegonRoute::Gpu,
         prefill_tokens: 0,
         prefill_ms: 0.0,
         decode_tokens: 0,
@@ -174,12 +176,14 @@ pub fn session_create_vk_qwen35(
     let cap = spec_max_k + 1;
     Box::into_raw(Box::new(AegonSession {
         inner,
+        coord: Arc::new(EngineCoordinator::new(AegonRoute::Gpu)),
+        npu_wait_ms: DEFAULT_NPU_WAIT_MS as u32,
         model_path,
         num_threads,
         vision: None,
         vision_totals: VisionTotals::default(),
         sampler: Sampler::new(temperature, top_k, top_p, seed),
-        active_backend: AegonBackend::Vulkan,
+        active_route: AegonRoute::Gpu,
         prefill_tokens: 0,
         prefill_ms: 0.0,
         decode_tokens: 0,

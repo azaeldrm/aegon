@@ -1,6 +1,6 @@
 package dev.aegoninfer.aegon
 
-/** Memory trim severity levels passed to [AegonEngine.trimMemory]. */
+/** Memory trim severity levels passed to [Aegon.trimMemory]. */
 public enum class AegonTrimLevel(
     /** Underlying native `AEGON_TRIM_LEVEL_*` integer value. */
     public val nativeCode: Int,

@@ -73,6 +73,7 @@ internal class ApiException(
   val code: String? = null,
   val param: String? = null,
   val retryAfterSec: Int? = null,
+  val wwwAuthenticate: String? = null,
 ) : Exception(message)
 
 internal data class ApiHealth(val model: String?, val backend: String?, val generating: Boolean)

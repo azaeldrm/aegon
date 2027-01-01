@@ -113,7 +113,7 @@ class BenchControllerTest {
   @Test
   fun aFailedProcessorSaysSoAndTheNextOneStillRuns() = runTest {
     val s = Setup(this)
-    s.engine.failing = mapOf(BenchProcessor.VULKAN to AegonNativeException(AegonNative.STATUS_ERR_OOM, "alloc failed"))
+    s.engine.failing = mapOf(BenchProcessor.VULKAN to AegonNativeException(AegonNative.STATUS_ERR_OUT_OF_MEMORY, "alloc failed"))
     s.controller.start(model, three)
     advanceUntilIdle()
     val run = s.state.runs.single()

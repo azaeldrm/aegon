@@ -62,8 +62,8 @@ void main() {
       for (final MapEntry<String, String> entry in dartEntries.entries)
         if (entry.key.startsWith('ERROR_')) entry.value,
     };
-    final Set<String> enumErrors = AegonErrorCode.values
-        .map((AegonErrorCode c) => c.wireName)
+    final Set<String> enumErrors = ErrorKind.values
+        .map((ErrorKind c) => c.wireName)
         .toSet();
     expect(enumErrors, equals(contractErrors));
   });

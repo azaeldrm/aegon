@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
   <string name="app_name">Aegon Bench</string>
+  <string name="local_server_tile_label">Aegon server</string>
+  <string name="toggle_local_server_label">Toggle Aegon server</string>
 </resources>

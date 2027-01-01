@@ -1,11 +1,13 @@
 package dev.aegon.chat.server
 
+import dev.aegon.chat.settings.LocalServerAccess
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 
 internal data class HttpLimits(
   val maxConnections: Int = 8,
@@ -150,13 +152,16 @@ internal object HttpProtocol {
     return HttpRequest(head, body)
   }
 
-  fun validateHostAndOrigin(head: HttpRequestHead) {
+  fun validateHostAndOrigin(
+    head: HttpRequestHead,
+    access: LocalServerAccess = LocalServerAccess.LOOPBACK,
+  ) {
     val hosts = head.headerValues("host")
     if (hosts.isEmpty()) {
       throw forbidden("Missing Host header.")
     }
     for (host in hosts) {
-      if (!isLoopbackHostPort(host)) {
+      if (!isAllowedHostPort(host, access)) {
         throw forbidden("Invalid Host header.")
       }
     }
@@ -169,6 +174,46 @@ internal object HttpProtocol {
       if (!isLoopbackOrigin(origin)) {
         throw forbidden("Origin not allowed.")
       }
+    }
+  }
+
+  fun validateAuthorization(
+    head: HttpRequestHead,
+    isLoopbackPeer: Boolean,
+    expectedToken: String,
+  ) {
+    if (isLoopbackPeer) return
+    if (expectedToken.isEmpty()) {
+      throw unauthorized()
+    }
+    val headers = head.headerValues("authorization")
+    if (headers.size != 1) {
+      throw unauthorized()
+    }
+    val raw = headers[0]
+    val space = raw.indexOf(' ')
+    if (space <= 0) {
+      throw unauthorized()
+    }
+    val scheme = raw.substring(0, space)
+    if (!scheme.equals("Bearer", ignoreCase = true)) {
+      throw unauthorized()
+    }
+    val presented = raw.substring(space + 1).trimStart(' ')
+    if (presented.isEmpty()) {
+      throw unauthorized()
+    }
+    for (ch in presented) {
+      if (ch.code <= 0x20 || ch.code >= 0x7F) {
+        throw unauthorized()
+      }
+    }
+    val ok = MessageDigest.isEqual(
+      presented.toByteArray(Charsets.UTF_8),
+      expectedToken.toByteArray(Charsets.UTF_8),
+    )
+    if (!ok) {
+      throw unauthorized()
     }
   }
 
@@ -277,6 +322,7 @@ internal object HttpProtocol {
   fun statusReason(status: Int): String = when (status) {
     200 -> "OK"
     400 -> "Bad Request"
+    401 -> "Unauthorized"
     403 -> "Forbidden"
     404 -> "Not Found"
     405 -> "Method Not Allowed"
@@ -503,6 +549,51 @@ internal object HttpProtocol {
     }
   }
 
+  private fun isAllowedHostPort(hostPort: String, access: LocalServerAccess): Boolean {
+    if (access == LocalServerAccess.LOOPBACK) {
+      return isLoopbackHostPort(hostPort)
+    }
+    if (isLoopbackHostPort(hostPort)) return true
+    if (hostPort.isEmpty()) return false
+    if (hostPort.startsWith('[')) {
+      val close = hostPort.indexOf(']')
+      if (close <= 1) return false
+      val addr = hostPort.substring(1, close)
+      val rest = hostPort.substring(close + 1)
+      if (rest.isNotEmpty()) {
+        if (!rest.startsWith(':') || !isValidPort(rest.substring(1))) return false
+      }
+      val bytes = ServerNetworkPolicy.parseIpv6Literal(addr) ?: return false
+      return isAllowedLiteralAddress(bytes, access)
+    }
+    val colon = hostPort.indexOf(':')
+    val host: String
+    if (colon < 0) {
+      host = hostPort
+    } else {
+      if (hostPort.indexOf(':', colon + 1) >= 0) return false
+      host = hostPort.substring(0, colon)
+      if (!isValidPort(hostPort.substring(colon + 1))) return false
+    }
+    val ipv4 = ServerNetworkPolicy.parseIpv4Literal(host)
+    if (ipv4 != null) {
+      return isAllowedLiteralAddress(ipv4, access)
+    }
+    return ServerNetworkPolicy.isTailscaleMagicDnsHost(host)
+  }
+
+  private fun isAllowedLiteralAddress(bytes: ByteArray, access: LocalServerAccess): Boolean {
+    val unwrapped = ServerNetworkPolicy.unwrapIpv4Mapped(bytes)
+    if (ServerNetworkPolicy.isLoopbackRaw(unwrapped)) {
+      return if (unwrapped.size == 4) {
+        ServerNetworkPolicy.isStrictIpv4LoopbackRaw(unwrapped)
+      } else {
+        true
+      }
+    }
+    return ServerNetworkPolicy.isRawAddressAllowed(unwrapped, access)
+  }
+
   private fun isLoopbackHostPort(hostPort: String): Boolean {
     if (hostPort.isEmpty()) return false
     if (hostPort.startsWith('[')) {
@@ -604,6 +695,14 @@ internal object HttpProtocol {
 
   private fun forbidden(message: String): ApiException =
     ApiException(status = 403, type = "invalid_request_error", message = message, code = "forbidden")
+
+  private fun unauthorized(): ApiException = ApiException(
+    status = 401,
+    type = "authentication_error",
+    message = "Invalid or missing API key.",
+    code = "invalid_api_key",
+    wwwAuthenticate = "Bearer realm=\"aegon-bench\"",
+  )
 
   private fun payloadTooLarge(maxBodyBytes: Int): ApiException =
     ApiException(

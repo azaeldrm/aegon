@@ -68,16 +68,19 @@ class ContractsTest(PolicyTest):
             FLUTTER_DART_CONTRACT,
             b"abstract final class AegonChannelContract {\n"
             b"  static const String channelName = 'dev.aegoninfer.aegon.flutter/methods';\n"
-            b"  static const String methodCreateEngine = 'createEngine';\n"
-            b"  static const String errorInvalidArg = 'ERR_INVALID_ARG';\n"
-            b"  static const String errorIo = 'ERR_IO';\n"
-            b"  static const String errorFormat = 'ERR_FORMAT';\n"
-            b"  static const String errorBackend = 'ERR_BACKEND';\n"
-            b"  static const String errorOom = 'ERR_OOM';\n"
-            b"  static const String errorContextFull = 'ERR_CONTEXT_FULL';\n"
+            b"  static const String methodLoad = 'load';\n"
+            b"  static const String errorInvalidUse = 'ERR_INVALID_USE';\n"
+            b"  static const String errorOutOfMemory = 'ERR_OUT_OF_MEMORY';\n"
+            b"  static const String errorModelInvalid = 'ERR_MODEL_INVALID';\n"
+            b"  static const String errorHardwareFailed = 'ERR_HARDWARE_FAILED';\n"
+            b"  static const String errorNpuBusy = 'ERR_NPU_BUSY';\n"
+            b"  static const String errorEngineBusy = 'ERR_ENGINE_BUSY';\n"
             b"  static const String errorCancelled = 'ERR_CANCELLED';\n"
+            b"  static const String errorTimeout = 'ERR_TIMEOUT';\n"
+            b"  static const String errorInput = 'ERR_INPUT';\n"
+            b"  static const String errorInputTooLong = 'ERR_INPUT_TOO_LONG';\n"
+            b"  static const String errorPermission = 'ERR_PERMISSION';\n"
             b"  static const String errorInternal = 'ERR_INTERNAL';\n"
-            b"  static const String errorUnknown = 'ERR_UNKNOWN';\n"
             b"}\n",
         ),
         (
@@ -85,24 +88,27 @@ class ContractsTest(PolicyTest):
             b"package dev.aegoninfer.aegon.flutter\n"
             b"internal object AegonContract {\n"
             b'  const val CHANNEL_NAME = "dev.aegoninfer.aegon.flutter/methods"\n'
-            b'  const val METHOD_CREATE_ENGINE = "createEngine"\n'
-            b'  const val ERROR_INVALID_ARG = "ERR_INVALID_ARG"\n'
-            b'  const val ERROR_IO = "ERR_IO"\n'
-            b'  const val ERROR_FORMAT = "ERR_FORMAT"\n'
-            b'  const val ERROR_BACKEND = "ERR_BACKEND"\n'
-            b'  const val ERROR_OOM = "ERR_OOM"\n'
-            b'  const val ERROR_CONTEXT_FULL = "ERR_CONTEXT_FULL"\n'
+            b'  const val METHOD_LOAD = "load"\n'
+            b'  const val ERROR_INVALID_USE = "ERR_INVALID_USE"\n'
+            b'  const val ERROR_OUT_OF_MEMORY = "ERR_OUT_OF_MEMORY"\n'
+            b'  const val ERROR_MODEL_INVALID = "ERR_MODEL_INVALID"\n'
+            b'  const val ERROR_HARDWARE_FAILED = "ERR_HARDWARE_FAILED"\n'
+            b'  const val ERROR_NPU_BUSY = "ERR_NPU_BUSY"\n'
+            b'  const val ERROR_ENGINE_BUSY = "ERR_ENGINE_BUSY"\n'
             b'  const val ERROR_CANCELLED = "ERR_CANCELLED"\n'
+            b'  const val ERROR_TIMEOUT = "ERR_TIMEOUT"\n'
+            b'  const val ERROR_INPUT = "ERR_INPUT"\n'
+            b'  const val ERROR_INPUT_TOO_LONG = "ERR_INPUT_TOO_LONG"\n'
+            b'  const val ERROR_PERMISSION = "ERR_PERMISSION"\n'
             b'  const val ERROR_INTERNAL = "ERR_INTERNAL"\n'
-            b'  const val ERROR_UNKNOWN = "ERR_UNKNOWN"\n'
             b"}\n",
         ),
         (
             FLUTTER_TYPES,
             b"const String aegonImageMarker = '<__aegon_image__>';\n"
-            b"enum AegonBackend {\n"
-            b"  auto('auto'), cpu('cpu'), hexagon('hexagon'), vulkan('vulkan');\n"
-            b"  const AegonBackend(this.wireName);\n"
+            b"enum Route {\n"
+            b"  auto('auto'), npu('npu'), gpu('gpu'), cpu('cpu');\n"
+            b"  const Route(this.wireName);\n"
             b"  final String wireName;\n"
             b"}\n"
             b"enum AegonSpeculativeMode {\n"

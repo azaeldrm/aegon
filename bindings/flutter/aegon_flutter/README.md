@@ -4,7 +4,7 @@ Android Flutter plugin for the **Aegon** on-device LLM inference engine (`dev.ae
 
 ## Install
 
-`aegon_flutter` is not published on pub.dev. Use release `v0.3.0` or newer (matching `dev.aegoninfer:aegon-android:0.3.0`, which includes `AegonModelStore` and `AegonEngine.recommendedModel`). Depend on it by path or git in `pubspec.yaml`:
+`aegon_flutter` is not published on pub.dev. Depend on it by path or git in `pubspec.yaml` alongside a matching `dev.aegoninfer:aegon-android` AAR built from this repository:
 
 ```yaml
 dependencies:
@@ -25,7 +25,7 @@ dependencies:
 
 ### Android Maven artifact & app settings
 
-Download and unzip the Maven archive (`aegon-android-v0.3.0-maven.zip`) to a local directory:
+Download and unzip the Maven archive (`aegon-android-v0.3.1-maven.zip`) to a local directory:
 
 ```sh
 unzip -q aegon-android-v<ver>-maven.zip -d /path/to/aegon-maven
@@ -73,7 +73,7 @@ android {
 
 ## Quickstart
 
-Three steps: pick a model with `AegonFlutter.recommendedModel()`, download and verify it with `AegonFlutter.downloadModel(spec)`, then load it, format prompts with `formatChatMessages`, and stream with `session.generate(...)`. Attach the companion drafter with `session.setDraftModel(downloaded.drafterDir)` when `downloaded.drafterDir` is set.
+Three steps: pick a model with `AegonFlutter.recommendedModel()`, download and verify it with `AegonFlutter.downloadModel(spec)`, then load it with `Aegon.load(...)`, format prompts with `formatChatMessages`, and stream with `session.generate(...)` (or standalone `engine.generate(...)`). Attach the companion drafter with `session.setDraftModel(downloaded.drafterDir)` when `downloaded.drafterDir` is set.
 
 ```dart
 import 'dart:async';
@@ -97,11 +97,14 @@ Future<void> runChat() async {
     await progressSub.cancel();
   }
 
-  final AegonEngine engine = await AegonFlutter.createEngine(
-    AegonEngineOptions(backend: AegonBackend.auto),
+  final Aegon engine = await Aegon.load(
+    downloaded.modelPath,
+    AegonOptions(
+      route: Route.auto,
+      maxContextLen: spec.defaultMaxCtx,
+    ),
   );
-  final AegonModel model = await engine.loadModel(downloaded.modelPath);
-  final AegonSession session = await model.createSession(
+  final AegonSession session = await engine.createSession(
     AegonSessionOptions(
       maxContextLen: spec.defaultMaxCtx,
       temperature: 0.2,
@@ -122,59 +125,49 @@ Future<void> runChat() async {
     );
 
     final StringBuffer reply = StringBuffer();
-    await for (final AegonTokenEvent token in session.generate(
+    final GenerateResult result = await session.generate(
       prompt,
-      maxNewTokens: 256,
-    )) {
-      reply.write(token.piece);
-    }
+      options: GenerateOptions(job: nextJob(), maxNewTokens: 256),
+      listener: (int tokenId, String text) {
+        reply.write(text);
+        return true;
+      },
+    );
 
     final AegonStats stats = await session.getStats();
     print(
-      '${stats.activeBackend.wireName}: '
+      '${result.route.wireName}: '
       '${stats.decodeTokensPerSec.toStringAsFixed(1)} tok/s',
     );
   } finally {
     await session.close();
-    await model.close();
     await engine.close();
   }
 }
 ```
 
-Use `AegonFlutter.isModelDownloaded(spec)` and `AegonFlutter.deleteDownloadedModel(spec)` to check or remove cached files. Pass `includeDrafter: false`, `wifiOnly: true`, or a custom `modelDir` when needed; call `await task.cancel()` to abort an active download (`task.done` fails with `AegonErrorCode.cancelled`). The pure catalog helper `recommendedModel(totalRamBytes, hasHexagon: true)` remains available for synchronous lookups.
+Use `AegonFlutter.isModelDownloaded(spec)` and `AegonFlutter.deleteDownloadedModel(spec)` to check or remove cached files. Pass `includeDrafter: false`, `wifiOnly: true`, or a custom `modelDir` when needed; call `await task.cancel()` to abort an active download (`task.done` fails with `ErrorKind.cancelled`). The pure catalog helper `recommendedModel(totalRamBytes, hasHexagon: true)` remains available for synchronous lookups.
 
 Release builds need `android.permission.INTERNET` in the app's main `AndroidManifest.xml`; passing `wifiOnly: true` also requires `android.permission.ACCESS_NETWORK_STATE`.
 
-## Streaming & cancellation
+## Streaming, cancellation & cooperative pause
 
-`session.generate(...)` and `session.generateMultimodal(...)` return a single-subscription `Stream<AegonTokenEvent>`. Native work starts when you listen to the stream.
+`engine.generate(...)` and `session.generate(...)` accept an optional `GenerateListener` returning `true` to continue or `false` to stop early (`result.stopped == true`).
 
-- Cancel by cancelling the `StreamSubscription` (which signals cancellation for that request only), or call `await session.cancelGeneration()`.
-- A cancelled generation ends the stream cleanly without an error. Native failures (such as `AegonErrorCode.contextFull`) arrive as `AegonException` stream errors before the stream closes.
-
-```dart
-final StreamSubscription<AegonTokenEvent> sub = session
-    .generate(prompt, maxNewTokens: 512)
-    .listen(
-      (AegonTokenEvent event) => handlePiece(event.piece),
-      onError: (Object error) => handleError(error),
-    );
-
-await sub.cancel();
-```
+- Cancel an active generation with `await engine.cancel(job: job)` (or `await engine.cancel()` to cancel the current job).
+- Pause at the next safe point and release NPU/GPU for another on-device engine with `await engine.yieldHardware(timeoutMs: 1000)`, then call `await engine.resumeHardware()` to resume the same call.
+- Native failures throw `AegonException` carrying a camelCase `ErrorKind` (for example `ErrorKind.inputTooLong`, `ErrorKind.npuBusy`, `ErrorKind.engineBusy`, `ErrorKind.cancelled`) and `retryable`.
 
 ## Closing handles
 
-Close handles when done (`session.close()`, `model.close()`, `engine.close()`). `close()` is idempotent. Closing a model closes its sessions first; closing an engine closes its sessions, then its models. Using any closed handle (or a child whose parent was closed) throws `StateError`.
+Close handles when done (`session.close()`, `engine.close()`). `close()` is idempotent. Closing an engine cancels active work and closes its sessions first. Using any closed handle throws `AegonException(ErrorKind.invalidUse, ...)`.
 
 ## Runtime controls & memory trimming
 
-- `await engine.modelMaxContext(modelPath)` queries the maximum loadable context length (in tokens) for a model without loading weights.
-- `await engine.setMoeTopK(topK)` sets active MoE experts per token for subsequently loaded models (`0` restores the default).
+- `await Aegon.modelMaxContext(Route.auto, modelPath)` queries the maximum loadable context length (in tokens) for a model without loading weights.
 - `await session.maxContext()` returns the session's effective context length in tokens.
-- `await session.setSampling(temperature: ..., topP: 0.95, topK: 40, seed: 0)` replaces the session sampler without resetting the KV cache or position.
-- `await AegonEngine.trimMemory(AegonTrimLevel.background)` reclaims memory across active sessions (`moderate`, `uiHidden`, `background`, `complete`) and returns bytes released; safe to call during inference.
+- `await session.setSampling(temperature: ..., topP: 0.95, topK: 64, seed: 0)` replaces the session sampler without resetting the KV cache or position.
+- `await Aegon.trimMemory(AegonTrimLevel.background)` reclaims memory across active sessions (`moderate`, `uiHidden`, `background`, `complete`) and returns bytes released; safe to call during inference.
 
 ## Packing models on device
 
@@ -194,7 +187,7 @@ final StreamSubscription<AegonPackProgressEvent> sub = task.progress.listen(
 try {
   await task.done;
 } on AegonException catch (e) {
-  if (e.code == AegonErrorCode.cancelled) {
+  if (e.kind == ErrorKind.cancelled) {
     print('Packing cancelled');
   } else {
     rethrow;
@@ -204,7 +197,7 @@ try {
 }
 ```
 
-Call `await task.cancel()` to abort an active pack; `task.done` then fails with `AegonErrorCode.cancelled`.
+Call `await task.cancel()` to abort an active pack; `task.done` then fails with `ErrorKind.cancelled`.
 
 ## License
 

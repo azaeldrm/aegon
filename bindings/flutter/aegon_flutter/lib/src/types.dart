@@ -5,28 +5,144 @@ import 'channel_contract.dart';
 /// Prompt placeholder marking each image in multimodal requests, in order.
 const String aegonImageMarker = '<__aegon_image__>';
 
-/// Execution backend for Aegon inference.
-enum AegonBackend {
-  auto('auto'),
-  cpu('cpu'),
-  hexagon('hexagon'),
-  vulkan('vulkan');
+/// Job ID sentinel referring to whichever job is currently running.
+const int aegonCurrentJob = 0;
 
-  /// Creates an [AegonBackend] with its wire name.
-  const AegonBackend(this.wireName);
+const int _maxJsSafeJobId = 9007199254740991;
+int _jobSeq = 0;
+
+/// Returns a monotonically increasing job ID starting at 1 and staying below 2^53.
+int nextJob() {
+  _jobSeq = _jobSeq >= _maxJsSafeJobId ? 1 : _jobSeq + 1;
+  return _jobSeq;
+}
+
+/// Hardware execution route selection.
+enum Route {
+  auto('auto'),
+  npu('npu'),
+  gpu('gpu'),
+  cpu('cpu');
+
+  /// Creates a [Route] with its wire name.
+  const Route(this.wireName);
 
   /// Wire string sent over the platform channel.
   final String wireName;
 
-  /// Resolves a wire string to an [AegonBackend], defaulting to [auto].
-  static AegonBackend fromWireName(String? value) {
-    for (final AegonBackend entry in values) {
+  /// Resolves a wire string to a [Route], defaulting to [auto].
+  static Route fromWireName(String? value) {
+    for (final Route entry in values) {
       if (entry.wireName == value) {
         return entry;
       }
     }
-    return AegonBackend.auto;
+    return Route.auto;
   }
+}
+
+/// Contract error categories matching non-zero native status codes.
+enum ErrorKind {
+  invalidUse(AegonChannelContract.errorInvalidUse),
+  outOfMemory(AegonChannelContract.errorOutOfMemory),
+  modelInvalid(AegonChannelContract.errorModelInvalid),
+  hardwareFailed(AegonChannelContract.errorHardwareFailed),
+  npuBusy(AegonChannelContract.errorNpuBusy),
+  engineBusy(AegonChannelContract.errorEngineBusy),
+  cancelled(AegonChannelContract.errorCancelled),
+  timeout(AegonChannelContract.errorTimeout),
+  input(AegonChannelContract.errorInput),
+  inputTooLong(AegonChannelContract.errorInputTooLong),
+  permission(AegonChannelContract.errorPermission),
+  internal(AegonChannelContract.errorInternal);
+
+  /// Creates an [ErrorKind] with its platform error code string.
+  const ErrorKind(this.wireName);
+
+  /// Wire string received from platform errors.
+  final String wireName;
+
+  /// Whether retrying the same call later without changes may succeed.
+  bool get isRetryable => this == npuBusy || this == engineBusy;
+
+  /// Resolves a wire error code string, defaulting to [internal].
+  static ErrorKind fromWireName(String? value) {
+    for (final ErrorKind entry in values) {
+      if (entry.wireName == value) {
+        return entry;
+      }
+    }
+    return ErrorKind.internal;
+  }
+}
+
+/// Hardware lease and pause state transition event type.
+enum HardwareEventType {
+  yielded('yielded'),
+  resumed('resumed'),
+  waiting('waiting'),
+  fellBack('fellBack'),
+  returned('returned'),
+  npuDropped('npuDropped');
+
+  /// Creates a [HardwareEventType] with its wire name.
+  const HardwareEventType(this.wireName);
+
+  /// Wire string received over the platform channel.
+  final String wireName;
+
+  /// Resolves a wire string to a [HardwareEventType], defaulting to [yielded].
+  static HardwareEventType fromWireName(String? value) {
+    for (final HardwareEventType entry in values) {
+      if (entry.wireName == value) {
+        return entry;
+      }
+    }
+    return HardwareEventType.yielded;
+  }
+}
+
+/// Reason associated with a hardware event or route fallback.
+enum HardwareReason {
+  npuBusy('npuBusy'),
+  npuFailed('npuFailed'),
+  notSupported('notSupported'),
+  appRequest('appRequest');
+
+  /// Creates a [HardwareReason] with its wire name.
+  const HardwareReason(this.wireName);
+
+  /// Wire string received over the platform channel.
+  final String wireName;
+
+  /// Resolves a wire string to a [HardwareReason], or `null` when absent.
+  static HardwareReason? fromWireNameOrNull(String? value) {
+    if (value == null || value.isEmpty) {
+      return null;
+    }
+    for (final HardwareReason entry in values) {
+      if (entry.wireName == value) {
+        return entry;
+      }
+    }
+    return null;
+  }
+}
+
+/// Diagnostic log severity level.
+enum LogLevel {
+  info('info'),
+  warn('warn');
+
+  /// Creates a [LogLevel] with its wire name.
+  const LogLevel(this.wireName);
+
+  /// Wire string received over the platform channel.
+  final String wireName;
+
+  /// Resolves a wire string to a [LogLevel], defaulting to [info].
+  static LogLevel fromWireName(String? value) =>
+      value == warn.wireName ? LogLevel.warn : LogLevel.info;
 }
 
 /// Speculative decoding mode for an engine or session.
@@ -75,7 +191,7 @@ enum AegonPackProfile {
   }
 }
 
-/// Memory pressure level passed to [AegonEngine.trimMemory].
+/// Memory pressure level passed to [Aegon.trimMemory].
 enum AegonTrimLevel {
   moderate(10),
   uiHidden(20),
@@ -99,124 +215,435 @@ enum AegonTrimLevel {
   }
 }
 
-/// Typed error codes returned by native Aegon operations.
-enum AegonErrorCode {
-  invalidArg(AegonChannelContract.errorInvalidArg),
-  io(AegonChannelContract.errorIo),
-  format(AegonChannelContract.errorFormat),
-  backend(AegonChannelContract.errorBackend),
-  oom(AegonChannelContract.errorOom),
-  contextFull(AegonChannelContract.errorContextFull),
-  cancelled(AegonChannelContract.errorCancelled),
-  internal(AegonChannelContract.errorInternal),
-  unknown(AegonChannelContract.errorUnknown);
-
-  /// Creates an [AegonErrorCode] with its wire name.
-  const AegonErrorCode(this.wireName);
-
-  /// Wire string received from platform errors.
-  final String wireName;
-
-  /// Resolves a wire error code string, defaulting to [unknown].
-  static AegonErrorCode fromWireName(String? value) {
-    for (final AegonErrorCode entry in values) {
-      if (entry.wireName == value) {
-        return entry;
-      }
-    }
-    return AegonErrorCode.unknown;
-  }
-}
-
-/// Exception thrown when a native Aegon call fails.
+/// Exception thrown when an Aegon operation fails.
 @immutable
 final class AegonException implements Exception {
-  /// Creates an [AegonException] with a typed [code] and diagnostic [message].
-  const AegonException(this.code, this.message);
+  /// Creates an [AegonException] with a contract [kind], [retryable] flag, and [detail].
+  const AegonException(this.kind, this.retryable, [this.detail = '']);
 
-  /// Error category reported by the native plugin or SDK.
-  final AegonErrorCode code;
+  /// Machine-readable contract error category.
+  final ErrorKind kind;
 
-  /// Diagnostic message describing the failure.
-  final String message;
+  /// Whether retrying the same call later without changes may succeed.
+  final bool retryable;
+
+  /// Diagnostic detail string for logs.
+  final String detail;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AegonException && code == other.code && message == other.message;
+      other is AegonException &&
+          kind == other.kind &&
+          retryable == other.retryable &&
+          detail == other.detail;
 
   @override
-  int get hashCode => Object.hash(code, message);
+  int get hashCode => Object.hash(kind, retryable, detail);
 
   @override
-  String toString() => 'AegonException(${code.wireName}): $message';
+  String toString() =>
+      'AegonException(${kind.name}, retryable: $retryable): $detail';
 }
 
-/// Configuration options for creating an engine.
+/// Ordered hardware lease or pause event emitted by an [Aegon] instance.
 @immutable
-final class AegonEngineOptions {
-  /// Creates validated engine options matching the Android SDK defaults.
-  AegonEngineOptions({
-    this.backend = AegonBackend.auto,
-    this.numThreads = 0,
+final class HardwareEvent {
+  /// Creates a [HardwareEvent].
+  const HardwareEvent({
+    required this.type,
+    required this.route,
+    required this.reason,
+    required this.waitedMs,
+    required this.job,
+  });
+
+  /// Event transition kind.
+  final HardwareEventType type;
+
+  /// Hardware route associated with this event.
+  final Route route;
+
+  /// Optional reason for the transition, or `null` if none.
+  final HardwareReason? reason;
+
+  /// Time spent waiting in milliseconds.
+  final double waitedMs;
+
+  /// Associated job ID, or `0` if unrelated to a job.
+  final int job;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HardwareEvent &&
+          type == other.type &&
+          route == other.route &&
+          reason == other.reason &&
+          waitedMs == other.waitedMs &&
+          job == other.job;
+
+  @override
+  int get hashCode => Object.hash(type, route, reason, waitedMs, job);
+
+  @override
+  String toString() =>
+      'HardwareEvent(type: ${type.name}, route: ${route.name}, '
+      'reason: ${reason?.name}, waitedMs: $waitedMs, job: $job)';
+}
+
+/// Listener invoked for ordered hardware state transitions.
+typedef HardwareListener = void Function(HardwareEvent event);
+
+/// Listener invoked for diagnostic log messages.
+typedef LogListener = void Function(LogLevel level, String message);
+
+/// Token listener invoked during generation; return `true` to continue, `false` to stop.
+typedef GenerateListener = bool Function(int tokenId, String text);
+
+/// Metadata describing a loaded model.
+@immutable
+final class ModelInfo {
+  /// Creates a [ModelInfo].
+  const ModelInfo({
+    required this.id,
+    required this.name,
+    required this.family,
+    required this.license,
+    this.memoryBytes = 0,
+    this.maxContextLen = 0,
+    this.vocabSize = 0,
+    this.hasVision = false,
+    this.isMoE = false,
+    this.maxLoops = 1,
+    this.vtcmBytes = 0,
+  });
+
+  /// Catalog identifier or filename without extension.
+  final String id;
+
+  /// Human-readable model name.
+  final String name;
+
+  /// Model architecture family name.
+  final String family;
+
+  /// License string, or empty if unknown.
+  final String license;
+
+  /// Approximate RAM used while loaded, or `0` if unknown.
+  final int memoryBytes;
+
+  /// Maximum context length in tokens.
+  final int maxContextLen;
+
+  /// Vocabulary size in tokens.
+  final int vocabSize;
+
+  /// Whether the model embeds a vision encoder.
+  final bool hasVision;
+
+  /// Whether the model uses mixture-of-experts layers.
+  final bool isMoE;
+
+  /// Maximum supported loop count.
+  final int maxLoops;
+
+  /// Hexagon VTCM scratchpad bytes allocated.
+  final int vtcmBytes;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ModelInfo &&
+          id == other.id &&
+          name == other.name &&
+          family == other.family &&
+          license == other.license &&
+          memoryBytes == other.memoryBytes &&
+          maxContextLen == other.maxContextLen &&
+          vocabSize == other.vocabSize &&
+          hasVision == other.hasVision &&
+          isMoE == other.isMoE &&
+          maxLoops == other.maxLoops &&
+          vtcmBytes == other.vtcmBytes;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    name,
+    family,
+    license,
+    memoryBytes,
+    maxContextLen,
+    vocabSize,
+    hasVision,
+    isMoE,
+    maxLoops,
+    vtcmBytes,
+  );
+}
+
+/// Configuration options for loading a model via [Aegon.load].
+@immutable
+final class AegonOptions {
+  /// Creates validated options for loading a model.
+  AegonOptions({
+    this.route = Route.auto,
+    this.threads = 0,
+    this.lowPriority = true,
+    this.npuWaitMs = 2000,
+    Set<Route> skipRoutes = const <Route>{},
+    this.dspLibDir,
+    this.vkCachePath,
     this.maxContextLen = 0,
     this.speculativeMode = AegonSpeculativeMode.defaultMode,
-    this.vkCachePath,
-  }) {
-    if (numThreads < 0) {
-      throw ArgumentError.value(numThreads, 'numThreads', 'must be >= 0');
+    this.moeTopK = 0,
+  }) : skipRoutes = Set<Route>.unmodifiable(skipRoutes) {
+    if (threads < 0) {
+      throw ArgumentError.value(threads, 'threads', 'must be >= 0');
+    }
+    if (npuWaitMs < 0) {
+      throw ArgumentError.value(npuWaitMs, 'npuWaitMs', 'must be >= 0');
     }
     if (maxContextLen < 0) {
       throw ArgumentError.value(maxContextLen, 'maxContextLen', 'must be >= 0');
     }
+    if (moeTopK < 0) {
+      throw ArgumentError.value(moeTopK, 'moeTopK', 'must be >= 0');
+    }
   }
 
-  /// Preferred hardware execution backend.
-  final AegonBackend backend;
+  /// Preferred hardware execution route.
+  final Route route;
 
   /// CPU worker thread count, or `0` for automatic selection.
-  final int numThreads;
+  final int threads;
 
-  /// Model-load context cap in tokens, or `0` for the engine default.
+  /// Best-effort low-priority GPU queue toggle.
+  final bool lowPriority;
+
+  /// Wall-clock wait budget in milliseconds for a busy NPU.
+  final int npuWaitMs;
+
+  /// Routes that [Route.auto] never probes, loads, or uses.
+  final Set<Route> skipRoutes;
+
+  /// Optional Hexagon DSP library directory.
+  final String? dspLibDir;
+
+  /// Optional Vulkan pipeline cache path.
+  final String? vkCachePath;
+
+  /// Model-load context cap in tokens, or `0` for the backend default.
   final int maxContextLen;
 
   /// Engine-level speculative decoding mode.
   final AegonSpeculativeMode speculativeMode;
 
-  /// Optional Vulkan pipeline cache file path.
-  final String? vkCachePath;
+  /// Active MoE experts per token, or `0` for the model default.
+  final int moeTopK;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AegonEngineOptions &&
-          backend == other.backend &&
-          numThreads == other.numThreads &&
+      other is AegonOptions &&
+          route == other.route &&
+          threads == other.threads &&
+          lowPriority == other.lowPriority &&
+          npuWaitMs == other.npuWaitMs &&
+          setEquals(skipRoutes, other.skipRoutes) &&
+          dspLibDir == other.dspLibDir &&
+          vkCachePath == other.vkCachePath &&
           maxContextLen == other.maxContextLen &&
           speculativeMode == other.speculativeMode &&
-          vkCachePath == other.vkCachePath;
+          moeTopK == other.moeTopK;
 
   @override
   int get hashCode => Object.hash(
-    backend,
-    numThreads,
+    route,
+    threads,
+    lowPriority,
+    npuWaitMs,
+    Object.hashAllUnordered(skipRoutes),
+    dspLibDir,
+    vkCachePath,
     maxContextLen,
     speculativeMode,
-    vkCachePath,
+    moeTopK,
   );
+}
+
+/// Per-call options passed to [Aegon.generate] or [AegonSession.generate].
+@immutable
+final class GenerateOptions {
+  /// Creates validated generation options with a freshly allocated job ID.
+  GenerateOptions({
+    int? job,
+    this.maxNewTokens = 256,
+    this.maxContextLen = 0,
+    this.temperature = 0.0,
+    this.topP = 0.95,
+    this.topK = 64,
+    this.seed = 0,
+    this.speculativeMode = AegonSpeculativeMode.defaultMode,
+    this.images = const <AegonImage>[],
+  }) : job = job ?? nextJob() {
+    if (this.job < 0) {
+      throw ArgumentError.value(this.job, 'job', 'must be >= 0');
+    }
+    if (maxNewTokens < 0) {
+      throw ArgumentError.value(maxNewTokens, 'maxNewTokens', 'must be >= 0');
+    }
+    if (maxContextLen < 0) {
+      throw ArgumentError.value(maxContextLen, 'maxContextLen', 'must be >= 0');
+    }
+    if (!temperature.isFinite || temperature < 0.0) {
+      throw ArgumentError.value(
+        temperature,
+        'temperature',
+        'must be finite and >= 0.0',
+      );
+    }
+    if (!topP.isFinite || topP < 0.0 || topP > 1.0) {
+      throw ArgumentError.value(
+        topP,
+        'topP',
+        'must be finite and in [0.0, 1.0]',
+      );
+    }
+    if (topK < 0) {
+      throw ArgumentError.value(topK, 'topK', 'must be >= 0');
+    }
+  }
+
+  /// Caller-assigned job identifier.
+  final int job;
+
+  /// Maximum number of new tokens to generate.
+  final int maxNewTokens;
+
+  /// Optional context cap in tokens for standalone generation.
+  final int maxContextLen;
+
+  /// Sampling temperature (`0.0` selects greedy decoding).
+  final double temperature;
+
+  /// Nucleus sampling probability threshold in `[0.0, 1.0]`.
+  final double topP;
+
+  /// Top-k sampling limit (`0` disables top-k filtering).
+  final int topK;
+
+  /// PRNG seed for stochastic sampling.
+  final int seed;
+
+  /// Speculative decoding mode override.
+  final AegonSpeculativeMode speculativeMode;
+
+  /// Optional images matching [aegonImageMarker] placeholders in order.
+  final List<AegonImage> images;
+}
+
+/// Result and timing summary returned from generation.
+@immutable
+final class GenerateResult {
+  /// Creates a [GenerateResult].
+  const GenerateResult({
+    required this.job,
+    required this.route,
+    required this.fellBack,
+    required this.fallbackReason,
+    required this.hardwareWaitMs,
+    required this.firstOutputMs,
+    required this.totalMs,
+    required this.stopped,
+    this.prefillTokens = 0,
+    this.prefillMs = 0.0,
+    this.decodeTokens = 0,
+    this.decodeMs = 0.0,
+    this.vtcmBytes = 0,
+  });
+
+  /// Resolved job identifier.
+  final int job;
+
+  /// Route that executed this job.
+  final Route route;
+
+  /// Whether this job fell back from its preferred route.
+  final bool fellBack;
+
+  /// Cause of fallback, or `null` if none.
+  final HardwareReason? fallbackReason;
+
+  /// Time in milliseconds spent waiting for hardware.
+  final double hardwareWaitMs;
+
+  /// Time in milliseconds to first emitted output piece.
+  final double firstOutputMs;
+
+  /// Total wall-clock time in milliseconds.
+  final double totalMs;
+
+  /// Whether generation ended cleanly because the listener returned `false`.
+  final bool stopped;
+
+  /// Prompt tokens prefilled during this call.
+  final int prefillTokens;
+
+  /// Prefill duration in milliseconds.
+  final double prefillMs;
+
+  /// Output tokens decoded during this call.
+  final int decodeTokens;
+
+  /// Decode duration in milliseconds.
+  final double decodeMs;
+
+  /// Hexagon VTCM scratchpad bytes allocated.
+  final int vtcmBytes;
 
   @override
-  String toString() =>
-      'AegonEngineOptions(backend: ${backend.wireName}, '
-      'numThreads: $numThreads, maxContextLen: $maxContextLen, '
-      'speculativeMode: ${speculativeMode.wireName}, '
-      'vkCachePath: $vkCachePath)';
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GenerateResult &&
+          job == other.job &&
+          route == other.route &&
+          fellBack == other.fellBack &&
+          fallbackReason == other.fallbackReason &&
+          hardwareWaitMs == other.hardwareWaitMs &&
+          firstOutputMs == other.firstOutputMs &&
+          totalMs == other.totalMs &&
+          stopped == other.stopped &&
+          prefillTokens == other.prefillTokens &&
+          prefillMs == other.prefillMs &&
+          decodeTokens == other.decodeTokens &&
+          decodeMs == other.decodeMs &&
+          vtcmBytes == other.vtcmBytes;
+
+  @override
+  int get hashCode => Object.hash(
+    job,
+    route,
+    fellBack,
+    fallbackReason,
+    hardwareWaitMs,
+    firstOutputMs,
+    totalMs,
+    stopped,
+    prefillTokens,
+    prefillMs,
+    decodeTokens,
+    decodeMs,
+    vtcmBytes,
+  );
 }
 
 /// Sampling and context configuration for creating a session.
 @immutable
 final class AegonSessionOptions {
-  /// Creates validated session options matching the Android SDK defaults.
+  /// Creates validated session options.
   AegonSessionOptions({
     this.maxContextLen = 0,
     this.temperature = 0.0,
@@ -262,35 +689,8 @@ final class AegonSessionOptions {
   /// PRNG seed for stochastic sampling.
   final int seed;
 
-  /// Session-level speculative mode ([AegonSpeculativeMode.defaultMode] inherits engine).
+  /// Session-level speculative mode.
   final AegonSpeculativeMode speculativeMode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AegonSessionOptions &&
-          maxContextLen == other.maxContextLen &&
-          temperature == other.temperature &&
-          topP == other.topP &&
-          topK == other.topK &&
-          seed == other.seed &&
-          speculativeMode == other.speculativeMode;
-
-  @override
-  int get hashCode => Object.hash(
-    maxContextLen,
-    temperature,
-    topP,
-    topK,
-    seed,
-    speculativeMode,
-  );
-
-  @override
-  String toString() =>
-      'AegonSessionOptions(maxContextLen: $maxContextLen, '
-      'temperature: $temperature, topP: $topP, topK: $topK, seed: $seed, '
-      'speculativeMode: ${speculativeMode.wireName})';
 }
 
 /// Cumulative prefill and decode performance statistics for a session.
@@ -298,7 +698,7 @@ final class AegonSessionOptions {
 final class AegonStats {
   /// Creates an [AegonStats] snapshot.
   const AegonStats({
-    required this.activeBackend,
+    required this.route,
     required this.prefillTokens,
     required this.prefillMs,
     required this.decodeTokens,
@@ -306,8 +706,8 @@ final class AegonStats {
     required this.vtcmBytes,
   });
 
-  /// Resolved hardware backend executing the session.
-  final AegonBackend activeBackend;
+  /// Resolved hardware route executing the session.
+  final Route route;
 
   /// Cumulative prompt tokens prefilled since the last reset.
   final int prefillTokens;
@@ -324,11 +724,11 @@ final class AegonStats {
   /// Hexagon VTCM scratchpad bytes allocated, or `0` when unused.
   final int vtcmBytes;
 
-  /// Average prefill throughput in tokens per second, or `0.0` if [prefillMs] <= 0.
+  /// Average prefill throughput in tokens per second.
   double get prefillTokensPerSec =>
       prefillMs > 0.0 ? prefillTokens * 1000.0 / prefillMs : 0.0;
 
-  /// Average decode throughput in tokens per second, or `0.0` if [decodeMs] <= 0.
+  /// Average decode throughput in tokens per second.
   double get decodeTokensPerSec =>
       decodeMs > 0.0 ? decodeTokens * 1000.0 / decodeMs : 0.0;
 
@@ -336,7 +736,7 @@ final class AegonStats {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AegonStats &&
-          activeBackend == other.activeBackend &&
+          route == other.route &&
           prefillTokens == other.prefillTokens &&
           prefillMs == other.prefillMs &&
           decodeTokens == other.decodeTokens &&
@@ -345,20 +745,13 @@ final class AegonStats {
 
   @override
   int get hashCode => Object.hash(
-    activeBackend,
+    route,
     prefillTokens,
     prefillMs,
     decodeTokens,
     decodeMs,
     vtcmBytes,
   );
-
-  @override
-  String toString() =>
-      'AegonStats(activeBackend: ${activeBackend.wireName}, '
-      'prefillTokens: $prefillTokens, prefillMs: $prefillMs, '
-      'decodeTokens: $decodeTokens, decodeMs: $decodeMs, '
-      'vtcmBytes: $vtcmBytes)';
 }
 
 /// Cumulative speculative decoding statistics for a session.
@@ -407,43 +800,6 @@ final class AegonSpecStats {
 
   /// Cumulative plain target decode duration in milliseconds.
   final double plainMs;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AegonSpecStats &&
-          ngramRounds == other.ngramRounds &&
-          ngramDrafted == other.ngramDrafted &&
-          ngramAccepted == other.ngramAccepted &&
-          mtpRounds == other.mtpRounds &&
-          mtpDrafted == other.mtpDrafted &&
-          mtpAccepted == other.mtpAccepted &&
-          plainSteps == other.plainSteps &&
-          draftMs == other.draftMs &&
-          verifyMs == other.verifyMs &&
-          plainMs == other.plainMs;
-
-  @override
-  int get hashCode => Object.hash(
-    ngramRounds,
-    ngramDrafted,
-    ngramAccepted,
-    mtpRounds,
-    mtpDrafted,
-    mtpAccepted,
-    plainSteps,
-    draftMs,
-    verifyMs,
-    plainMs,
-  );
-
-  @override
-  String toString() =>
-      'AegonSpecStats(ngramRounds: $ngramRounds, ngramDrafted: $ngramDrafted, '
-      'ngramAccepted: $ngramAccepted, mtpRounds: $mtpRounds, '
-      'mtpDrafted: $mtpDrafted, mtpAccepted: $mtpAccepted, '
-      'plainSteps: $plainSteps, draftMs: $draftMs, verifyMs: $verifyMs, '
-      'plainMs: $plainMs)';
 }
 
 /// Cumulative vision encoder statistics for a session.
@@ -455,7 +811,7 @@ final class AegonVisionStats {
     required this.imageTokens,
     required this.encodeMs,
     required this.loadMs,
-    required this.encoderBackend,
+    required this.encoderRoute,
   });
 
   /// Number of images encoded since the last session reset.
@@ -470,28 +826,8 @@ final class AegonVisionStats {
   /// One-time vision encoder load duration in milliseconds.
   final double loadMs;
 
-  /// Backend that executed the vision encoder.
-  final AegonBackend encoderBackend;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AegonVisionStats &&
-          images == other.images &&
-          imageTokens == other.imageTokens &&
-          encodeMs == other.encodeMs &&
-          loadMs == other.loadMs &&
-          encoderBackend == other.encoderBackend;
-
-  @override
-  int get hashCode =>
-      Object.hash(images, imageTokens, encodeMs, loadMs, encoderBackend);
-
-  @override
-  String toString() =>
-      'AegonVisionStats(images: $images, imageTokens: $imageTokens, '
-      'encodeMs: $encodeMs, loadMs: $loadMs, '
-      'encoderBackend: ${encoderBackend.wireName})';
+  /// Route that executed the vision encoder.
+  final Route encoderRoute;
 }
 
 /// Active and maximum loop counts reported by a session.
@@ -515,55 +851,66 @@ final class AegonLoopConfig {
 
   @override
   int get hashCode => Object.hash(loops, maxLoops);
-
-  @override
-  String toString() => 'AegonLoopConfig(loops: $loops, maxLoops: $maxLoops)';
 }
 
-/// Token emitted during streaming generation.
+/// Token piece emitted during generation.
 @immutable
 final class AegonTokenEvent {
   /// Creates an [AegonTokenEvent].
   const AegonTokenEvent({
     required this.requestId,
-    required this.sessionId,
     required this.tokenId,
-    required this.piece,
-    required this.index,
+    required this.text,
   });
 
   /// Correlation ID for the generation request.
   final String requestId;
 
-  /// Session identifier that emitted this token.
-  final String sessionId;
-
   /// Vocabulary token ID.
   final int tokenId;
 
   /// Decoded UTF-8 text piece for this token.
-  final String piece;
-
-  /// Zero-based index of this token within the request.
-  final int index;
+  final String text;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AegonTokenEvent &&
           requestId == other.requestId &&
-          sessionId == other.sessionId &&
           tokenId == other.tokenId &&
-          piece == other.piece &&
-          index == other.index;
+          text == other.text;
 
   @override
-  int get hashCode => Object.hash(requestId, sessionId, tokenId, piece, index);
+  int get hashCode => Object.hash(requestId, tokenId, text);
+}
 
-  @override
-  String toString() =>
-      'AegonTokenEvent(requestId: $requestId, sessionId: $sessionId, '
-      'tokenId: $tokenId, index: $index)';
+/// Hardware event payload scoped to an engine handle ID.
+@immutable
+final class AegonHardwareEventPayload {
+  /// Creates an [AegonHardwareEventPayload].
+  const AegonHardwareEventPayload({
+    required this.engineId,
+    required this.event,
+  });
+
+  /// Engine handle identifier that emitted the event.
+  final String engineId;
+
+  /// Contract hardware event.
+  final HardwareEvent event;
+}
+
+/// Log entry emitted by the native logger.
+@immutable
+final class AegonLogEvent {
+  /// Creates an [AegonLogEvent].
+  const AegonLogEvent({required this.level, required this.message});
+
+  /// Diagnostic log severity.
+  final LogLevel level;
+
+  /// Diagnostic log message text.
+  final String message;
 }
 
 /// Progress update emitted while packing a model archive.
@@ -595,11 +942,6 @@ final class AegonPackProgressEvent {
 
   @override
   int get hashCode => Object.hash(requestId, fraction, stage);
-
-  @override
-  String toString() =>
-      'AegonPackProgressEvent(requestId: $requestId, '
-      'fraction: $fraction, stage: $stage)';
 }
 
 /// Download lifecycle phase reported in [AegonDownloadProgressEvent].
@@ -666,12 +1008,6 @@ final class AegonDownloadProgressEvent {
   @override
   int get hashCode =>
       Object.hash(requestId, phase, fileName, bytesDone, totalBytes, fraction);
-
-  @override
-  String toString() =>
-      'AegonDownloadProgressEvent(requestId: $requestId, '
-      'phase: ${phase.wireName}, fileName: $fileName, '
-      'bytesDone: $bytesDone, totalBytes: $totalBytes, fraction: $fraction)';
 }
 
 /// Local filesystem locations of a verified downloaded model.
@@ -695,40 +1031,26 @@ final class AegonDownloadedModel {
 
   @override
   int get hashCode => Object.hash(modelPath, drafterDir);
-
-  @override
-  String toString() =>
-      'AegonDownloadedModel(modelPath: $modelPath, drafterDir: $drafterDir)';
 }
 
-/// Summary returned by the platform when a generation call finishes.
+/// Result returned from [AegonPlatform.load].
 @immutable
-final class AegonGenerationResult {
-  /// Creates an [AegonGenerationResult].
-  const AegonGenerationResult({
-    required this.tokenCount,
-    required this.cancelled,
+final class AegonLoadResult {
+  /// Creates an [AegonLoadResult].
+  const AegonLoadResult({
+    required this.engineId,
+    required this.route,
+    required this.model,
   });
 
-  /// Number of tokens emitted before completion or cancellation.
-  final int tokenCount;
+  /// Native handle identifier for the loaded engine.
+  final String engineId;
 
-  /// Whether generation stopped early due to cancellation.
-  final bool cancelled;
+  /// Initial route the next job will try first.
+  final Route route;
 
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AegonGenerationResult &&
-          tokenCount == other.tokenCount &&
-          cancelled == other.cancelled;
-
-  @override
-  int get hashCode => Object.hash(tokenCount, cancelled);
-
-  @override
-  String toString() =>
-      'AegonGenerationResult(tokenCount: $tokenCount, cancelled: $cancelled)';
+  /// Metadata describing the loaded model.
+  final ModelInfo model;
 }
 
 /// Multimodal image input given as a path/URI or decoded 8-bit RGB buffer.
@@ -786,15 +1108,12 @@ final class AegonFileImage extends AegonImage {
 
   @override
   int get hashCode => Object.hash(uri, maxTokens);
-
-  @override
-  String toString() => 'AegonImage.file(uri: $uri, maxTokens: $maxTokens)';
 }
 
 /// Image input backed by upright row-major 8-bit RGB pixel data.
 @immutable
 final class AegonRgbImage extends AegonImage {
-  /// Creates a validated [AegonRgbImage] matching the Android SDK size checks.
+  /// Creates a validated [AegonRgbImage].
   AegonRgbImage(
     this.rgb, {
     required this.width,
@@ -868,9 +1187,4 @@ final class AegonRgbImage extends AegonImage {
   @override
   int get hashCode =>
       Object.hash(width, height, stride, maxTokens, Object.hashAll(rgb));
-
-  @override
-  String toString() =>
-      'AegonImage.rgb(width: $width, height: $height, '
-      'stride: $stride, maxTokens: $maxTokens, bytes: ${rgb.length})';
 }

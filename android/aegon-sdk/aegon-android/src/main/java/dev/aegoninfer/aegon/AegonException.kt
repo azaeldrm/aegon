@@ -1,41 +1,25 @@
 package dev.aegoninfer.aegon
 
-/**
- * Thrown when a native Aegon call returns a non-OK [AegonStatus], with details in [message].
- * Recoverable codes map to [AegonCancelledException] and [AegonContextFullException].
- */
-public open class AegonException(
-    /** Status code returned by the engine. */
-    public val status: AegonStatus,
-    message: String,
+/** Thrown when a native Aegon call fails with a non-OK status code. */
+public class AegonException(
+    /** Contract error category. */
+    public val kind: ErrorKind,
+    /** Whether retrying the same call later may succeed without app changes. */
+    public val retryable: Boolean = kind.isRetryable,
+    /** Diagnostic detail string for logs; may be empty. */
+    public val detail: String = "",
     cause: Throwable? = null,
-) : RuntimeException(message, cause) {
+) : RuntimeException(if (detail.isEmpty()) kind.name else detail, cause) {
     public companion object {
-        /** Constructs the most specific [AegonException] subclass for [status]. */
+        /** Constructs an [AegonException] from a native `aegon_status` integer code and [detail]. */
         @JvmStatic
-        public fun fromStatus(status: AegonStatus, message: String): AegonException =
-            when (status) {
-                AegonStatus.ERR_CANCELLED -> AegonCancelledException(message)
-                AegonStatus.ERR_CONTEXT_FULL -> AegonContextFullException(message)
-                else -> AegonException(status, message)
-            }
-
-        /** Constructs an [AegonException] from a native status code (unknown codes map to [AegonStatus.ERR_BACKEND]). */
-        @JvmStatic
-        public fun fromNativeCode(statusCode: Int, message: String): AegonException {
-            val status = AegonStatus.fromNativeCodeOrNull(statusCode) ?: AegonStatus.ERR_BACKEND
-            return fromStatus(status, message)
+        public fun fromNativeStatus(status: Int, detail: String): AegonException {
+            val kind = ErrorKind.fromNativeValueOrNull(status) ?: ErrorKind.INTERNAL
+            return AegonException(
+                kind = kind,
+                retryable = kind.isRetryable,
+                detail = detail,
+            )
         }
     }
 }
-
-/** Thrown when an operation is cancelled cooperatively by a callback. */
-public class AegonCancelledException @JvmOverloads constructor(
-    message: String,
-    cause: Throwable? = null,
-) : AegonException(AegonStatus.ERR_CANCELLED, message, cause)
-
-/** Thrown when a session exceeds its context length; call [AegonSession.reset] before retrying. */
-public class AegonContextFullException(
-    message: String,
-) : AegonException(AegonStatus.ERR_CONTEXT_FULL, message)

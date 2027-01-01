@@ -59,10 +59,12 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
@@ -338,9 +340,8 @@ fun HexBadge(
 }
 
 @Composable
-fun HexBadgeText(text: String, ink: Color) {
+fun HexBadgeText(text: String, ink: Color, style: TextStyle = AegonType.badge) {
   val density = LocalDensity.current
-  val style = AegonType.badge
   Text(
     text = text,
     style = style.copy(
@@ -467,6 +468,7 @@ fun <T> SegmentedChoice(
   mono: Boolean = false,
   fill: Boolean = false,
   enabled: Boolean = true,
+  description: ((T) -> String)? = null,
 ) {
   val c = Aegon.colors
   Row(
@@ -490,6 +492,13 @@ fun <T> SegmentedChoice(
       Box(
         modifier = Modifier
           .then(if (fill) Modifier.weight(1f) else Modifier)
+          .then(
+            if (description != null) {
+              Modifier.semantics { contentDescription = description(option) }
+            } else {
+              Modifier
+            },
+          )
           .selectable(
             selected = isOn,
             enabled = enabled,
@@ -602,6 +611,7 @@ fun AegonTopBar(
   modifier: Modifier = Modifier,
   onTitleClick: (() -> Unit)? = null,
   titleClickLabel: String? = null,
+  subtitleLiveRegion: Boolean = false,
   leading: (@Composable () -> Unit)? = null,
   trailing: @Composable RowScope.() -> Unit = {},
 ) {
@@ -647,6 +657,11 @@ fun AegonTopBar(
         color = c.textMuted,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
+        modifier = if (subtitleLiveRegion) {
+          Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+        } else {
+          Modifier
+        },
       )
     }
     trailing()

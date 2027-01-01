@@ -707,7 +707,7 @@ internal class ServerSession(
               is GenerationEvent.Error -> {
                 completed = true
                 kvPrefix.clear()
-                if (event.statusCode == AegonNative.STATUS_ERR_CONTEXT_FULL) {
+                if (event.statusCode == AegonNative.STATUS_ERR_INPUT_TOO_LONG) {
                   if (!startedEmitted) {
                     throw contextLengthExceededException(
                       effectiveContextLen = effectiveContextLen,
@@ -1016,7 +1016,7 @@ internal class ServerSession(
     internal fun isPinnedMemoryGuardError(t: Throwable): Boolean =
       generateSequence(t) { it.cause }.any { cur ->
         cur.message.orEmpty().contains("pinned memory", ignoreCase = true) ||
-          (cur is AegonNativeException && cur.statusCode == AegonNative.STATUS_ERR_OOM)
+          (cur is AegonNativeException && cur.statusCode == AegonNative.STATUS_ERR_OUT_OF_MEMORY)
       }
 
     internal fun formatLoadErrorReason(t: Throwable): String {

@@ -2,7 +2,7 @@ package dev.aegoninfer.aegon
 
 /** Quantization profile used when packing a model into an `.aegon` archive. */
 public enum class AegonPackProfile(
-    /** Underlying native `aegon_pack_profile_t` integer value. */
+    /** Underlying native `aegon_pack_profile` integer value. */
     public val nativeCode: Int,
 ) {
     /** 4-bit quantization profile (highest accuracy). */
@@ -25,6 +25,6 @@ public enum class AegonPackProfile(
         @JvmStatic
         public fun fromNativeCode(code: Int): AegonPackProfile =
             fromNativeCodeOrNull(code)
-                ?: throw IllegalArgumentException("Unknown aegon_pack_profile_t code: $code")
+                ?: throw IllegalArgumentException("Unknown aegon_pack_profile code: $code")
     }
 }
