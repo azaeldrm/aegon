@@ -81,6 +81,8 @@ class ChatScreensTest {
     onOpenModels: () -> Unit = {},
     onRegenerate: () -> Unit = {},
     onSend: (String) -> Unit = {},
+    externalDismissedMemoryLoadId: Long = -1L,
+    onDismissMemoryNote: (Long) -> Unit = {},
   ) = AppShell(tab = AppTab.CHAT, onTabChange = {}) {
     ChatScreen(
       messages = messages,
@@ -95,6 +97,8 @@ class ChatScreensTest {
       onOpenModels = onOpenModels,
       onOpenBackends = {},
       onOpenContext = onOpenContext,
+      externalDismissedMemoryLoadId = externalDismissedMemoryLoadId,
+      onDismissMemoryNote = onDismissMemoryNote,
       attachedImages = attachedImages,
       noModelContent = { modifier -> FirstRunPane(SampleData.device, {}, {}, modifier) },
     )
@@ -389,6 +393,35 @@ class ChatScreensTest {
       rule.onNodeWithText("Stopped when the app left the screen").assertIsDisplayed()
       rule.onNodeWithContentDescription("Regenerate answer").performClick()
       rule.runOnIdle { assertEquals(2, retried) }
+    }
+  }
+
+  @Test
+  fun externalSheetOpenDismissesOneTimeMemoryNoteForCurrentLoadId() {
+    val memoryReduced = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 8192,
+      requestedContextLen = 32768,
+      contextLimit = ContextLimit.MEMORY,
+      modelContextLimit = 32768,
+      loadId = 7L,
+    )
+    harness.interact({
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 32768),
+        engineState = memoryReduced,
+        externalDismissedMemoryLoadId = 7L,
+      )
+    }) {
+      assertTrue(
+        rule.onAllNodesWithText("Running at 8192 instead of", substring = true).fetchSemanticsNodes().isEmpty(),
+      )
+      rule.onNodeWithText("↓ ctx 92 / 8192", useUnmergedTree = true).assertIsDisplayed()
     }
   }
 }

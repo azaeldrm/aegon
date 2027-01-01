@@ -31,6 +31,8 @@ class EngineReloadSignal {
     _pendingPath.value = modelPath
   }
 
+  fun isPendingFor(modelPath: String): Boolean = _pendingPath.value == modelPath
+
   fun consumeIfMatching(modelPath: String): Boolean {
     while (true) {
       val current = _pendingPath.value

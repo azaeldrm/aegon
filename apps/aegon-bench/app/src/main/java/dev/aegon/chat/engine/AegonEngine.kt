@@ -11,8 +11,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
@@ -343,6 +346,9 @@ class AegonEngine internal constructor(
   private val _state = MutableStateFlow(EngineState())
   override val state: StateFlow<EngineState> = _state.asStateFlow()
 
+  private val _loadEvents = MutableSharedFlow<EngineState>(extraBufferCapacity = 16)
+  val loadEvents: SharedFlow<EngineState> = _loadEvents.asSharedFlow()
+
   override val loadedModelPath: String?
     get() = _state.value.loadedModelPath
 
@@ -464,7 +470,7 @@ class AegonEngine internal constructor(
             maxLoops = detectedMaxLoops
             draftAttemptedForSession = false
 
-            _state.value = EngineState(
+            val loadedState = EngineState(
               loadedModelPath = modelFile.absolutePath,
               requestedBackend = backend,
               activeBackend = resolvedBackend,
@@ -479,6 +485,8 @@ class AegonEngine internal constructor(
               loops = activeLoops,
               maxLoops = detectedMaxLoops,
             )
+            _state.value = loadedState
+            _loadEvents.tryEmit(loadedState)
             return@withContext resolvedBackend
           } catch (t: Throwable) {
             if (newSession != 0L) runCatching { native.destroySession(newSession) }

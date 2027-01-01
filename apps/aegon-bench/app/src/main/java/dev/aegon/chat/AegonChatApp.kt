@@ -325,18 +325,23 @@ class AegonChatApp : Application() {
     )
     appScope.launch {
       engine.state
-        .distinctUntilChangedBy { it.loadId to it.isLoaded }
+        .distinctUntilChangedBy { it.isLoaded }
         .collect { st ->
           if (!st.isLoaded) {
             reloadSignal.clear()
-          } else if (st.loadId > 0L && st.requestedContextLen == AppSettings.CONTEXT_MAX && st.loadedModelPath != null) {
-            val modelId = _modelManagerState.value.installed
-              .firstOrNull { it.file.absolutePath == st.loadedModelPath }
-              ?.id
-              ?: File(st.loadedModelPath).name
-            settingsStore.setLastFitContext(modelId, st.contextLen)
           }
         }
+    }
+    appScope.launch {
+      engine.loadEvents.collect { st ->
+        if (st.isLoaded && st.loadId > 0L && st.requestedContextLen == AppSettings.CONTEXT_MAX && st.loadedModelPath != null) {
+          val modelId = _modelManagerState.value.installed
+            .firstOrNull { it.file.absolutePath == st.loadedModelPath }
+            ?.id
+            ?: File(st.loadedModelPath).name
+          settingsStore.setLastFitContext(modelId, st.contextLen)
+        }
+      }
     }
     bench = BenchController(
       engine = NativeBenchEngine(this),
@@ -400,6 +405,9 @@ class AegonChatApp : Application() {
         idleReleaseJob?.cancel()
         idleReleaseJob = null
         backgroundGraceController.onForeground()
+        if (engine.isLoaded && !chatController.isBusy && !localServerController.isRunningOrStarting) {
+          scheduleIdleRelease()
+        }
         networkAddressMonitor.refresh()
         refreshModels(adoptExternal = true)
       }

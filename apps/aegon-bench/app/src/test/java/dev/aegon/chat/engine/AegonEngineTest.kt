@@ -1,6 +1,8 @@
 package dev.aegon.chat.engine
 
 import dev.aegon.chat.settings.AppSettings
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -421,6 +423,33 @@ class AegonEngineTest {
       )
     } finally {
       autoNextRouteEngine.close()
+    }
+  }
+
+  @Test
+  fun loadEventsDeliverEverySuccessfulMaxLoadEvenBeforeImmediateRelease() = runTest {
+    val modelFile = newModelFile()
+    val bridge = StepDownBridge(
+      limitsByRoute = mapOf(AegonNative.ROUTE_NPU to 65536),
+      loadHook = { _, ctx ->
+        if (ctx > 12288) AegonNativeException(AegonNative.STATUS_ERR_HARDWARE_FAILED, "pinned memory") else null
+      },
+    )
+    val engine = newEngine(bridge)
+    val seen = CopyOnWriteArrayList<EngineState>()
+    val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+      engine.loadEvents.collect { seen.add(it) }
+    }
+    try {
+      engine.load(modelFile.absolutePath, Backend.HEXAGON, contextLen = AppSettings.CONTEXT_MAX)
+      engine.release()
+      assertEquals(1, seen.size)
+      assertEquals(12288, seen.single().contextLen)
+      assertEquals(AppSettings.CONTEXT_MAX, seen.single().requestedContextLen)
+      assertEquals(1L, seen.single().loadId)
+    } finally {
+      collector.cancel()
+      engine.close()
     }
   }
 }

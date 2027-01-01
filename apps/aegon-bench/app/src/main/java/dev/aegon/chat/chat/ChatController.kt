@@ -407,16 +407,14 @@ class ChatController internal constructor(
                     stats.copy(contextTokens = contextTokens, contextTokensEstimated = contextEstimated)
                   }
                   val reason = turnCancelReason.get()
-                  val stoppedEmptyFromBackground = event.stats.cancelled &&
-                    accumulated.isEmpty() &&
-                    reason == CancelReason.BACKGROUND_UNLOAD
+                  val stoppedEmpty = event.stats.cancelled && accumulated.isEmpty()
                   updateAssistantMessage(assistantId) { msg ->
                     msg.copy(
                       content = accumulated.toString(),
                       isStreaming = false,
                       stats = turnStats,
-                      error = if (stoppedEmptyFromBackground) cancelledNote(CancelReason.BACKGROUND_UNLOAD) else null,
-                      errorKind = if (stoppedEmptyFromBackground) ChatErrorKind.CANCELLED else null,
+                      error = if (stoppedEmpty) cancelledNote(reason ?: CancelReason.USER_STOP) else null,
+                      errorKind = if (stoppedEmpty) ChatErrorKind.CANCELLED else null,
                     )
                   }
                   val hitTokenLimit = event.stats.outputTokens >= settings.maxOutputTokens

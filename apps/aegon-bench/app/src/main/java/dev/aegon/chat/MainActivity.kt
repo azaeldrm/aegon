@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -114,6 +115,18 @@ class MainActivity : ComponentActivity() {
         var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
         var showBackends by rememberSaveable { mutableStateOf(false) }
         var contextSheetModelId by rememberSaveable { mutableStateOf<String?>(null) }
+        var dismissedMemoryLoadId by rememberSaveable { mutableLongStateOf(-1L) }
+        val openContextSheet = { modelId: String ->
+          val active = modelState.activeModel
+          if (active != null &&
+            active.id == modelId &&
+            engineState.isLoaded &&
+            engineState.loadedModelPath == active.file.absolutePath
+          ) {
+            dismissedMemoryLoadId = engineState.loadId
+          }
+          contextSheetModelId = modelId
+        }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
         var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -229,7 +242,7 @@ class MainActivity : ComponentActivity() {
           onRefreshCatalog = { chatApp.refreshCatalog(force = true) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
-          onOpenContext = { contextSheetModelId = it.id },
+          onOpenContext = { openContextSheet(it.id) },
         )
 
         LaunchedEffect(tab, modelsPage) {
@@ -375,7 +388,9 @@ class MainActivity : ComponentActivity() {
                 waitingForLocalServer = waitingForLocalServer,
                 onOpenModels = { tab = AppTab.MODELS },
                 onOpenBackends = { showBackends = true },
-                onOpenContext = { active?.let { contextSheetModelId = it.id } },
+                onOpenContext = { active?.let { openContextSheet(it.id) } },
+                externalDismissedMemoryLoadId = dismissedMemoryLoadId,
+                onDismissMemoryNote = { dismissedMemoryLoadId = it },
                 canAttachImages = canAttachImages,
                 attachedImages = pendingImages,
                 attachmentError = attachmentError,

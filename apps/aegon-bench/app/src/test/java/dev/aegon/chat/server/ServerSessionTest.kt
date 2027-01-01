@@ -1526,4 +1526,51 @@ class ServerSessionTest {
     )
     assertTrue(warnings.any { it.contains("insufficient pinned headroom for MoE expert cache") })
   }
+
+  @Test
+  fun busyLoadModelPreservesReloadSignalForSubsequentLoad() = runTest {
+    val engine = StrictFakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    val gate = EngineGate()
+    val m = model()
+    val reloadSignal = EngineReloadSignal()
+    val session = ServerSession(
+      engine = engine,
+      gate = gate,
+      templateFor = { FakeToolTemplate(it) },
+      installedModels = { listOf(m) },
+      activeModel = { m },
+      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 8192) },
+      reloadSignal = reloadSignal,
+    )
+
+    session.chat(req("Initial", model = m.id)).toList()
+    assertEquals(1, engine.loadCalls.size)
+
+    reloadSignal.request(m.file.absolutePath)
+    val holderEntered = CompletableDeferred<Unit>()
+    val holderRelease = CompletableDeferred<Unit>()
+    val holderJob = launch {
+      gate.withEngine(EngineOwner.CHAT) {
+        holderEntered.complete(Unit)
+        holderRelease.await()
+      }
+    }
+    holderEntered.await()
+
+    try {
+      session.loadModel(m.id)
+      fail("Expected 503 server_busy when gate is held")
+    } catch (e: ApiException) {
+      assertEquals(503, e.status)
+      assertEquals("server_busy", e.code)
+    }
+    assertTrue("Busy loadModel must preserve reloadSignal", reloadSignal.isPendingFor(m.file.absolutePath))
+
+    holderRelease.complete(Unit)
+    holderJob.join()
+
+    session.chat(req("After busy", model = m.id)).toList()
+    assertEquals(2, engine.loadCalls.size)
+    assertNull(reloadSignal.pendingPath.value)
+  }
 }

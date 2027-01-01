@@ -984,6 +984,38 @@ class ChatControllerTest {
     assertFalse(stopMsg.isStreaming)
     assertEquals(ChatErrorKind.CANCELLED, stopMsg.errorKind)
     assertEquals("Stopped", stopMsg.error)
+
+    val prefillStopEngine = FakeChatEngine()
+    val genEntered = CompletableDeferred<Unit>()
+    val genRelease = CompletableDeferred<Unit>()
+    prefillStopEngine.generator = { _, emit ->
+      genEntered.complete(Unit)
+      genRelease.await()
+      emit(
+        GenerationEvent.Done(
+          EngineStats(
+            activeBackend = Backend.HEXAGON,
+            prefillTokens = 12,
+            prefillMs = 40.0,
+            decodeTokens = 0,
+            decodeMs = 0.0,
+            outputTokens = 0,
+            cancelled = true,
+          ),
+        ),
+      )
+    }
+    val prefillStopController = ChatController(engine = prefillStopEngine, scope = this)
+    val prefillStopJob = prefillStopController.sendMessage("Stop during prefill", model, AppSettings())!!
+    genEntered.await()
+    prefillStopController.stopGeneration()
+    genRelease.complete(Unit)
+    prefillStopJob.join()
+
+    val prefillStopMsg = prefillStopController.messages.value.last()
+    assertFalse(prefillStopMsg.isStreaming)
+    assertEquals(ChatErrorKind.CANCELLED, prefillStopMsg.errorKind)
+    assertEquals("Stopped", prefillStopMsg.error)
   }
 
   @Test

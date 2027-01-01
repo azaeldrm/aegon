@@ -169,6 +169,8 @@ fun ChatScreen(
   waitingForLocalServer: Boolean = false,
   engineState: EngineState = EngineState(),
   onOpenContext: () -> Unit = {},
+  externalDismissedMemoryLoadId: Long = -1L,
+  onDismissMemoryNote: (Long) -> Unit = {},
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   var showAttachSheet by rememberSaveable { mutableStateOf(false) }
@@ -400,7 +402,10 @@ fun ChatScreen(
         modifier = Modifier.weight(1f),
         onSuggestion = { prompt ->
           if (!isBusy && canSendNow()) {
-            if (isFixedMemoryReduced) dismissedMemoryLoadId = engineState.loadId
+            if (isFixedMemoryReduced) {
+              dismissedMemoryLoadId = engineState.loadId
+              onDismissMemoryNote(engineState.loadId)
+            }
             onSend(prompt)
           }
         },
@@ -458,7 +463,9 @@ fun ChatScreen(
     Column(
       modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
     ) {
-      val showMemoryNote = isFixedMemoryReduced && engineState.loadId != dismissedMemoryLoadId
+      val showMemoryNote = isFixedMemoryReduced &&
+        engineState.loadId != dismissedMemoryLoadId &&
+        engineState.loadId != externalDismissedMemoryLoadId
       if (hasUnsupportedImages || attachmentError != null || showMemoryNote) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           if (hasUnsupportedImages) {
@@ -494,7 +501,10 @@ fun ChatScreen(
         isFixedMemoryReduced = isFixedMemoryReduced,
         waitingForLocalServer = waitingForLocalServer,
         onOpenContext = {
-          if (isFixedMemoryReduced) dismissedMemoryLoadId = engineState.loadId
+          if (isFixedMemoryReduced) {
+            dismissedMemoryLoadId = engineState.loadId
+            onDismissMemoryNote(engineState.loadId)
+          }
           onOpenContext()
         },
       )
@@ -516,7 +526,10 @@ fun ChatScreen(
             if (attachedImages.isNotEmpty()) ChatController.DEFAULT_IMAGE_PROMPT else ""
           }
           if (text.isNotEmpty() && !isBusy && activeModel != null && !hasUnsupportedImages && canSendNow()) {
-            if (isFixedMemoryReduced) dismissedMemoryLoadId = engineState.loadId
+            if (isFixedMemoryReduced) {
+              dismissedMemoryLoadId = engineState.loadId
+              onDismissMemoryNote(engineState.loadId)
+            }
             draft = ""
             onSend(text)
           }

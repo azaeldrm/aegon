@@ -255,8 +255,8 @@ internal class ServerSession(
     }
     if (alreadyLoadingSame) return
 
-    val forceReload = reloadSignal.consumeIfMatching(desiredLoad.modelPath)
-    if (!forceReload && gate.owner.value == null && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
+    val reloadPending = reloadSignal.isPendingFor(desiredLoad.modelPath)
+    if (!reloadPending && gate.owner.value == null && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
       synchronized(modelStateLock) {
         failedLoads.remove(model.id)
       }
@@ -273,6 +273,7 @@ internal class ServerSession(
         rejectIfOwner = EngineOwner.BENCH,
       ) {
         val currentJob = coroutineContext[Job]
+        val forceReload = reloadSignal.consumeIfMatching(desiredLoad.modelPath)
         if (!forceReload && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
           synchronized(modelStateLock) {
             failedLoads.remove(model.id)
@@ -815,8 +816,10 @@ internal class ServerSession(
     } catch (ce: CancellationException) {
       throw ce
     } catch (t: Throwable) {
+      val cpuAlreadyTried = desiredLoad.requestedBackend == Backend.CPU ||
+        (desiredLoad.requestedBackend == Backend.AUTO && t is LowMemoryLoadException)
       val allowCpuFallback = currentSettings.backend == Backend.AUTO &&
-        desiredLoad.requestedBackend != Backend.CPU &&
+        !cpuAlreadyTried &&
         isPinnedMemoryGuardError(t)
       if (allowCpuFallback) {
         setPhase(Phase.Loading(model.id, model.displayName, Backend.CPU.badgeLabel))
