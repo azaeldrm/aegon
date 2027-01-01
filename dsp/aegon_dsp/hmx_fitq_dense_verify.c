@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
@@ -795,9 +796,268 @@ typedef struct {
     const char *label;
 } gemm_case_t;
 
+static int test_v68_int32_to_f32(void) {
+    static const int32_t edge_vals[] = {
+        0, 1, -1, 2, -2, 4, -4, 100, -100,
+        34464, -34464,
+        65535, -65535, 65536, -65536,
+        131072, -131072, 100000, -100000,
+        2097152, -2097152,
+        16777215, -16777215, 16777216, -16777216,
+        16777217, 16777218, 16777219, -16777217, -16777219,
+        33554431, -33554431,
+        2147483520, INT32_MAX, INT32_MIN
+    };
+    const size_t n_edge = sizeof(edge_vals) / sizeof(edge_vals[0]);
+    int fails = 0;
+
+    for (size_t base = 0u; base < n_edge; base += 32u) {
+        HVX_Vector vw = Q6_V_vzero();
+        for (size_t lane = 0u; lane < 32u && base + lane < n_edge; lane++) {
+            int32_t val = edge_vals[base + lane];
+            memcpy(vw.b + lane * 4u, &val, 4u);
+        }
+        HVX_Vector got_full = aegon_vsf_from_vw_v68_emu(vw);
+        HVX_Vector got_s22 = aegon_vsf_from_vw_s22_v68_emu(vw);
+        for (size_t lane = 0u; lane < 32u && base + lane < n_edge; lane++) {
+            int32_t w = edge_vals[base + lane];
+            uint32_t want = f32_to_bits((float)w);
+            uint32_t g_full = 0u, g_s22 = 0u;
+            memcpy(&g_full, got_full.b + lane * 4u, 4u);
+            memcpy(&g_s22, got_s22.b + lane * 4u, 4u);
+            if (g_full != want) {
+                fprintf(stderr, "FAIL v68_vsf_from_vw(%d): got=0x%08x want=0x%08x\n", w, g_full, want);
+                fails++;
+            }
+            if (w >= -16777216 && w <= 16777216 && g_s22 != want) {
+                fprintf(stderr, "FAIL v68_vsf_from_vw_s22(%d): got=0x%08x want=0x%08x\n", w, g_s22, want);
+                fails++;
+            }
+        }
+    }
+
+    uint64_t rng = 0x517CC1B727220A95ULL;
+    for (int iter = 0; iter < 128; iter++) {
+        HVX_Vector vw;
+        int32_t ws[32];
+        for (int lane = 0; lane < 32; lane++) {
+            ws[lane] = (int32_t)(rng_next(&rng) >> 32);
+            memcpy(vw.b + lane * 4, &ws[lane], 4);
+        }
+        HVX_Vector got_full = aegon_vsf_from_vw_v68_emu(vw);
+        for (int lane = 0; lane < 32; lane++) {
+            uint32_t want = f32_to_bits((float)ws[lane]);
+            uint32_t g_full = 0u;
+            memcpy(&g_full, got_full.b + lane * 4, 4);
+            if (g_full != want) {
+                fprintf(stderr, "FAIL v68_vsf_from_vw rng(%d): got=0x%08x want=0x%08x\n", ws[lane], g_full, want);
+                fails++;
+                break;
+            }
+        }
+        if (fails) break;
+    }
+
+    float *x_al = (float *)xalloc_aligned(128u, 132u * sizeof(float));
+    int8_t *q_hvx = (int8_t *)xalloc_aligned(128u, 128u);
+    int8_t *q_sca = (int8_t *)xalloc_aligned(128u, 128u);
+    float sc_hvx = 0.0f, sc_sca = 0.0f;
+    int32_t sum_hvx = 0, sum_sca = 0;
+    for (int i = 0; i < 128; i++) x_al[i] = (float)(i - 64);
+    x_al[0] = 127.0f;
+    x_al[1] = 0.5f;
+    x_al[2] = -0.5f;
+    x_al[3] = 2.5f;
+    x_al[4] = -2.5f;
+    x_al[5] = 4.5f;
+    x_al[6] = -4.5f;
+    x_al[7] = 1.5f;
+    x_al[8] = -1.5f;
+    float *x_mis = (float *)xalloc_aligned(128u, 132u * sizeof(float));
+    memcpy(x_mis + 1u, x_al, 128u * sizeof(float));
+    fitq_a8_quant_generic(x_al, 128u, q_hvx, &sc_hvx, &sum_hvx);
+    fitq_a8_quant_generic(x_mis + 1u, 128u, q_sca, &sc_sca, &sum_sca);
+    if (memcmp(q_hvx, q_sca, 128u) != 0 || sum_hvx != sum_sca || f32_to_bits(sc_hvx) != f32_to_bits(sc_sca)) {
+        fprintf(stderr, "FAIL fitq_a8_quant hvx vs scalar mismatch sum=(%d,%d) sc=(%.6e,%.6e)\n",
+                sum_hvx, sum_sca, sc_hvx, sc_sca);
+        for (int i = 0; i < 128; i++) {
+            if (q_hvx[i] != q_sca[i]) {
+                fprintf(stderr, "  idx=%d x=%f hvx=%d sca=%d\n", i, x_al[i], q_hvx[i], q_sca[i]);
+                break;
+            }
+        }
+        fails++;
+    }
+    if (q_hvx[1] != 1 || q_hvx[2] != -1 || q_hvx[3] != 3 || q_hvx[4] != -3
+        || q_hvx[5] != 5 || q_hvx[6] != -5 || q_hvx[7] != 2 || q_hvx[8] != -2) {
+        fprintf(stderr, "FAIL fitq_a8_quant half-away rounding mismatch\n");
+        fails++;
+    }
+    free(x_al);
+    free(x_mis);
+    free(q_hvx);
+    free(q_sca);
+
+    if (fails == 0) {
+        printf("PASS v68_int32_to_f32_and_a8_quant\n");
+    }
+    return fails;
+}
+
+static int test_hvx_dense_gemv_non512_rows(void) {
+    static const uint32_t codes[] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u };
+    static const uint32_t shapes[][2] = {
+        { 16u, 128u },
+        { 256u, 256u },
+        { 256u, 3072u },
+        { 768u, 128u },
+        { 896u, 256u },
+    };
+    uint64_t rng = 0xD0A4202651203840ULL;
+    int fails = 0;
+    fitq_thr_ws_t ws;
+    fitq_bind_thr_ws(0u, &ws);
+
+    for (size_t si = 0u; si < sizeof(shapes) / sizeof(shapes[0]); si++) {
+        uint32_t rows = shapes[si][0];
+        uint32_t cols = shapes[si][1];
+        float *x_rot = (float *)xalloc_aligned(128u, (size_t)cols * 4u);
+        int8_t *a8_q = (int8_t *)xalloc_aligned(128u, (size_t)cols);
+        float *a8_sc = (float *)xalloc_aligned(128u, 64u * 4u);
+        int32_t *a8_sum = (int32_t *)xalloc_aligned(128u, 64u * 4u);
+        float *y_dense = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        float *y_ws = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        float *y_ref = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        for (uint32_t i = 0u; i < cols; i++) x_rot[i] = rng_f32(&rng, 1.0f);
+        fitq_a8_quant_generic(x_rot, cols, a8_q, a8_sc, a8_sum);
+        float sc_sum_a = 0.0f;
+        for (uint32_t b = 0u; b < (cols >> 7); b++) sc_sum_a += a8_sc[b] * (float)a8_sum[b];
+
+        for (size_t ci = 0u; ci < sizeof(codes) / sizeof(codes[0]); ci++) {
+            uint32_t cid = codes[ci];
+            uint8_t *rec = build_fitq_matrix(cid, rows, cols, 128u, 1u, 0.0625f, 0.05f, &rng, NULL);
+            const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
+            const uint32_t *words = (const uint32_t *)rec;
+            const uint32_t *streams = words + hdr->streams_off_w;
+            const float *s_row = (const float *)(words + hdr->srow_off_w);
+
+            g_ctx.fitq_dense_job.code_id = cid;
+            g_ctx.fitq_dense_job.rows = rows;
+            g_ctx.fitq_dense_job.cols = cols;
+            g_ctx.fitq_dense_job.use_a8 = 1u;
+            g_ctx.fitq_dense_job.streams = streams;
+            g_ctx.fitq_dense_job.s_row = s_row;
+            g_ctx.fitq_dense_job.x_rot = x_rot;
+            g_ctx.fitq_dense_job.a8_q = a8_q;
+            g_ctx.fitq_dense_job.a8_sc = a8_sc;
+            g_ctx.fitq_dense_job.unit = 0.0625f;
+            g_ctx.fitq_dense_job.sc_sum_a = sc_sum_a;
+            g_ctx.fitq_dense_job.out = y_dense;
+            g_ctx.n_threads = 4u;
+            memset(y_dense, 0xA5, (size_t)rows * 4u);
+            for (uint32_t tid = 0u; tid < 4u; tid++) run_fitq_dense_gemv_slice(tid);
+
+            memset(y_ws, 0x5A, (size_t)rows * 4u);
+            fitq_matvec_hvx_a8_ws(
+                cid, rows, cols, streams, s_row, 0.0625f, x_rot, 1u,
+                a8_q, a8_sc, a8_sum, y_ws, &ws
+            );
+
+            ref_fitq_gemv_a8(rec, a8_q, a8_sc, sc_sum_a, rows, cols, y_ref);
+            err_stats_t e_d = cmp_f32(y_dense, y_ref, rows);
+            err_stats_t e_w = cmp_f32(y_ws, y_ref, rows);
+            if (e_d.max_abs > 1e-5 || e_w.max_abs > 1e-5) {
+                fprintf(stderr, "FAIL hvx_non512 cid=%u (%u,%u) dense_max=%.3e ws_max=%.3e\n",
+                        cid, rows, cols, e_d.max_abs, e_w.max_abs);
+                fails++;
+            }
+            free(rec);
+        }
+        free(x_rot);
+        free(a8_q);
+        free(a8_sc);
+        free(a8_sum);
+        free(y_dense);
+        free(y_ws);
+        free(y_ref);
+    }
+
+    static const uint32_t extra_shapes[][2] = {
+        { 896u, 3072u },
+        { 14720u, 128u },
+    };
+    for (size_t si = 0u; si < sizeof(extra_shapes) / sizeof(extra_shapes[0]); si++) {
+        uint32_t rows = extra_shapes[si][0];
+        uint32_t cols = extra_shapes[si][1];
+        float *x_rot = (float *)xalloc_aligned(128u, (size_t)cols * 4u);
+        int8_t *a8_q = (int8_t *)xalloc_aligned(128u, (size_t)cols);
+        float *a8_sc = (float *)xalloc_aligned(128u, 64u * 4u);
+        int32_t *a8_sum = (int32_t *)xalloc_aligned(128u, 64u * 4u);
+        float *y_dense = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        float *y_ws = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        float *y_ref = (float *)xalloc_aligned(128u, (size_t)rows * 4u);
+        for (uint32_t i = 0u; i < cols; i++) x_rot[i] = rng_f32(&rng, 1.0f);
+        fitq_a8_quant_generic(x_rot, cols, a8_q, a8_sc, a8_sum);
+        float sc_sum_a = 0.0f;
+        for (uint32_t b = 0u; b < (cols >> 7); b++) sc_sum_a += a8_sc[b] * (float)a8_sum[b];
+        uint32_t cid = 6u;
+        uint8_t *rec = build_fitq_matrix(cid, rows, cols, 128u, 1u, 0.0625f, 0.05f, &rng, NULL);
+        const fitq_matrix_hdr_t *hdr = (const fitq_matrix_hdr_t *)rec;
+        const uint32_t *words = (const uint32_t *)rec;
+        const uint32_t *streams = words + hdr->streams_off_w;
+        const float *s_row = (const float *)(words + hdr->srow_off_w);
+
+        g_ctx.fitq_dense_job.code_id = cid;
+        g_ctx.fitq_dense_job.rows = rows;
+        g_ctx.fitq_dense_job.cols = cols;
+        g_ctx.fitq_dense_job.use_a8 = 1u;
+        g_ctx.fitq_dense_job.streams = streams;
+        g_ctx.fitq_dense_job.s_row = s_row;
+        g_ctx.fitq_dense_job.x_rot = x_rot;
+        g_ctx.fitq_dense_job.a8_q = a8_q;
+        g_ctx.fitq_dense_job.a8_sc = a8_sc;
+        g_ctx.fitq_dense_job.unit = 0.0625f;
+        g_ctx.fitq_dense_job.sc_sum_a = sc_sum_a;
+        g_ctx.fitq_dense_job.out = y_dense;
+        g_ctx.n_threads = 4u;
+        memset(y_dense, 0xA5, (size_t)rows * 4u);
+        for (uint32_t tid = 0u; tid < 4u; tid++) run_fitq_dense_gemv_slice(tid);
+
+        memset(y_ws, 0x5A, (size_t)rows * 4u);
+        fitq_matvec_hvx_a8_ws(
+            cid, rows, cols, streams, s_row, 0.0625f, x_rot, 1u,
+            a8_q, a8_sc, a8_sum, y_ws, &ws
+        );
+
+        ref_fitq_gemv_a8(rec, a8_q, a8_sc, sc_sum_a, rows, cols, y_ref);
+        err_stats_t e_d = cmp_f32(y_dense, y_ref, rows);
+        err_stats_t e_w = cmp_f32(y_ws, y_ref, rows);
+        if (e_d.max_abs > 1e-5 || e_w.max_abs > 1e-5) {
+            fprintf(stderr, "FAIL hvx_non512_extra cid=%u (%u,%u) dense_max=%.3e ws_max=%.3e\n",
+                    cid, rows, cols, e_d.max_abs, e_w.max_abs);
+            fails++;
+        }
+        free(rec);
+        free(x_rot);
+        free(a8_q);
+        free(a8_sc);
+        free(a8_sum);
+        free(y_dense);
+        free(y_ws);
+        free(y_ref);
+    }
+
+    if (fails == 0) {
+        printf("PASS hvx_dense_gemv_non512_rows\n");
+    }
+    return fails;
+}
+
 static int test_tile_gemm(void) {
     int fails = test_tile_expand_exact();
     fails += test_hvx_dense_gemv_all_codes();
+    fails += test_v68_int32_to_f32();
+    fails += test_hvx_dense_gemv_non512_rows();
     uint64_t rng = 0xCAFEBABE55AA1122ULL;
 
     static const gemm_case_t cases[] = {

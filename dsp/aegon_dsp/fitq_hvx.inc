@@ -1067,29 +1067,39 @@ static __attribute__((noinline)) void fitq_fq6_dot_blk(
     }
 }
 
+static __attribute__((always_inline)) inline void fitq_dispatch_dot_kt(
+    uint32_t code_id,
+    const HVX_Vector * __restrict bst,
+    const uint32_t * __restrict bx,
+    uint32_t n_kt,
+    HVX_Vector * __restrict acc
+) {
+    switch (code_id) {
+        case 0u:  fitq_fq0p5_dot_blk(bst, bx, n_kt, acc); break;
+        case 1u:  fitq_fq0p75_dot_blk(bst, bx, n_kt, acc); break;
+        case 2u:  fitq_fq1_dot_blk(bst, bx, n_kt, acc); break;
+        case 3u:  fitq_fq1p25_dot_blk(bst, bx, n_kt, acc); break;
+        case 4u:  fitq_fq1p5_dot_blk(bst, bx, n_kt, acc); break;
+        case 5u:  fitq_fq1p75_dot_blk(bst, bx, n_kt, acc); break;
+        case 6u:  fitq_fq2_dot_blk(bst, bx, n_kt, acc); break;
+        case 7u:  fitq_fq2p5_dot_blk(bst, bx, n_kt, acc); break;
+        case 8u:  fitq_fq3_dot_blk(bst, bx, n_kt, acc); break;
+        case 9u:  fitq_fq3p5_dot_blk(bst, bx, n_kt, acc); break;
+        case 10u: fitq_fq4_dot_blk(bst, bx, n_kt, acc); break;
+        case 11u: fitq_fq4p5_dot_blk(bst, bx, n_kt, acc); break;
+        case 12u: fitq_fq5_dot_blk(bst, bx, n_kt, acc); break;
+        case 13u: fitq_fq5p5_dot_blk(bst, bx, n_kt, acc); break;
+        default:  fitq_fq6_dot_blk(bst, bx, n_kt, acc); break;
+    }
+}
+
 static __attribute__((always_inline)) inline void fitq_dispatch_dot_blk(
     uint32_t code_id,
     const HVX_Vector * __restrict bst,
     const uint32_t * __restrict bx,
     HVX_Vector * __restrict acc
 ) {
-    switch (code_id) {
-        case 0u:  fitq_fq0p5_dot_blk(bst, bx, 8u, acc); break;
-        case 1u:  fitq_fq0p75_dot_blk(bst, bx, 8u, acc); break;
-        case 2u:  fitq_fq1_dot_blk(bst, bx, 8u, acc); break;
-        case 3u:  fitq_fq1p25_dot_blk(bst, bx, 8u, acc); break;
-        case 4u:  fitq_fq1p5_dot_blk(bst, bx, 8u, acc); break;
-        case 5u:  fitq_fq1p75_dot_blk(bst, bx, 8u, acc); break;
-        case 6u:  fitq_fq2_dot_blk(bst, bx, 8u, acc); break;
-        case 7u:  fitq_fq2p5_dot_blk(bst, bx, 8u, acc); break;
-        case 8u:  fitq_fq3_dot_blk(bst, bx, 8u, acc); break;
-        case 9u:  fitq_fq3p5_dot_blk(bst, bx, 8u, acc); break;
-        case 10u: fitq_fq4_dot_blk(bst, bx, 8u, acc); break;
-        case 11u: fitq_fq4p5_dot_blk(bst, bx, 8u, acc); break;
-        case 12u: fitq_fq5_dot_blk(bst, bx, 8u, acc); break;
-        case 13u: fitq_fq5p5_dot_blk(bst, bx, 8u, acc); break;
-        default:  fitq_fq6_dot_blk(bst, bx, 8u, acc); break;
-    }
+    fitq_dispatch_dot_kt(code_id, bst, bx, 8u, acc);
 }
 
 static __attribute__((noinline)) void fitq_block_epilogue(
@@ -1300,15 +1310,20 @@ static __attribute__((noinline)) void fitq_a8_quant_blk128(
         float sc = amax / 127.0f;
         dst_scale[b] = sc;
         HVX_Vector vs = hvx_splat_f32(s_inv);
-        HVX_Vector vmag = hvx_splat_f32(12582912.0f);
-        HVX_Vector q0 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
-            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v0, vs), vmag)), vmag)));
-        HVX_Vector q1 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
-            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v1, vs), vmag)), vmag)));
-        HVX_Vector q2 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
-            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v2, vs), vmag)), vmag)));
-        HVX_Vector q3 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(
-            Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v3, vs), vmag)), vmag)));
+        HVX_Vector v_sign_mask = Q6_V_vsplat_R((int32_t)0x80000000u);
+        HVX_Vector v_half = Q6_V_vsplat_R(0x3f000000);
+        HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0, vs));
+        HVX_Vector s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1, vs));
+        HVX_Vector s2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v2, vs));
+        HVX_Vector s3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, vs));
+        HVX_Vector r0 = Q6_V_vor_VV(Q6_V_vand_VV(s0, v_sign_mask), v_half);
+        HVX_Vector r1 = Q6_V_vor_VV(Q6_V_vand_VV(s1, v_sign_mask), v_half);
+        HVX_Vector r2 = Q6_V_vor_VV(Q6_V_vand_VV(s2, v_sign_mask), v_half);
+        HVX_Vector r3 = Q6_V_vor_VV(Q6_V_vand_VV(s3, v_sign_mask), v_half);
+        HVX_Vector q0 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s0, r0)));
+        HVX_Vector q1 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s1, r1)));
+        HVX_Vector q2 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s2, r2)));
+        HVX_Vector q3 = aegon_vw_from_vsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(s3, r3)));
         q0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q0, v127), vm127);
         q1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q1, v127), vm127);
         q2 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(q2, v127), vm127);
@@ -1363,9 +1378,7 @@ static __attribute__((noinline)) void fitq_a8_quant_generic(
         int32_t acc = 0;
         for (uint32_t i = 0u; i < b_sz; i++) {
             float x = sl[i] * s_inv;
-            volatile float mag = 12582912.0f;
-            volatile float added = x + mag;
-            float rounded = added - mag;
+            float rounded = x >= 0.0f ? (x + 0.5f) : (x - 0.5f);
             int32_t qi = (int32_t)rounded;
             if (qi > 127) qi = 127;
             if (qi < -127) qi = -127;
@@ -1503,6 +1516,7 @@ typedef struct {
     HVX_Vector *acc;
     HVX_Vector *y_acc;
     HVX_Vector *y_lin;
+    HVX_Vector *tail_st;
     uint32_t *fw_tmp;
     uint32_t *tile_words;
     uint8_t  *tile_q;
@@ -1528,7 +1542,9 @@ static inline void fitq_bind_thr_ws(uint32_t tid, fitq_thr_ws_t *ws) {
     ws->tile_words = (uint32_t *)(base + 43264u);
     ws->tile_q     = base + 43520u;
     ws->tmp_rot    = (float *)(base + 44032u);
+    ws->tail_st    = (HVX_Vector *)(base + 57344u);
 }
+_Static_assert(57344u + 48u * sizeof(HVX_Vector) <= FITQ_THR_WS_BYTES, "fitq tail_st exceeds FITQ_THR_WS_BYTES");
 
 static __attribute__((noinline)) void fitq_matvec_group_general(
     uint32_t code_id,
@@ -1708,6 +1724,47 @@ static __attribute__((noinline)) void fitq_transpose_16x32_pingpong(
     }
 }
 
+static __attribute__((noinline)) void fitq_hvx_tail_group(
+    uint32_t code_id,
+    uint32_t rem_tiles,
+    uint32_t n_a8,
+    uint32_t w_words,
+    const uint32_t * __restrict tail_st,
+    const float * __restrict s_row_tail,
+    const uint32_t * __restrict xw,
+    const float * __restrict a8_sc,
+    float unit,
+    float cdot,
+    float * __restrict out_tail,
+    HVX_Vector * __restrict acc,
+    HVX_Vector * __restrict y_acc,
+    HVX_Vector * __restrict y_lin,
+    HVX_Vector * __restrict tail_buf
+) {
+    HVX_Vector v_zero = Q6_V_vzero();
+    uint32_t rem_rows = rem_tiles << 4;
+    for (uint32_t i = 0u; i < 16u; i++) y_acc[i] = v_zero;
+    for (uint32_t b = 0u; b < n_a8; b++) {
+        for (uint32_t i = 0u; i < 16u; i++) acc[i] = v_zero;
+        for (uint32_t k = 0u; k < 8u; k++) {
+            uint32_t kt = (b << 3) + k;
+            const uint32_t *src_kt = tail_st + (size_t)kt * w_words * rem_tiles;
+            for (uint32_t w = 0u; w < w_words; w++) {
+                uint32_t *dst_w = (uint32_t *)&tail_buf[w];
+                __builtin_memcpy(dst_w, src_kt + (size_t)w * rem_tiles, (size_t)rem_tiles * sizeof(uint32_t));
+                __builtin_memset(dst_w + rem_tiles, 0, (size_t)(32u - rem_tiles) * sizeof(uint32_t));
+            }
+            fitq_dispatch_dot_kt(code_id, tail_buf, xw + (size_t)b * 32u + (k << 2), 1u, acc);
+        }
+        fitq_block_epilogue(acc, a8_sc[b], 16u, y_acc);
+    }
+    fitq_transpose_16x32_pingpong(y_acc, y_lin);
+    __builtin_memset(acc, 0, 16u * sizeof(HVX_Vector));
+    __builtin_memcpy(acc, s_row_tail, (size_t)rem_rows * sizeof(float));
+    fitq_row_epilogue(y_acc, acc, unit, cdot, 16u, y_lin);
+    __builtin_memcpy(out_tail, y_lin, (size_t)rem_rows * sizeof(float));
+}
+
 static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
     uint32_t code_id,
     uint32_t rows,
@@ -1744,11 +1801,12 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
 
     uint32_t nt_n = rows >> 4;
     uint32_t aligned_ok = (((uintptr_t)streams_hvx | (uintptr_t)s_row) & 127u) == 0u;
-    if (code_id <= 14u && use_a8 && (cols & 127u) == 0u && (nt_n & 31u) == 0u && aligned_ok) {
+    if (code_id <= 14u && use_a8 && (cols & 127u) == 0u && (rows & 15u) == 0u && aligned_ok) {
         const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
         uint32_t w_words = cm->words_per_tile;
         uint32_t nt_k = cols >> 4;
         uint32_t n_grp = nt_n >> 5;
+        uint32_t rem_tiles = nt_n & 31u;
         uint32_t n_a8 = cols >> 7;
         uint32_t blk_vecs = 8u * w_words;
         uint32_t blk_bytes = blk_vecs * 128u;
@@ -1787,6 +1845,15 @@ static __attribute__((noinline)) void fitq_matvec_hvx_a8_ws(
                 fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, ws->y_lin);
                 __builtin_memcpy(out + (size_t)grp * 512u, ws->y_lin, 512u * sizeof(float));
             }
+        }
+        if (rem_tiles != 0u) {
+            const uint32_t *tail_st = streams_hvx + (size_t)(n_grp << 5) * nt_k * w_words;
+            fitq_hvx_tail_group(
+                code_id, rem_tiles, n_a8, w_words,
+                tail_st, s_row + (size_t)n_grp * 512u, xw, a8_sc, unit, cdot,
+                out + (size_t)n_grp * 512u,
+                ws->acc, ws->y_acc, ws->y_lin, ws->tail_st
+            );
         }
         return;
     }
@@ -1991,6 +2058,7 @@ typedef struct __attribute__((aligned(128))) {
     HVX_Vector acc[16];
     HVX_Vector y_acc[16];
     HVX_Vector y_lin[16];
+    HVX_Vector tail_st[48];
     uint32_t   fw_tmp[64];
     uint32_t   tile_words[64];
     uint8_t    tile_q[256];
@@ -2018,13 +2086,15 @@ static __attribute__((noinline)) void run_fitq_dense_gemv_slice(uint32_t tid) {
     fitq_dense_thr_ws_t *ws = &g_fitq_dense_thr_ws[tid];
     uint32_t nt = g_ctx.n_threads;
 
-    if (code_id <= 14u && use_a8 && (cols & 127u) == 0u && (rows & 511u) == 0u
+    if (code_id <= 14u && use_a8 && (cols & 127u) == 0u && (rows & 15u) == 0u
         && (((uintptr_t)streams | (uintptr_t)s_row) & 127u) == 0u) {
         const fitq_code_meta_t *cm = &g_fitq_codes[code_id];
         uint32_t w_words = cm->words_per_tile;
         uint32_t nt_n = rows >> 4;
         uint32_t nt_k = cols >> 4;
         uint32_t n_grp = nt_n >> 5;
+        uint32_t rem_tiles = nt_n & 31u;
+        uint32_t total_grp = n_grp + (rem_tiles ? 1u : 0u);
         uint32_t n_a8 = cols >> 7;
         uint32_t blk_vecs = 8u * w_words;
         uint32_t blk_bytes = blk_vecs * 128u;
@@ -2033,28 +2103,38 @@ static __attribute__((noinline)) void run_fitq_dense_gemv_slice(uint32_t tid) {
         HVX_Vector v_zero = Q6_V_vzero();
         float cdot = cm->centre * sc_sum_a;
 
-        for (uint32_t grp = tid; grp < n_grp; grp += nt) {
-            const HVX_Vector *grp_st = (const HVX_Vector *)(streams + (size_t)grp * 32u * nt_k * w_words);
-            if (warm_b > 0u) {
-                fitq_l2fetch_bytes(grp_st, warm_b * blk_bytes);
-                l2fetch_1d(s_row + (size_t)grp * 512u, 2048u);
-            }
-            for (uint32_t i = 0u; i < 16u; i++) ws->y_acc[i] = v_zero;
-            for (uint32_t b = 0u; b < n_a8; b++) {
-                if (b + 2u < n_a8) {
-                    fitq_l2fetch_bytes(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
+        for (uint32_t grp = tid; grp < total_grp; grp += nt) {
+            if (grp < n_grp) {
+                const HVX_Vector *grp_st = (const HVX_Vector *)(streams + (size_t)grp * 32u * nt_k * w_words);
+                if (warm_b > 0u) {
+                    fitq_l2fetch_bytes(grp_st, warm_b * blk_bytes);
+                    l2fetch_1d(s_row + (size_t)grp * 512u, 2048u);
                 }
-                for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
-                fitq_dispatch_dot_blk(code_id, grp_st + (size_t)b * blk_vecs, xw + (size_t)b * 32u, ws->acc);
-                fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
-            }
-            fitq_transpose_16x32_pingpong(ws->y_acc, ws->y_lin);
-            const HVX_Vector *sr_v = (const HVX_Vector *)(s_row + (size_t)grp * 512u);
-            if ((((uintptr_t)(out + (size_t)grp * 512u)) & 127u) == 0u) {
-                fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, (HVX_Vector *)(out + (size_t)grp * 512u));
+                for (uint32_t i = 0u; i < 16u; i++) ws->y_acc[i] = v_zero;
+                for (uint32_t b = 0u; b < n_a8; b++) {
+                    if (b + 2u < n_a8) {
+                        fitq_l2fetch_bytes(grp_st + (size_t)(b + 2u) * blk_vecs, blk_bytes);
+                    }
+                    for (uint32_t i = 0u; i < 16u; i++) ws->acc[i] = v_zero;
+                    fitq_dispatch_dot_blk(code_id, grp_st + (size_t)b * blk_vecs, xw + (size_t)b * 32u, ws->acc);
+                    fitq_block_epilogue(ws->acc, a8_sc[b], 16u, ws->y_acc);
+                }
+                fitq_transpose_16x32_pingpong(ws->y_acc, ws->y_lin);
+                const HVX_Vector *sr_v = (const HVX_Vector *)(s_row + (size_t)grp * 512u);
+                if ((((uintptr_t)(out + (size_t)grp * 512u)) & 127u) == 0u) {
+                    fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, (HVX_Vector *)(out + (size_t)grp * 512u));
+                } else {
+                    fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, ws->y_lin);
+                    __builtin_memcpy(out + (size_t)grp * 512u, ws->y_lin, 512u * sizeof(float));
+                }
             } else {
-                fitq_row_epilogue(ws->y_acc, sr_v, unit, cdot, 16u, ws->y_lin);
-                __builtin_memcpy(out + (size_t)grp * 512u, ws->y_lin, 512u * sizeof(float));
+                const uint32_t *tail_st = streams + (size_t)(n_grp << 5) * nt_k * w_words;
+                fitq_hvx_tail_group(
+                    code_id, rem_tiles, n_a8, w_words,
+                    tail_st, s_row + (size_t)n_grp * 512u, xw, a8_sc, unit, cdot,
+                    out + (size_t)n_grp * 512u,
+                    ws->acc, ws->y_acc, ws->y_lin, ws->tail_st
+                );
             }
         }
         return;
