@@ -1759,4 +1759,19 @@ fn analyze_fitq_size_classes_and_t2_strides() {
     let (info_tail, kc_tail) = analyze_fitq_size_classes(&[&[3968usize, 3969]], 2, 128).unwrap();
     assert_eq!(info_tail.slot_strides, vec![4096, 8192]);
     assert_eq!(kc_tail, vec![0, 1]);
+
+    let dense: [usize; 0] = [];
+    assert_eq!(analyze_fitq_size_classes(&[&dense, &dense], 4, 0), None);
+    let l1 = [3000usize, 7000, 11000, 15000];
+    let l2 = [15000usize, 11000, 7000, 3000];
+    let (info_f1, kc_f1) = analyze_fitq_size_classes(&[&dense, &l1, &l2], 4, 0).unwrap();
+    assert_eq!(info_f1.slot_strides, vec![4096, 8192, 12288, 16384]);
+    assert_eq!(info_f1.total_experts, vec![2, 2, 2, 2]);
+    assert_eq!(info_f1.max_layer_experts, vec![1, 1, 1, 1]);
+    assert_eq!(kc_f1.len(), 12);
+    assert_eq!(&kc_f1[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&kc_f1[4..8], &[0, 1, 2, 3]);
+    assert_eq!(&kc_f1[8..12], &[3, 2, 1, 0]);
+    let t2_f1 = compute_multi_pool_t2_strides(&info_f1, &kc_f1, &[&dense, &l1, &l2], 4);
+    assert_eq!(t2_f1, vec![4096, 8192, 12288, 16384]);
 }

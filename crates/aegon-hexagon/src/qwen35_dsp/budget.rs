@@ -152,10 +152,12 @@ fn qwen35_static_weight_breakdown(
             total_slab_bytes = total_slab_bytes.saturating_add(align_up(cursor, 4096));
             mstart = mend;
         }
-        if moe_expert_names.iter().all(|en| en.is_aegon()) {
-            moe_max_expert_bytes = moe_max_expert_bytes
-                .max(weights.max_expert_bytes())
-                .max(weights.max_expert_padded_bytes());
+        let all_fitq = !moe_expert_names.is_empty() && moe_expert_names.iter().all(|en| en.is_fitq);
+        if moe_expert_names.iter().all(|en| en.is_aegon() || en.is_fitq) {
+            moe_max_expert_bytes = moe_max_expert_bytes.max(weights.max_expert_bytes());
+            if !all_fitq {
+                moe_max_expert_bytes = moe_max_expert_bytes.max(weights.max_expert_padded_bytes());
+            }
         }
     }
 
@@ -186,14 +188,7 @@ fn qwen35_static_weight_breakdown(
 
     let (total_model_experts, slot_stride, min_cache_bytes, max_model_bytes) = if has_moe {
         let moe = cfg.moe.as_ref().unwrap();
-        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
-        let total_exps = n_moe_layers.saturating_mul(moe.num_experts);
-        let stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
-        let floor_slots = (moe.top_k * 2).max(32).min(total_exps.max(1));
-        let floor_b = (floor_slots as u64).saturating_mul(stride);
-        let max_b = (total_exps as u64).saturating_mul(stride);
-        let min_b = MOE_MIN_EXPERT_CACHE_BYTES.max(floor_b).min(max_b);
-        (total_exps, stride, min_b, max_b)
+        qwen35_moe_min_cache_bytes(cfg, moe, moe_max_expert_bytes)
     } else {
         (0, 0, 0, 0)
     };
@@ -212,10 +207,43 @@ fn qwen35_static_weight_breakdown(
     })
 }
 
-pub fn max_hexagon_ctx(
+pub(crate) fn qwen35_moe_min_cache_bytes(
+    cfg: &Qwen35Config,
+    moe: &MoeFfnConfig,
+    max_expert_bytes: usize,
+) -> (usize, u64, u64, u64) {
+    let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
+    let total_exps = n_moe_layers.saturating_mul(moe.num_experts);
+    let stride = align_up((max_expert_bytes + 128) as u64, 4096);
+    let floor_slots = (moe.top_k * 2).max(32).min(total_exps.max(1));
+    let floor_b = (floor_slots as u64).saturating_mul(stride);
+    let max_b = (total_exps as u64).saturating_mul(stride);
+    let min_b = MOE_MIN_EXPERT_CACHE_BYTES.max(floor_b).min(max_b);
+    (total_exps, stride, min_b, max_b)
+}
+
+pub(crate) fn qwen35_moe_should_use_dsp_lm_head(
+    static_without_lm: u64,
+    lm_head_bytes: u64,
+    min_cache_bytes: u64,
+    va_reserve: u64,
+    window_bytes: u64,
+) -> bool {
+    if lm_head_bytes == 0 {
+        return false;
+    }
+    static_without_lm
+        .saturating_add(lm_head_bytes)
+        .saturating_add(min_cache_bytes)
+        .saturating_add(va_reserve)
+        <= window_bytes
+}
+
+pub fn max_hexagon_ctx_for_arch(
     weights: &WeightSource,
     fmt: KvFormat,
     drafter_reserve_bytes: u64,
+    dsp_arch: Option<u32>,
 ) -> Result<usize, String> {
     let cfg = weights.load_qwen35_runtime_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
@@ -236,15 +264,14 @@ pub fn max_hexagon_ctx(
     } else {
         0
     };
-    let include_lm = wb.has_moe;
     let fixed_bytes = wb
         .total_slab_bytes
-        .saturating_add(if include_lm { wb.lm_head_size as u64 } else { 0 })
         .saturating_add(wb.meta_size as u64)
         .saturating_add(step_link_bytes)
         .saturating_add(wb.min_cache_bytes)
         .saturating_add(va_reserve)
         .saturating_add(drafter_reserve_bytes);
+    let window_bytes = hexagon_window_bytes_for_arch(wb.has_moe, dsp_arch);
     let ceiling = max_ctx_ceiling(weights, fmt);
     Ok(binary_search_max_ctx(ceiling, |ctx| {
         let st = Qwen35HexStateLayout::from_config_with_format(&cfg, ctx, fmt);
@@ -252,21 +279,30 @@ pub fn max_hexagon_ctx(
         fixed_bytes
             .saturating_add(st.total_bytes as u64)
             .saturating_add(snap_bytes)
-            <= hexagon_window_bytes(wb.has_moe)
+            <= window_bytes
     }))
 }
 
-pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
+pub fn max_hexagon_ctx(
+    weights: &WeightSource,
+    fmt: KvFormat,
+    drafter_reserve_bytes: u64,
+) -> Result<usize, String> {
+    max_hexagon_ctx_for_arch(weights, fmt, drafter_reserve_bytes, None)
+}
+
+pub fn dsp_lm_head_max_ctx_for_arch(
+    weights: &WeightSource,
+    fmt: KvFormat,
+    dsp_arch: Option<u32>,
+) -> Result<usize, String> {
     let cfg = weights.load_qwen35_runtime_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
     validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
     let wb = qwen35_static_weight_breakdown(weights, &cfg)?;
-    let max_fit = max_hexagon_ctx(weights, fmt, 0)?;
+    let max_fit = max_hexagon_ctx_for_arch(weights, fmt, 0, dsp_arch)?;
     if max_fit == 0 || wb.lm_head_size == 0 {
         return Ok(0);
-    }
-    if wb.has_moe {
-        return Ok(max_fit);
     }
     let max_b = max_verify_batch_for_config(&cfg);
     let va_reserve = compute_dsp_dynamic_va_reserve_generic(
@@ -278,6 +314,28 @@ pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usiz
         hex_speculative_enabled(),
         dsp_va_reserve_env_override_mb(),
     );
+    let window_bytes = hexagon_window_bytes_for_arch(wb.has_moe, dsp_arch);
+    if wb.has_moe {
+        return Ok(binary_search_max_ctx(max_fit, |ctx| {
+            let st = Qwen35HexStateLayout::from_config_with_format(&cfg, ctx, fmt);
+            let (_, _, snap_bytes) = qwen35_snap_budget_bytes_with_format(&cfg, ctx, fmt);
+            let base = qwen35_static_mapped_bytes(
+                wb.total_slab_bytes,
+                0,
+                wb.meta_size,
+                st.total_bytes,
+                snap_bytes,
+                true,
+            );
+            qwen35_moe_should_use_dsp_lm_head(
+                base,
+                wb.lm_head_size as u64,
+                wb.min_cache_bytes,
+                va_reserve,
+                window_bytes,
+            )
+        }));
+    }
     let legacy_st = Qwen35HexStateLayout::from_config_with_format(
         &cfg,
         crate::HEXAGON_LEGACY_DEFAULT_CTX,
@@ -301,14 +359,19 @@ pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usiz
             snap_bytes,
             false,
         );
-        crate::should_try_dsp_lm_head(
+        crate::should_try_dsp_lm_head_with_window(
             mandatory,
             wb.lm_head_size as u64,
             va_reserve,
             state_kv,
             legacy_state_kv,
+            window_bytes,
         )
     }))
+}
+
+pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
+    dsp_lm_head_max_ctx_for_arch(weights, fmt, None)
 }
 
 pub fn estimate_qwen35_moe_expert_slots(
@@ -346,10 +409,11 @@ pub fn estimate_qwen35_moe_expert_slots(
     Ok(Some((slots, wb.total_model_experts, wb.slot_stride as usize)))
 }
 
-pub fn planned_qwen35_hexagon_budget_report_with_format(
+pub fn planned_qwen35_hexagon_budget_report_for_arch(
     weights: &WeightSource,
     max_ctx: usize,
     fmt: KvFormat,
+    dsp_arch: Option<u32>,
 ) -> Result<Qwen35HexagonBudgetReport, String> {
     let cfg = weights.load_qwen35_runtime_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
@@ -360,6 +424,7 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
     let (max_b, _, snap_total_bytes) = qwen35_snap_budget_bytes_with_format(&cfg, max_ctx, fmt);
     let state_total_bytes = state_layout.total_bytes;
 
+    let window_bytes = hexagon_window_bytes_for_arch(wb.has_moe, dsp_arch);
     let va_reserve = compute_dsp_dynamic_va_reserve_generic(
         cfg.vocab_size,
         cfg.hidden_size,
@@ -369,17 +434,27 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
         hex_speculative_enabled(),
         dsp_va_reserve_env_override_mb(),
     );
+    let base = qwen35_static_mapped_bytes(
+        wb.total_slab_bytes,
+        0,
+        wb.meta_size,
+        state_total_bytes,
+        snap_total_bytes,
+        wb.has_moe,
+    );
     let lm_head_effective = if wb.has_moe {
-        wb.lm_head_size
+        if qwen35_moe_should_use_dsp_lm_head(
+            base,
+            wb.lm_head_size as u64,
+            wb.min_cache_bytes,
+            va_reserve,
+            window_bytes,
+        ) {
+            wb.lm_head_size
+        } else {
+            0
+        }
     } else {
-        let base = qwen35_static_mapped_bytes(
-            wb.total_slab_bytes,
-            0,
-            wb.meta_size,
-            state_total_bytes,
-            snap_total_bytes,
-            false,
-        );
         let legacy_st = Qwen35HexStateLayout::from_config_with_format(
             &cfg,
             crate::HEXAGON_LEGACY_DEFAULT_CTX,
@@ -392,12 +467,13 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
         );
         let state_kv = (state_total_bytes as u64).saturating_add(snap_total_bytes);
         let legacy_state_kv = (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
-        if crate::should_try_dsp_lm_head(
+        if crate::should_try_dsp_lm_head_with_window(
             base,
             wb.lm_head_size as u64,
             va_reserve,
             state_kv,
             legacy_state_kv,
+            window_bytes,
         ) {
             wb.lm_head_size
         } else {
@@ -417,7 +493,7 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
     if wb.has_moe {
         let moe = cfg.moe.as_ref().unwrap();
         let env = Qwen35BudgetEnv::from_live(None);
-        let plan = plan_qwen35_moe_cache_with(
+        let plan = plan_qwen35_moe_cache_with_window(
             &cfg,
             moe,
             &wb.moe_expert_names,
@@ -425,11 +501,20 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
             static_mapped,
             static_mapped,
             env,
+            window_bytes,
         );
         Ok(budget_report_from_plan(static_mapped, Some(&plan)))
     } else {
         Ok(budget_report_from_plan(static_mapped, None))
     }
+}
+
+pub fn planned_qwen35_hexagon_budget_report_with_format(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<Qwen35HexagonBudgetReport, String> {
+    planned_qwen35_hexagon_budget_report_for_arch(weights, max_ctx, fmt, None)
 }
 
 pub fn planned_qwen35_hexagon_budget_report(
@@ -440,13 +525,22 @@ pub fn planned_qwen35_hexagon_budget_report(
     planned_qwen35_hexagon_budget_report_with_format(weights, max_ctx, fmt)
 }
 
+pub fn planned_qwen35_hexagon_bytes_for_arch(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+    dsp_arch: Option<u32>,
+) -> Result<u64, String> {
+    planned_qwen35_hexagon_budget_report_for_arch(weights, max_ctx, fmt, dsp_arch)
+        .map(|r| r.total_planned_bytes)
+}
+
 pub fn planned_qwen35_hexagon_bytes_with_format(
     weights: &WeightSource,
     max_ctx: usize,
     fmt: KvFormat,
 ) -> Result<u64, String> {
-    planned_qwen35_hexagon_budget_report_with_format(weights, max_ctx, fmt)
-        .map(|r| r.total_planned_bytes)
+    planned_qwen35_hexagon_bytes_for_arch(weights, max_ctx, fmt, None)
 }
 
 pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {

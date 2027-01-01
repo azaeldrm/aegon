@@ -583,13 +583,23 @@ fn parse_blk_fitq_name(name: &str) -> Option<usize> {
     layer_str.parse::<usize>().ok()
 }
 
+struct MoeCfgCheck {
+    num_experts: usize,
+    hidden_size: usize,
+    expert_inter: usize,
+    first_moe_layer: usize,
+    num_hidden_layers: usize,
+}
+
 fn build_fitq_expert_index(
-    moe_expert_dims: Option<(usize, usize)>,
-    moe_num_experts: Option<usize>,
+    cfg_check: Option<&MoeCfgCheck>,
+    non_moe_model: bool,
     data: &[u8],
     tensors: &[TensorEntry],
     legacy_experts: &std::collections::HashMap<usize, LayerExpertTable>,
 ) -> Result<(std::collections::HashMap<usize, LayerFitqTable>, usize, usize), String> {
+    let moe_expert_dims = cfg_check.map(|c| (c.hidden_size, c.expert_inter));
+    let moe_num_experts = cfg_check.map(|c| c.num_experts);
     let file_len = data.len() as u64;
     let mut out = std::collections::HashMap::new();
     let mut max_bytes = 0usize;
@@ -598,6 +608,19 @@ fn build_fitq_expert_index(
         let Some(layer) = parse_blk_fitq_name(&entry.name) else {
             continue;
         };
+        if non_moe_model {
+            return Err(format!(
+                "non-MoE archive cannot contain blk.{layer}.exps_fitq"
+            ));
+        }
+        if let Some(cc) = cfg_check
+            && (layer < cc.first_moe_layer || layer >= cc.num_hidden_layers)
+        {
+            return Err(format!(
+                "layer {layer} has blk.{layer}.exps_fitq outside MoE layer range {}..{}",
+                cc.first_moe_layer, cc.num_hidden_layers
+            ));
+        }
         if legacy_experts.contains_key(&layer) {
             return Err(format!(
                 "layer {layer} has both legacy blk.{layer}.exps_* and blk.{layer}.exps_fitq"
@@ -849,20 +872,14 @@ fn build_moe_expert_index(
     tensors: &[TensorEntry],
 ) -> Result<
     (
-        Option<(usize, usize)>,
+        Option<MoeCfgCheck>,
+        bool,
         std::collections::HashMap<usize, LayerExpertTable>,
         usize,
         usize,
     ),
     String,
 > {
-    struct MoeCfgCheck {
-        num_experts: usize,
-        hidden_size: usize,
-        expert_inter: usize,
-        first_moe_layer: usize,
-        num_hidden_layers: usize,
-    }
     let mut dense_gqa_without_moe = false;
     let cfg_check: Option<MoeCfgCheck> = if header.config_len > 2
         && (header.config_offset as usize).saturating_add(header.config_len as usize) <= data.len()
@@ -900,7 +917,6 @@ fn build_moe_expert_index(
     } else {
         None
     };
-    let moe_expert_dims = cfg_check.as_ref().map(|c| (c.hidden_size, c.expert_inter));
 
     #[derive(Default)]
     struct RawLayer {
@@ -923,7 +939,13 @@ fn build_moe_expert_index(
         }
     }
     if raw_layers.is_empty() {
-        return Ok((moe_expert_dims, std::collections::HashMap::new(), 0, 0));
+        return Ok((
+            cfg_check,
+            dense_gqa_without_moe,
+            std::collections::HashMap::new(),
+            0,
+            0,
+        ));
     }
     if dense_gqa_without_moe {
         return Err("GqaDense archive without cfg.moe cannot contain blk.L.exps_* tensors".into());
@@ -1169,7 +1191,8 @@ fn build_moe_expert_index(
     }
 
     Ok((
-        moe_expert_dims,
+        cfg_check,
+        dense_gqa_without_moe,
         result,
         max_expert_bytes,
         max_expert_padded_bytes,
@@ -1207,23 +1230,18 @@ impl AegonFile {
             tensor_map.insert(entry.name.clone(), i);
             tensors.push(entry);
         }
-        let (moe_expert_dims, moe_experts, max_expert_bytes, max_expert_padded_bytes) =
+        let (moe_cfg_check, dense_gqa_without_moe, moe_experts, max_expert_bytes, max_expert_padded_bytes) =
             build_moe_expert_index(&header, data, &tensors)?;
-        let moe_num_experts = if header.arch_id == ArchId::QwenMoE && header.config_len > 2 {
-            let s = header.config_offset as usize;
-            let e = s + header.config_len as usize;
-            if e <= data.len() {
-                crate::config::Qwen4MoeConfig::from_json_bytes(&data[s..e])
-                    .ok()
-                    .map(|c| c.num_experts)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (fitq_experts, max_fitq_bytes, max_fitq_padded) =
-            build_fitq_expert_index(moe_expert_dims, moe_num_experts, data, &tensors, &moe_experts)?;
+        let moe_expert_dims = moe_cfg_check.as_ref().map(|c| (c.hidden_size, c.expert_inter));
+        let non_moe_model = dense_gqa_without_moe
+            || !matches!(header.arch_id, ArchId::QwenMoE | ArchId::GqaDense);
+        let (fitq_experts, max_fitq_bytes, max_fitq_padded) = build_fitq_expert_index(
+            moe_cfg_check.as_ref(),
+            non_moe_model,
+            data,
+            &tensors,
+            &moe_experts,
+        )?;
         Ok(Self {
             mmap,
             header,
@@ -1789,5 +1807,140 @@ mod tests {
             }
             assert!(encode_expert_map_entry(dt, EXPS_MAP_MAX_LOCAL_IDX + 1).is_err());
         }
+    }
+
+    fn build_test_fitq_layer_blob(hs: usize, inter: usize, n_experts: usize) -> Vec<u8> {
+        let gu_bytes = vec![128u8; 2 * inter * hs];
+        let dn_bytes = vec![128u8; hs * inter];
+        let gu_srow = vec![0.25f32; 2 * inter];
+        let dn_srow = vec![0.25f32; hs];
+        let gu_in = crate::fitq::FitqMatrixPackInput {
+            code_id: crate::fitq::FITQ_PLAIN8_CODE_ID,
+            rot_in: 1,
+            rot_out: 1,
+            unit: 1.0,
+            streams_or_u8: &gu_bytes,
+            s_row: &gu_srow,
+            out_signs_words: None,
+            in_signs_words: None,
+        };
+        let dn_in = crate::fitq::FitqMatrixPackInput {
+            code_id: crate::fitq::FITQ_PLAIN8_CODE_ID,
+            rot_in: 1,
+            rot_out: 1,
+            unit: 1.0,
+            streams_or_u8: &dn_bytes,
+            s_row: &dn_srow,
+            out_signs_words: None,
+            in_signs_words: None,
+        };
+        let (rec, _) = crate::fitq::pack_fitq_expert_record_from_parts(hs, inter, &gu_in, &dn_in).unwrap();
+        let padded_len = align_up(rec.len() as u64, EXPERT_ALIGN) as usize;
+        let dir_bytes = align_up(
+            (FITQ_LAYER_DIR_HEADER_BYTES + n_experts * FITQ_LAYER_DIR_ENTRY_BYTES) as u64,
+            EXPERT_ALIGN,
+        ) as usize;
+        let mut entries = Vec::with_capacity(n_experts);
+        let mut cur = dir_bytes as u64;
+        for _ in 0..n_experts {
+            entries.push((cur, rec.len() as u32, padded_len as u32));
+            cur += padded_len as u64;
+        }
+        let mut blob = encode_fitq_layer_dir(&entries);
+        blob.reserve(n_experts * padded_len);
+        for _ in 0..n_experts {
+            blob.extend_from_slice(&rec);
+            blob.resize(blob.len() + (padded_len - rec.len()), 0);
+        }
+        blob
+    }
+
+    fn test_gqa_fitq_cfg(num_layers: usize, moe: Option<(usize, usize)>) -> crate::config::Qwen35Config {
+        crate::config::Qwen35Config {
+            vocab_size: 8,
+            hidden_size: 32,
+            intermediate_size: 16,
+            num_hidden_layers: num_layers,
+            full_attention_interval: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 16,
+            rotary_dim: 16,
+            mrope_sections: crate::config::Qwen35Config::default_mrope_sections(16),
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: crate::config::Qwen35Config::default_attention_scale(16),
+            moe: moe.map(|(first_moe_layer, num_experts)| crate::config::MoeFfnConfig {
+                num_experts,
+                top_k: 1,
+                expert_intermediate: 16,
+                shared_intermediate: 16,
+                first_moe_layer,
+                routed_scaling: 1.0,
+                norm_eps: 1e-6,
+            }),
+            conv_mix: None,
+        }
+    }
+
+    #[test]
+    fn open_validates_fitq_layer_range_arch_and_expert_count() {
+        let pid = std::process::id();
+        let write_and_open = |tag: &str, arch: ArchId, cfg_json: &[u8], layer: usize, n_exp: usize| -> Result<AegonFile, String> {
+            let p = std::env::temp_dir().join(format!("aegon_fitq_val_{tag}_{pid}.aegon"));
+            let blob = build_test_fitq_layer_blob(32, 16, n_exp);
+            let mut wr = AegonWriter::create(&p, arch, cfg_json, b"").unwrap();
+            wr.add_tensor_with_flags(
+                &format!("blk.{layer}.exps_fitq"),
+                DType::Fitq,
+                &[blob.len() as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &blob,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+            let res = AegonFile::open(&p);
+            let _ = std::fs::remove_file(&p);
+            res
+        };
+
+        let moe_cfg = test_gqa_fitq_cfg(2, Some((1, 2))).to_json_bytes();
+        let ok = write_and_open("ok", ArchId::GqaDense, &moe_cfg, 1, 2);
+        assert!(ok.is_ok(), "expected valid MoE layer 1 to open, got: {:?}", ok.err());
+
+        let err_dense_l0 = write_and_open("dense_l0", ArchId::GqaDense, &moe_cfg, 0, 2)
+            .err()
+            .expect("blk.0.exps_fitq on first_moe_layer=1 must be rejected");
+        assert!(err_dense_l0.contains("outside MoE layer range"), "unexpected: {err_dense_l0}");
+
+        let err_oob = write_and_open("oob", ArchId::GqaDense, &moe_cfg, 2, 2)
+            .err()
+            .expect("blk.2.exps_fitq on num_hidden_layers=2 must be rejected");
+        assert!(err_oob.contains("outside MoE layer range"), "unexpected: {err_oob}");
+
+        let err_cnt = write_and_open("bad_cnt", ArchId::GqaDense, &moe_cfg, 1, 3)
+            .err()
+            .expect("mismatched num_experts must be rejected");
+        assert!(err_cnt.contains("num_experts 3 != config 2"), "unexpected: {err_cnt}");
+
+        let dense_cfg = test_gqa_fitq_cfg(2, None).to_json_bytes();
+        let err_non_moe = write_and_open("non_moe_gqa", ArchId::GqaDense, &dense_cfg, 0, 2)
+            .err()
+            .expect("non-MoE GqaDense with exps_fitq must be rejected");
+        assert!(err_non_moe.contains("non-MoE"), "unexpected: {err_non_moe}");
+
+        let err_qwen_dense = write_and_open("qwen_dense", ArchId::QwenDense, b"{}", 0, 2)
+            .err()
+            .expect("QwenDense with exps_fitq must be rejected");
+        assert!(err_qwen_dense.contains("non-MoE"), "unexpected: {err_qwen_dense}");
     }
 }

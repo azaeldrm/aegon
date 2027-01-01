@@ -577,7 +577,9 @@ impl Qwen35HexagonModel {
         if max_ctx == 0 {
             return Err("qwen35 hexagon: max_ctx must be > 0".into());
         }
-        let max_fit = max_hexagon_ctx(&weights, kv_format, 0)?;
+        let preloaded_rpc = FastRpc::load(Some(dsp_dir)).ok().map(Arc::new);
+        let dsp_arch = preloaded_rpc.as_ref().and_then(|r| r.dsp_arch());
+        let max_fit = max_hexagon_ctx_for_arch(&weights, kv_format, 0, dsp_arch)?;
         if max_ctx > max_fit {
             let mode = match kv_format {
                 KvFormat::Q8G32 => "q8",
@@ -587,7 +589,8 @@ impl Qwen35HexagonModel {
                 "qwen35 hexagon: requested max_ctx {max_ctx} exceeds 32-bit DSP VA / {mode} kernel limit (largest that fits: {max_fit})"
             ));
         }
-        let planned = planned_qwen35_hexagon_bytes_with_format(&weights, max_ctx, kv_format)?;
+        let planned =
+            planned_qwen35_hexagon_bytes_for_arch(&weights, max_ctx, kv_format, dsp_arch)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
         let lm_head_name = if cfg.tie_word_embeddings {
@@ -1139,14 +1142,17 @@ impl Qwen35HexagonModel {
                 });
                 mstart = mend;
             }
-            if moe_expert_names.iter().all(|en| en.is_aegon()) {
-                moe_max_expert_bytes = moe_max_expert_bytes
-                    .max(weights.max_expert_bytes())
-                    .max(weights.max_expert_padded_bytes());
+            let all_fitq =
+                !moe_expert_names.is_empty() && moe_expert_names.iter().all(|en| en.is_fitq);
+            if moe_expert_names.iter().all(|en| en.is_aegon() || en.is_fitq) {
+                moe_max_expert_bytes = moe_max_expert_bytes.max(weights.max_expert_bytes());
+                if !all_fitq {
+                    moe_max_expert_bytes =
+                        moe_max_expert_bytes.max(weights.max_expert_padded_bytes());
+                }
             }
-            let min_slots = (moe.top_k * 2).max(32) as u64;
-            let slot_stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
-            moe_min_cache_bytes = min_slots.saturating_mul(slot_stride);
+            let (_, _, min_b, _) = qwen35_moe_min_cache_bytes(&cfg, moe, moe_max_expert_bytes);
+            moe_min_cache_bytes = min_b;
         }
 
         let va_reserve = compute_dsp_dynamic_va_reserve_generic(
@@ -1158,15 +1164,19 @@ impl Qwen35HexagonModel {
             hex_speculative_enabled(),
             dsp_va_reserve_env_override_mb(),
         );
+        let window_bytes = hexagon_window_bytes_for_arch(has_moe, dsp_arch);
         check_qwen35_hexagon_memory_budget_with_reserve(
             total_slab_bytes.saturating_add(moe_min_cache_bytes),
             state_total_bytes as u64,
             snap_total_bytes,
             va_reserve,
-            hexagon_window_bytes(has_moe),
+            window_bytes,
         )?;
 
-        let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        let rpc = match preloaded_rpc {
+            Some(r) => r,
+            None => Arc::new(FastRpc::load(Some(dsp_dir))?),
+        };
         let window_bytes = hexagon_window_bytes_for_arch(has_moe, rpc.dsp_arch());
         check_qwen35_hexagon_memory_budget_with_reserve(
             total_slab_bytes.saturating_add(moe_min_cache_bytes),
@@ -1504,7 +1514,25 @@ impl Qwen35HexagonModel {
             if let Ok(sz) = sz_res {
                 let alloc_sz = align_up(sz as u64, 4096) as usize;
                 let try_dsp_lm = if has_moe {
-                    true
+                    let base = qwen35_static_mapped_bytes(
+                        total_slab_bytes,
+                        0,
+                        0,
+                        state_total_bytes,
+                        snap_total_bytes,
+                        true,
+                    );
+                    let floor_min_cache = moe
+                        .as_ref()
+                        .map(|m| qwen35_moe_min_cache_bytes(&cfg, &m.moe_cfg, m.max_expert_bytes).2)
+                        .unwrap_or(0);
+                    qwen35_moe_should_use_dsp_lm_head(
+                        base,
+                        alloc_sz as u64,
+                        floor_min_cache,
+                        va_reserve,
+                        window_bytes,
+                    )
                 } else {
                     let meta_size_est = if !slabs.is_empty() {
                         let descs_bytes = slabs.len() * std::mem::size_of::<Qwen35SlabDesc>();

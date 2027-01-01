@@ -1037,16 +1037,165 @@ impl Qwen35VulkanSession {
                         prof,
                     )?;
                 }
-                VkFfnSpec::AegonMoeBounded {
+                VkFfnSpec::FitqMoeResident {
                     router_slab_idx,
                     router_vec4,
                     bias_f32,
-                    had_log2,
+                    res: res_layer,
                     shared,
                 } => {
                     let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
                     let moe_meta = self.moe_meta_buf.as_ref().expect("MoE layer requires moe_meta_buf");
-                    let pipes = m.moe_slot_pipes.as_ref().expect("AegonMoeBounded requires moe_slot_pipes");
+                    let ids_io = self.fitq_ids_io.as_ref().expect("FitqMoeResident requires fitq_ids_io");
+                    let router_slab = &m.slabs[*router_slab_idx];
+                    let num_exp_u = moe_cfg.num_experts as u32;
+                    let top_k = moe_cfg.top_k;
+                    let top_k_u = top_k as u32;
+                    let exp_inter_u = moe_cfg.expert_intermediate as u32;
+
+                    if let Some(sh) = shared {
+                        let sh_in = if sh.gate.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, sh.gate.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_norm
+                        };
+                        dispatch_dense_glu_verify(
+                            vk,
+                            &m.slabs[sh.gu_slab_idx],
+                            &sh.gate,
+                            &sh.up,
+                            &self.act_buf,
+                            self.off_norm,
+                            sh_in,
+                            self.off_rot,
+                            self.off_mlp_act,
+                            self.off_mlp_up,
+                            b_u,
+                        )?;
+                    }
+                    vk.dispatch(
+                        &vk.p_f32_gemv,
+                        &[router_slab, &self.act_buf, &self.act_buf],
+                        &F32GemvPush {
+                            rows: num_exp_u,
+                            cols: hs_u,
+                            w_vec4_off: *router_vec4,
+                            x_vec4_off: self.off_norm / 4,
+                            y_f32_off: self.off_router_logits,
+                        },
+                        num_exp_u, b_u, 1,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("moe_route"); }
+
+                    vk.dispatch(
+                        &vk.p_moe_topk,
+                        &[&self.act_buf, router_slab, moe_meta, moe_meta],
+                        &MoeTopkPush {
+                            num_experts: num_exp_u,
+                            top_k: top_k_u,
+                            logits_off: self.off_router_logits,
+                            bias_off: *bias_f32,
+                            ids_off: self.moe_ids_u32,
+                            weights_off: self.moe_w_f32,
+                            routed_scaling: moe_cfg.routed_scaling,
+                            norm_eps: moe_cfg.norm_eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    if let Some(sh) = shared {
+                        let sh_down_x = if sh.down.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * sh.down.cols, sh.down.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_mlp_act
+                        };
+                        dispatch_dense_proj_verify(
+                            vk,
+                            &m.slabs[sh.down_slab_idx],
+                            &sh.down,
+                            &self.act_buf,
+                            self.off_mlp_act,
+                            sh_down_x,
+                            self.off_rot,
+                            self.off_o,
+                            b_u,
+                            false,
+                        )?;
+                    }
+                    vk.barrier_transfer();
+                    let n_ids = b * top_k;
+                    vk.cmd_copy(moe_meta, self.moe_ids_u32 as usize * 4, ids_io, 0, n_ids * 4);
+                    vk.submit_and_wait()?;
+                    let mut route_ids = vec![0u32; n_ids];
+                    // SAFETY: submit_and_wait completed GPU write to host-visible ids_io of n_ids u32s.
+                    unsafe {
+                        ptr::copy_nonoverlapping(ids_io.mapped as *const u32, route_ids.as_mut_ptr(), n_ids);
+                    }
+                    let mut entries = Vec::with_capacity(n_ids);
+                    for (slot_idx, &eid_u32) in route_ids.iter().enumerate() {
+                        let ent = &res_layer.experts[eid_u32 as usize];
+                        entries.push((slot_idx as u32, ent.moe_slab_idx, ent.byte_off, ent.header));
+                    }
+                    vk.begin_batch()?;
+                    dispatch_fitq_decode_entries(
+                        vk,
+                        &m.moe_slabs,
+                        &self.act_buf,
+                        &entries,
+                        res_layer.shared_gu_in,
+                        hs_u,
+                        exp_inter_u,
+                        top_k_u,
+                        b_u,
+                        self.off_norm,
+                        self.off_rot,
+                        self.off_fitq_in_rot,
+                        self.off_fitq_gu,
+                        self.off_moe_mid,
+                        self.off_moe_out,
+                        self.fitq_chunk_cap,
+                    )?;
+                    dispatch_fitq_weighted_reduce(
+                        vk,
+                        &self.act_buf,
+                        moe_meta,
+                        hs_u,
+                        top_k_u,
+                        b_u,
+                        self.moe_w_f32,
+                        self.off_fitq_w,
+                        self.off_moe_out,
+                        shared.is_some(),
+                        self.off_o,
+                    )?;
+                    accum_macs = 0;
+                    if prof { vk.prof_mark("moe_fitq"); }
+                }
+                VkFfnSpec::AegonMoeBounded {
+                    router_slab_idx,
+                    router_vec4,
+                    bias_f32,
+                    had_log2: _,
+                    shared,
+                } | VkFfnSpec::FitqMoeBounded {
+                    router_slab_idx,
+                    router_vec4,
+                    bias_f32,
+                    shared_gu_in: _,
+                    shared,
+                } => {
+                    let (had_log2, fitq_shared_gu_in) = match &layer.ffn {
+                        VkFfnSpec::AegonMoeBounded { had_log2, .. } => (*had_log2, false),
+                        VkFfnSpec::FitqMoeBounded { shared_gu_in, .. } => (0u32, *shared_gu_in),
+                        _ => unreachable!(),
+                    };
+                    let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                    let moe_meta = self.moe_meta_buf.as_ref().expect("MoE layer requires moe_meta_buf");
+                    let pipes = m.moe_slot_pipes.as_ref();
                     let bdata = m.bounded_moe.as_ref().expect("AegonMoeBounded requires bounded_moe");
                     let bs = self.bounded_moe.as_mut().expect("AegonMoeBounded session state");
                     let router_slab = &m.slabs[*router_slab_idx];
@@ -1055,6 +1204,7 @@ impl Qwen35VulkanSession {
                     let top_k_u = top_k as u32;
                     let exp_inter_u = moe_cfg.expert_intermediate as u32;
                     let en = &bdata.expert_names[l_idx];
+                    let is_fitq = en.is_fitq();
                     let t_rec0 = if bs.profile { Some(std::time::Instant::now()) } else { None };
 
                     if let Some(sh) = shared {
@@ -1131,8 +1281,8 @@ impl Qwen35VulkanSession {
                     }
                     vk.barrier();
 
-                    let routed_in = if *had_log2 > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, *had_log2)?;
+                    let routed_in = if !is_fitq && had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, had_log2)?;
                         vk.barrier();
                         self.off_rot
                     } else {
@@ -1245,58 +1395,89 @@ impl Qwen35VulkanSession {
 
                         if do_overlap {
                             let t_rec_a = if bs.profile { Some(std::time::Instant::now()) } else { None };
-                            let mut raw_hits: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
-                            for k in 0..top_k {
-                                if ((hit_mask >> k) & 1) != 0 {
-                                    let eid = bs.route_ids_host[k] as usize;
-                                    let (sl, off) = bs.exp_locs[k];
-                                    raw_hits.push((k as u32, sl, off, en.dtype_of(eid)));
-                                }
-                            }
-                            let hit_buckets = pack_decode_buckets(&raw_hits, &mut bs.entries_host);
-                            let ent_bytes = bs.entries_host.len() * 4;
-                            unsafe {
-                                ptr::copy_nonoverlapping(
-                                    bs.entries_host.as_ptr() as *const u8,
-                                    bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
-                                    ent_bytes,
-                                );
-                            }
                             vk.begin_batch()?;
-                            let (ent_buf, ent_base_u32) = if vk.is_uma {
-                                (&bs.decode_io, bs.io_entries_u32)
+                            if is_fitq {
+                                let mut raw_hits = Vec::with_capacity(top_k);
+                                for k in 0..top_k {
+                                    if ((hit_mask >> k) & 1) != 0 {
+                                        let eid = bs.route_ids_host[k] as usize;
+                                        let (sl, off) = bs.exp_locs[k];
+                                        let hdr = m.weights.fitq_expert_header(l_idx, eid)?;
+                                        raw_hits.push((k as u32, sl, off, hdr));
+                                    }
+                                }
+                                dispatch_fitq_decode_entries(
+                                    vk,
+                                    &bs.expert_cache.slabs,
+                                    &self.act_buf,
+                                    &raw_hits,
+                                    fitq_shared_gu_in,
+                                    hs_u,
+                                    exp_inter_u,
+                                    top_k_u,
+                                    b_u,
+                                    self.off_norm,
+                                    self.off_rot,
+                                    self.off_fitq_in_rot,
+                                    self.off_fitq_gu,
+                                    self.off_moe_mid,
+                                    self.off_moe_out,
+                                    self.fitq_chunk_cap,
+                                )?;
                             } else {
-                                vk.cmd_copy(
-                                    &bs.decode_io,
-                                    bs.io_entries_u32 as usize * 4,
-                                    &bs.decode_dev_entries,
-                                    0,
-                                    ent_bytes,
-                                );
-                                vk.barrier_transfer();
-                                (&bs.decode_dev_entries, 0u32)
-                            };
-                            record_bounded_decode_buckets(
-                                vk,
-                                pipes,
-                                &m.moe_expert_layouts,
-                                &bs.expert_cache.slabs,
-                                &self.act_buf,
-                                moe_meta,
-                                ent_buf,
-                                ent_base_u32,
-                                &hit_buckets,
-                                *had_log2,
-                                hs_u,
-                                exp_inter_u,
-                                top_k_u,
-                                b_u,
-                                routed_in,
-                                self.off_moe_mid,
-                                self.off_moe_mid_rot,
-                                self.off_moe_out,
-                                self.moe_w_f32,
-                            )?;
+                                let pipes = pipes.expect("AegonMoeBounded requires moe_slot_pipes");
+                                let mut raw_hits: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
+                                for k in 0..top_k {
+                                    if ((hit_mask >> k) & 1) != 0 {
+                                        let eid = bs.route_ids_host[k] as usize;
+                                        let (sl, off) = bs.exp_locs[k];
+                                        raw_hits.push((k as u32, sl, off, en.dtype_of(eid)));
+                                    }
+                                }
+                                let hit_buckets = pack_decode_buckets(&raw_hits, &mut bs.entries_host);
+                                let ent_bytes = bs.entries_host.len() * 4;
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        bs.entries_host.as_ptr() as *const u8,
+                                        bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
+                                        ent_bytes,
+                                    );
+                                }
+                                let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                    (&bs.decode_io, bs.io_entries_u32)
+                                } else {
+                                    vk.cmd_copy(
+                                        &bs.decode_io,
+                                        bs.io_entries_u32 as usize * 4,
+                                        &bs.decode_dev_entries,
+                                        0,
+                                        ent_bytes,
+                                    );
+                                    vk.barrier_transfer();
+                                    (&bs.decode_dev_entries, 0u32)
+                                };
+                                record_bounded_decode_buckets(
+                                    vk,
+                                    pipes,
+                                    &m.moe_expert_layouts,
+                                    &bs.expert_cache.slabs,
+                                    &self.act_buf,
+                                    moe_meta,
+                                    ent_buf,
+                                    ent_base_u32,
+                                    &hit_buckets,
+                                    had_log2,
+                                    hs_u,
+                                    exp_inter_u,
+                                    top_k_u,
+                                    b_u,
+                                    routed_in,
+                                    self.off_moe_mid,
+                                    self.off_moe_mid_rot,
+                                    self.off_moe_out,
+                                    self.moe_w_f32,
+                                )?;
+                            }
                             if let Some(t) = t_rec_a {
                                 bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
                             }
@@ -1349,57 +1530,88 @@ impl Qwen35VulkanSession {
                                 }
                                 vk.barrier_transfer();
                             }
-                            let mut raw_misses: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
-                            for k in 0..top_k {
-                                if ((hit_mask >> k) & 1) == 0 {
-                                    let eid = bs.route_ids_host[k] as usize;
-                                    let (sl, off) = bs.exp_locs[k];
-                                    raw_misses.push((k as u32, sl, off, en.dtype_of(eid)));
+                            if is_fitq {
+                                let mut raw_misses = Vec::with_capacity(top_k);
+                                for k in 0..top_k {
+                                    if ((hit_mask >> k) & 1) == 0 {
+                                        let eid = bs.route_ids_host[k] as usize;
+                                        let (sl, off) = bs.exp_locs[k];
+                                        let hdr = m.weights.fitq_expert_header(l_idx, eid)?;
+                                        raw_misses.push((k as u32, sl, off, hdr));
+                                    }
                                 }
-                            }
-                            let miss_buckets = pack_decode_buckets(&raw_misses, &mut bs.entries_host);
-                            let ent_bytes = bs.entries_host.len() * 4;
-                            unsafe {
-                                ptr::copy_nonoverlapping(
-                                    bs.entries_host.as_ptr() as *const u8,
-                                    bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
-                                    ent_bytes,
-                                );
-                            }
-                            let (ent_buf, ent_base_u32) = if vk.is_uma {
-                                (&bs.decode_io, bs.io_entries_u32)
+                                dispatch_fitq_decode_entries(
+                                    vk,
+                                    &bs.expert_cache.slabs,
+                                    &self.act_buf,
+                                    &raw_misses,
+                                    fitq_shared_gu_in,
+                                    hs_u,
+                                    exp_inter_u,
+                                    top_k_u,
+                                    b_u,
+                                    self.off_norm,
+                                    self.off_rot,
+                                    self.off_fitq_in_rot,
+                                    self.off_fitq_gu,
+                                    self.off_moe_mid,
+                                    self.off_moe_out,
+                                    self.fitq_chunk_cap,
+                                )?;
                             } else {
-                                vk.cmd_copy(
-                                    &bs.decode_io,
-                                    bs.io_entries_u32 as usize * 4,
-                                    &bs.decode_dev_entries,
-                                    0,
-                                    ent_bytes,
-                                );
-                                vk.barrier_transfer();
-                                (&bs.decode_dev_entries, 0u32)
-                            };
-                            record_bounded_decode_buckets(
-                                vk,
-                                pipes,
-                                &m.moe_expert_layouts,
-                                &bs.expert_cache.slabs,
-                                &self.act_buf,
-                                moe_meta,
-                                ent_buf,
-                                ent_base_u32,
-                                &miss_buckets,
-                                *had_log2,
-                                hs_u,
-                                exp_inter_u,
-                                top_k_u,
-                                b_u,
-                                routed_in,
-                                self.off_moe_mid,
-                                self.off_moe_mid_rot,
-                                self.off_moe_out,
-                                self.moe_w_f32,
-                            )?;
+                                let pipes = pipes.expect("AegonMoeBounded requires moe_slot_pipes");
+                                let mut raw_misses: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
+                                for k in 0..top_k {
+                                    if ((hit_mask >> k) & 1) == 0 {
+                                        let eid = bs.route_ids_host[k] as usize;
+                                        let (sl, off) = bs.exp_locs[k];
+                                        raw_misses.push((k as u32, sl, off, en.dtype_of(eid)));
+                                    }
+                                }
+                                let miss_buckets = pack_decode_buckets(&raw_misses, &mut bs.entries_host);
+                                let ent_bytes = bs.entries_host.len() * 4;
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        bs.entries_host.as_ptr() as *const u8,
+                                        bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
+                                        ent_bytes,
+                                    );
+                                }
+                                let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                    (&bs.decode_io, bs.io_entries_u32)
+                                } else {
+                                    vk.cmd_copy(
+                                        &bs.decode_io,
+                                        bs.io_entries_u32 as usize * 4,
+                                        &bs.decode_dev_entries,
+                                        0,
+                                        ent_bytes,
+                                    );
+                                    vk.barrier_transfer();
+                                    (&bs.decode_dev_entries, 0u32)
+                                };
+                                record_bounded_decode_buckets(
+                                    vk,
+                                    pipes,
+                                    &m.moe_expert_layouts,
+                                    &bs.expert_cache.slabs,
+                                    &self.act_buf,
+                                    moe_meta,
+                                    ent_buf,
+                                    ent_base_u32,
+                                    &miss_buckets,
+                                    had_log2,
+                                    hs_u,
+                                    exp_inter_u,
+                                    top_k_u,
+                                    b_u,
+                                    routed_in,
+                                    self.off_moe_mid,
+                                    self.off_moe_mid_rot,
+                                    self.off_moe_out,
+                                    self.moe_w_f32,
+                                )?;
+                            }
                             if let Some(t) = t_rec_b {
                                 bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
                             }
@@ -1445,55 +1657,84 @@ impl Qwen35VulkanSession {
                                 }
                                 vk.barrier_transfer();
                             }
-                            let mut raw_all: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
-                            for k in 0..top_k {
-                                let eid = bs.route_ids_host[k] as usize;
-                                let (sl, off) = bs.exp_locs[k];
-                                raw_all.push((k as u32, sl, off, en.dtype_of(eid)));
-                            }
-                            let all_buckets = pack_decode_buckets(&raw_all, &mut bs.entries_host);
-                            let ent_bytes = bs.entries_host.len() * 4;
-                            unsafe {
-                                ptr::copy_nonoverlapping(
-                                    bs.entries_host.as_ptr() as *const u8,
-                                    bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
-                                    ent_bytes,
-                                );
-                            }
-                            let (ent_buf, ent_base_u32) = if vk.is_uma {
-                                (&bs.decode_io, bs.io_entries_u32)
+                            if is_fitq {
+                                let mut raw_all = Vec::with_capacity(top_k);
+                                for k in 0..top_k {
+                                    let eid = bs.route_ids_host[k] as usize;
+                                    let (sl, off) = bs.exp_locs[k];
+                                    let hdr = m.weights.fitq_expert_header(l_idx, eid)?;
+                                    raw_all.push((k as u32, sl, off, hdr));
+                                }
+                                dispatch_fitq_decode_entries(
+                                    vk,
+                                    &bs.expert_cache.slabs,
+                                    &self.act_buf,
+                                    &raw_all,
+                                    fitq_shared_gu_in,
+                                    hs_u,
+                                    exp_inter_u,
+                                    top_k_u,
+                                    b_u,
+                                    self.off_norm,
+                                    self.off_rot,
+                                    self.off_fitq_in_rot,
+                                    self.off_fitq_gu,
+                                    self.off_moe_mid,
+                                    self.off_moe_out,
+                                    self.fitq_chunk_cap,
+                                )?;
                             } else {
-                                vk.cmd_copy(
-                                    &bs.decode_io,
-                                    bs.io_entries_u32 as usize * 4,
-                                    &bs.decode_dev_entries,
-                                    0,
-                                    ent_bytes,
-                                );
-                                vk.barrier_transfer();
-                                (&bs.decode_dev_entries, 0u32)
-                            };
-                            record_bounded_decode_buckets(
-                                vk,
-                                pipes,
-                                &m.moe_expert_layouts,
-                                &bs.expert_cache.slabs,
-                                &self.act_buf,
-                                moe_meta,
-                                ent_buf,
-                                ent_base_u32,
-                                &all_buckets,
-                                *had_log2,
-                                hs_u,
-                                exp_inter_u,
-                                top_k_u,
-                                b_u,
-                                routed_in,
-                                self.off_moe_mid,
-                                self.off_moe_mid_rot,
-                                self.off_moe_out,
-                                self.moe_w_f32,
-                            )?;
+                                let pipes = pipes.expect("AegonMoeBounded requires moe_slot_pipes");
+                                let mut raw_all: Vec<(u32, usize, usize, ExpertDType)> = Vec::with_capacity(top_k);
+                                for k in 0..top_k {
+                                    let eid = bs.route_ids_host[k] as usize;
+                                    let (sl, off) = bs.exp_locs[k];
+                                    raw_all.push((k as u32, sl, off, en.dtype_of(eid)));
+                                }
+                                let all_buckets = pack_decode_buckets(&raw_all, &mut bs.entries_host);
+                                let ent_bytes = bs.entries_host.len() * 4;
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        bs.entries_host.as_ptr() as *const u8,
+                                        bs.decode_io.mapped.add(bs.io_entries_u32 as usize * 4),
+                                        ent_bytes,
+                                    );
+                                }
+                                let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                    (&bs.decode_io, bs.io_entries_u32)
+                                } else {
+                                    vk.cmd_copy(
+                                        &bs.decode_io,
+                                        bs.io_entries_u32 as usize * 4,
+                                        &bs.decode_dev_entries,
+                                        0,
+                                        ent_bytes,
+                                    );
+                                    vk.barrier_transfer();
+                                    (&bs.decode_dev_entries, 0u32)
+                                };
+                                record_bounded_decode_buckets(
+                                    vk,
+                                    pipes,
+                                    &m.moe_expert_layouts,
+                                    &bs.expert_cache.slabs,
+                                    &self.act_buf,
+                                    moe_meta,
+                                    ent_buf,
+                                    ent_base_u32,
+                                    &all_buckets,
+                                    had_log2,
+                                    hs_u,
+                                    exp_inter_u,
+                                    top_k_u,
+                                    b_u,
+                                    routed_in,
+                                    self.off_moe_mid,
+                                    self.off_moe_mid_rot,
+                                    self.off_moe_out,
+                                    self.moe_w_f32,
+                                )?;
+                            }
                             if let Some(t) = t_rec_s {
                                 bs.prof_rec_ns += t.elapsed().as_nanos() as u64;
                             }
@@ -1527,55 +1768,84 @@ impl Qwen35VulkanSession {
                                 bs,
                                 true,
                                 |vk, ec, decode_io, decode_dev_entries, ready, _is_last_chunk| {
-                                    let mut raw: Vec<(u32, usize, usize, ExpertDType)> = Vec::new();
-                                    for &(sl, off, eid, dt) in ready {
-                                        for &slot_idx in &eid_to_slots[eid] {
-                                            raw.push((slot_idx, sl, off, dt));
+                                    if is_fitq {
+                                        let mut raw = Vec::new();
+                                        for &(sl, off, eid, _) in ready {
+                                            let hdr = m.weights.fitq_expert_header(l_idx, eid)?;
+                                            for &slot_idx in &eid_to_slots[eid] {
+                                                raw.push((slot_idx, sl, off, hdr));
+                                            }
                                         }
-                                    }
-                                    let buckets = pack_decode_buckets(&raw, &mut wave_entries_host);
-                                    let ent_bytes = wave_entries_host.len() * 4;
-                                    unsafe {
-                                        ptr::copy_nonoverlapping(
-                                            wave_entries_host.as_ptr() as *const u8,
-                                            decode_io.mapped.add(io_entries_u32 as usize * 4),
-                                            ent_bytes,
-                                        );
-                                    }
-                                    let (ent_buf, ent_base_u32) = if vk.is_uma {
-                                        (decode_io, io_entries_u32)
+                                        dispatch_fitq_decode_entries(
+                                            vk,
+                                            &ec.slabs,
+                                            &self.act_buf,
+                                            &raw,
+                                            fitq_shared_gu_in,
+                                            hs_u,
+                                            exp_inter_u,
+                                            top_k_u,
+                                            b_u,
+                                            self.off_norm,
+                                            self.off_rot,
+                                            self.off_fitq_in_rot,
+                                            self.off_fitq_gu,
+                                            self.off_moe_mid,
+                                            self.off_moe_out,
+                                            self.fitq_chunk_cap,
+                                        )
                                     } else {
-                                        vk.cmd_copy(
-                                            decode_io,
-                                            io_entries_u32 as usize * 4,
-                                            decode_dev_entries,
-                                            0,
-                                            ent_bytes,
-                                        );
-                                        vk.barrier_transfer();
-                                        (decode_dev_entries, 0u32)
-                                    };
-                                    record_bounded_decode_buckets(
-                                        vk,
-                                        pipes,
-                                        &m.moe_expert_layouts,
-                                        &ec.slabs,
-                                        &self.act_buf,
-                                        moe_meta,
-                                        ent_buf,
-                                        ent_base_u32,
-                                        &buckets,
-                                        *had_log2,
-                                        hs_u,
-                                        exp_inter_u,
-                                        top_k_u,
-                                        b_u,
-                                        routed_in,
-                                        self.off_moe_mid,
-                                        self.off_moe_mid_rot,
-                                        self.off_moe_out,
-                                        self.moe_w_f32,
-                                    )
+                                        let pipes = pipes.expect("AegonMoeBounded requires moe_slot_pipes");
+                                        let mut raw: Vec<(u32, usize, usize, ExpertDType)> = Vec::new();
+                                        for &(sl, off, eid, dt) in ready {
+                                            for &slot_idx in &eid_to_slots[eid] {
+                                                raw.push((slot_idx, sl, off, dt));
+                                            }
+                                        }
+                                        let buckets = pack_decode_buckets(&raw, &mut wave_entries_host);
+                                        let ent_bytes = wave_entries_host.len() * 4;
+                                        unsafe {
+                                            ptr::copy_nonoverlapping(
+                                                wave_entries_host.as_ptr() as *const u8,
+                                                decode_io.mapped.add(io_entries_u32 as usize * 4),
+                                                ent_bytes,
+                                            );
+                                        }
+                                        let (ent_buf, ent_base_u32) = if vk.is_uma {
+                                            (decode_io, io_entries_u32)
+                                        } else {
+                                            vk.cmd_copy(
+                                                decode_io,
+                                                io_entries_u32 as usize * 4,
+                                                decode_dev_entries,
+                                                0,
+                                                ent_bytes,
+                                            );
+                                            vk.barrier_transfer();
+                                            (decode_dev_entries, 0u32)
+                                        };
+                                        record_bounded_decode_buckets(
+                                            vk,
+                                            pipes,
+                                            &m.moe_expert_layouts,
+                                            &ec.slabs,
+                                            &self.act_buf,
+                                            moe_meta,
+                                            ent_buf,
+                                            ent_base_u32,
+                                            &buckets,
+                                            had_log2,
+                                            hs_u,
+                                            exp_inter_u,
+                                            top_k_u,
+                                            b_u,
+                                            routed_in,
+                                            self.off_moe_mid,
+                                            self.off_moe_mid_rot,
+                                            self.off_moe_out,
+                                            self.moe_w_f32,
+                                        )
+                                    }
                                 },
                             )?;
                             if wi + 1 < waves.len() {
@@ -1592,21 +1862,37 @@ impl Qwen35VulkanSession {
                         bs.expert_cache.retire_layer_predictions(l_idx);
                     }
 
-                    vk.barrier();
-                    vk.dispatch(
-                        &vk.p_moe_reduce,
-                        &[&self.act_buf, &self.act_buf],
-                        &MoeReducePush {
-                            hs: hs_u,
-                            top_k: top_k_u,
-                            moe_out_off: self.off_moe_out,
-                            shared_off: if shared.is_some() { self.off_o } else { u32::MAX },
-                            dst_off: self.off_o,
-                            batch: b_u,
-                        },
-                        hs_u.div_ceil(64), b_u, 1,
-                    )?;
-                    vk.barrier();
+                    if is_fitq {
+                        dispatch_fitq_weighted_reduce(
+                            vk,
+                            &self.act_buf,
+                            moe_meta,
+                            hs_u,
+                            top_k_u,
+                            b_u,
+                            self.moe_w_f32,
+                            self.off_fitq_w,
+                            self.off_moe_out,
+                            shared.is_some(),
+                            self.off_o,
+                        )?;
+                    } else {
+                        vk.barrier();
+                        vk.dispatch(
+                            &vk.p_moe_reduce,
+                            &[&self.act_buf, &self.act_buf],
+                            &MoeReducePush {
+                                hs: hs_u,
+                                top_k: top_k_u,
+                                moe_out_off: self.off_moe_out,
+                                shared_off: if shared.is_some() { self.off_o } else { u32::MAX },
+                                dst_off: self.off_o,
+                                batch: b_u,
+                            },
+                            hs_u.div_ceil(64), b_u, 1,
+                        )?;
+                        vk.barrier();
+                    }
                     accum_macs = 0;
                     bs.prof_layers += 1;
                 }

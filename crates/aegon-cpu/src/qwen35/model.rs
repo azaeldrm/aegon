@@ -207,6 +207,7 @@ pub(super) enum MoeExpertsSpec {
         down_had: u32,
     },
     AegonPacked,
+    FitqPacked,
 }
 
 pub(super) enum FfnSpec {
@@ -405,7 +406,20 @@ impl Qwen35CpuModel {
                 } else {
                     vec![0.0f32; moe.num_experts]
                 };
-                let (exps_gate_up_had, experts) = if weights.has_aegon_experts(l) {
+                let (exps_gate_up_had, experts) = if weights.has_fitq_experts(l) {
+                    let n_exp = weights.fitq_expert_count(l)?;
+                    if n_exp != moe.num_experts {
+                        return Err(format!(
+                            "layer {l}: FITQ expert count {n_exp} != config num_experts {}",
+                            moe.num_experts
+                        ));
+                    }
+                    for eid in 0..moe.num_experts {
+                        let hdr = weights.fitq_expert_header(l, eid)?;
+                        hdr.validate_against_dims(cfg.hidden_size, moe.expert_intermediate)?;
+                    }
+                    (0, MoeExpertsSpec::FitqPacked)
+                } else if weights.has_aegon_experts(l) {
                     let dtypes = weights.layer_expert_dtypes(l)?;
                     if dtypes.len() != moe.num_experts {
                         return Err(format!(
@@ -495,6 +509,11 @@ impl Qwen35CpuModel {
                     shared,
                 }
             } else {
+                if weights.has_fitq_experts(l) {
+                    return Err(format!(
+                        "layer {l}: dense layer must not contain FITQ routed experts"
+                    ));
+                }
                 let ffn_gate = format!("{p}.ffn_gate.weight");
                 let ffn_up = format!("{p}.ffn_up.weight");
                 let ffn_down = format!("{p}.ffn_down.weight");

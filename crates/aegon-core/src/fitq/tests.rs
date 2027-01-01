@@ -3369,3 +3369,55 @@ fn test_pack_dense_fitq_qwen35_vperm_rejects_bad_alignments() {
     assert_no_temp_files(&fx_col.root);
     let _ = fs::remove_dir_all(&fx_col.root);
 }
+
+#[test]
+fn test_format_expert_tensor_name_forms() {
+    let mk = |layers: &str, experts: &str| FitqNames {
+        embedding: String::new(),
+        experts: experts.to_string(),
+        head: String::new(),
+        layers: layers.to_string(),
+    };
+    assert_eq!(
+        format_expert_tensor_name(&mk("model.layers.", "mlp.experts"), 0, 1, "gate_up"),
+        "model.layers.0.mlp.experts.1.gate_up"
+    );
+    assert_eq!(
+        format_expert_tensor_name(&mk("model.layers.", "{l}.mlp.experts."), 0, 1, "gate_up"),
+        "model.layers.0.mlp.experts.1.gate_up"
+    );
+    assert_eq!(
+        format_expert_tensor_name(&mk("model.layers.", ".{l}.mlp.experts."), 2, 5, "down"),
+        "model.layers.2.mlp.experts.5.down"
+    );
+    assert_eq!(
+        format_expert_tensor_name(
+            &mk("model.layers.", "model.layers.{l}.mlp.experts."),
+            0,
+            1,
+            "gate_up"
+        ),
+        "model.layers.0.mlp.experts.1.gate_up"
+    );
+    assert_eq!(
+        format_expert_tensor_name(
+            &mk(
+                "model.language_model.layers.",
+                "model.language_model.layers.{l}.mlp.experts."
+            ),
+            3,
+            7,
+            "down"
+        ),
+        "model.language_model.layers.3.mlp.experts.7.down"
+    );
+    assert_eq!(
+        format_expert_tensor_name(
+            &mk("model.layers.", "model.layers_alt.{l}.mlp.experts."),
+            1,
+            2,
+            "gate_up"
+        ),
+        "model.layers.model.layers_alt.1.mlp.experts.2.gate_up"
+    );
+}

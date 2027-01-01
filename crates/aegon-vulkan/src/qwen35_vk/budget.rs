@@ -100,6 +100,23 @@ pub(super) fn packed_matrix_bytes(weights: &WeightSource, name: &str) -> Result<
     Ok(align_up(sz as u64, DATA_ALIGN) as usize)
 }
 
+pub(super) fn qwen35_vk_prefill_batch_size(
+    cfg: &Qwen35Config,
+    is_bounded_moe: bool,
+    env_override: Option<usize>,
+) -> usize {
+    let default_batch = if is_bounded_moe {
+        32
+    } else if cfg.hidden_size >= 2560 || cfg.moe.is_some() {
+        64
+    } else {
+        PREFILL_BATCH
+    };
+    env_override
+        .map(|v| v.clamp(16, PREFILL_BATCH))
+        .unwrap_or(default_batch)
+}
+
 #[inline]
 pub(super) fn packed_f32_bytes(elems: usize) -> usize {
     align_up((elems * 4) as u64, DATA_ALIGN) as usize
@@ -158,7 +175,9 @@ pub(super) fn qwen35_layer_macs(cfg: &Qwen35Config, layer: &VkQwen35Layer, b: us
         }
         VkFfnSpec::Moe { shared, .. }
         | VkFfnSpec::AegonMoeResident { shared, .. }
-        | VkFfnSpec::AegonMoeBounded { shared, .. } => {
+        | VkFfnSpec::AegonMoeBounded { shared, .. }
+        | VkFfnSpec::FitqMoeResident { shared, .. }
+        | VkFfnSpec::FitqMoeBounded { shared, .. } => {
             let mut acc = 0u64;
             if let Some(moe_cfg) = &cfg.moe {
                 let ne = moe_cfg.num_experts as u64;
@@ -200,6 +219,8 @@ pub fn plan_qwen35_vulkan_budget(
     let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
     let sc_kernel = cfg.conv_mix.as_ref().map_or(0, |m| m.conv_kernel);
     let is_aegon_moe = weights_has_aegon_moe(weights, &cfg);
+    let is_fitq_moe = weights_has_fitq_moe(weights, &cfg);
+    let is_packed_moe = is_aegon_moe || is_fitq_moe;
 
     let mut trunk = VK_CONTEXT_SCRATCH_BYTES;
     let mut legacy_exp_bytes = 0u64;
@@ -272,7 +293,11 @@ pub fn plan_qwen35_vulkan_budget(
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_up_shexp.weight"))? as u64)
                     .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_down_shexp.weight"))? as u64);
             }
-            if is_aegon_moe {
+            if is_fitq_moe {
+                if !weights.has_fitq_experts(l) {
+                    return Err(format!("{p} expected FITQ experts in FITQ MoE model"));
+                }
+            } else if is_aegon_moe {
                 if weights.layer_expert_had_log2(l) > 0 {
                     any_moe_down_had = true;
                 }
@@ -334,6 +359,16 @@ pub fn plan_qwen35_vulkan_budget(
         m.num_experts + mid_mult * m.top_k * m.expert_intermediate + m.top_k * hs
     });
     let vmax = session_vmax(&cfg);
+    let fitq_dec_extra_f32 = if is_fitq_moe {
+        cfg.moe.as_ref().map_or(0u64, |m| {
+            let chunk = m.top_k.max(16) as u64;
+            (vmax as u64)
+                .saturating_mul(m.top_k as u64)
+                .saturating_add(chunk.saturating_mul((hs + 2 * m.expert_intermediate) as u64))
+        })
+    } else {
+        0
+    };
     let decode_act_f32 = (vmax as u64)
         .saturating_mul(
             (3 * hs
@@ -346,40 +381,78 @@ pub fn plan_qwen35_vulkan_budget(
                 + max_rot
                 + moe_per_tok) as u64,
         )
+        .saturating_add(fitq_dec_extra_f32)
         .saturating_add(dn_layers.saturating_mul((vmax * (qkv_dim + 2 * cfg.ssm_num_v_heads)) as u64))
         .saturating_add(sc_layers.saturating_mul((vmax * hs) as u64));
     let io_and_logits_f32 = ((vmax + 1) as u64)
         .saturating_mul(cfg.vocab_size as u64)
         .saturating_add(((2 * vmax + 1) * hs) as u64);
-    let prefill_b = if cfg.moe.is_some() { 32u64 } else { PREFILL_BATCH as u64 };
-    let prefill_f32 = prefill_b.saturating_mul(
-        (4 * hs
-            + qkv_span
-            + qkv_dim.max(q_dim)
-            + z_span
-            + 2 * cfg.ssm_num_v_heads
-            + 2 * kv_dim
-            + attn_out_span
-            + 3 * mlp_inter
-            + max_rot
-            + moe_per_tok) as u64,
-    );
-    let prefill_qm_bytes = prefill_b.saturating_mul((max_rot * 5 / 4) as u64);
-    let trunk_and_scratch_bytes = trunk
-        .saturating_add(decode_act_f32.saturating_mul(4))
-        .saturating_add(io_and_logits_f32.saturating_mul(4))
-        .saturating_add(prefill_f32.saturating_mul(4))
-        .saturating_add(prefill_qm_bytes);
+    let env_prefill_batch = std::env::var("AEGON_VK_PREFILL_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    let calc_trunk_and_scratch = |is_bounded_moe: bool| -> u64 {
+        let prefill_b =
+            qwen35_vk_prefill_batch_size(&cfg, is_bounded_moe, env_prefill_batch) as u64;
+        let fitq_pre_extra_f32 = if is_fitq_moe {
+            cfg.moe.as_ref().map_or(0u64, |m| {
+                let chunk = (prefill_b as usize).max(m.top_k) as u64;
+                prefill_b
+                    .saturating_mul(m.top_k as u64)
+                    .saturating_add(chunk.saturating_mul((hs + 2 * m.expert_intermediate) as u64))
+            })
+        } else {
+            0
+        };
+        let prefill_f32 = prefill_b
+            .saturating_mul(
+                (4 * hs
+                    + qkv_span
+                    + qkv_dim.max(q_dim)
+                    + z_span
+                    + 2 * cfg.ssm_num_v_heads
+                    + 2 * kv_dim
+                    + attn_out_span
+                    + 3 * mlp_inter
+                    + max_rot
+                    + moe_per_tok) as u64,
+            )
+            .saturating_add(fitq_pre_extra_f32);
+        let prefill_qm_bytes = prefill_b.saturating_mul((max_rot * 5 / 4) as u64);
+        trunk
+            .saturating_add(decode_act_f32.saturating_mul(4))
+            .saturating_add(io_and_logits_f32.saturating_mul(4))
+            .saturating_add(prefill_f32.saturating_mul(4))
+            .saturating_add(prefill_qm_bytes)
+    };
 
-    if is_aegon_moe {
-        plan_qwen35_vk_moe_budget_live(
+    if is_packed_moe {
+        let is_uma = vk_device_shares_system_ram();
+        let resident_trunk = calc_trunk_and_scratch(false);
+        let resident_plan = plan_qwen35_vk_moe_budget_live(
             weights,
             &cfg,
-            vk_device_shares_system_ram(),
-            trunk_and_scratch_bytes,
+            is_uma,
+            resident_trunk,
             kv_and_state_bytes,
-        )
+        )?;
+        if resident_plan.mode == Qwen35MoeMode::AegonBounded {
+            let bounded_trunk = calc_trunk_and_scratch(true);
+            if bounded_trunk != resident_trunk {
+                let bounded_plan = plan_qwen35_vk_moe_budget_live(
+                    weights,
+                    &cfg,
+                    is_uma,
+                    bounded_trunk,
+                    kv_and_state_bytes,
+                )?;
+                if bounded_plan.mode == Qwen35MoeMode::AegonBounded {
+                    return Ok(bounded_plan);
+                }
+            }
+        }
+        Ok(resident_plan)
     } else {
+        let trunk_and_scratch_bytes = calc_trunk_and_scratch(false);
         Ok(Qwen35VkMoeBudgetPlan {
             mode: Qwen35MoeMode::LegacyResident,
             trunk_and_scratch_bytes,
@@ -484,5 +557,33 @@ mod tests {
         let raw_mat_macs = (512 * 256 + 128 * 256 + 128 * 256 + 256 * 512 + 1024 * 256 + 1024 * 256 + 256 * 1024) as u64 * b as u64;
         assert_eq!(qwen35_layer_macs(&cfg, &q4_layer, b, pos0), raw_mat_macs + attn_macs);
         assert_eq!(qwen35_layer_macs(&cfg, &fitq_layer, b, pos0), 4 * raw_mat_macs + attn_macs);
+    }
+
+    #[test]
+    fn qwen35_vk_prefill_batch_size_matches_resident_bounded_and_env() {
+        let mut dense_small = mk_cfg(2048, 4096, 16, 4, 128);
+        assert_eq!(qwen35_vk_prefill_batch_size(&dense_small, false, None), PREFILL_BATCH);
+        assert_eq!(qwen35_vk_prefill_batch_size(&dense_small, false, Some(8)), 16);
+        assert_eq!(qwen35_vk_prefill_batch_size(&dense_small, false, Some(256)), PREFILL_BATCH);
+
+        dense_small.hidden_size = 2560;
+        assert_eq!(qwen35_vk_prefill_batch_size(&dense_small, false, None), 64);
+
+        let mut moe_cfg = mk_cfg(2048, 4096, 16, 4, 128);
+        moe_cfg.moe = Some(aegon_core::config::MoeFfnConfig {
+            num_experts: 64,
+            top_k: 8,
+            expert_intermediate: 512,
+            shared_intermediate: 512,
+            first_moe_layer: 1,
+            routed_scaling: 1.0,
+            norm_eps: 1e-6,
+        });
+        assert_eq!(qwen35_vk_prefill_batch_size(&moe_cfg, false, None), 64);
+        assert_eq!(qwen35_vk_prefill_batch_size(&moe_cfg, true, None), 32);
+        assert_eq!(qwen35_vk_prefill_batch_size(&moe_cfg, false, Some(96)), 96);
+        assert_eq!(qwen35_vk_prefill_batch_size(&moe_cfg, true, Some(96)), 96);
+        assert_eq!(qwen35_vk_prefill_batch_size(&moe_cfg, true, Some(4)), 16);
+        assert_eq!(qwen35_vk_prefill_batch_size(&moe_cfg, false, Some(512)), 128);
     }
 }

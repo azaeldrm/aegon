@@ -148,18 +148,10 @@ impl Qwen35VulkanSession {
         let eps = cfg.rms_norm_eps;
 
         let is_bounded_moe = m.moe_mode == Qwen35MoeMode::AegonBounded;
-        let default_batch = if is_bounded_moe {
-            32
-        } else if cfg.hidden_size >= 2560 || cfg.moe.is_some() || aux_sink.is_some() {
-            64
-        } else {
-            PREFILL_BATCH
-        };
-        let mut batch_cap = std::env::var("AEGON_VK_PREFILL_BATCH")
+        let env_override = std::env::var("AEGON_VK_PREFILL_BATCH")
             .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(16, PREFILL_BATCH))
-            .unwrap_or(default_batch);
+            .and_then(|s| s.parse::<usize>().ok());
+        let mut batch_cap = qwen35_vk_prefill_batch_size(cfg, is_bounded_moe, env_override);
         if aux_sink.is_some() {
             batch_cap = batch_cap.min(64);
         }
@@ -186,7 +178,7 @@ impl Qwen35VulkanSession {
         let b_act = cur; cur = align16(cur + (bmax * mlp_inter) as u32);
         let max_q_cols = hs.max(mlp_inter).max(inner).max(q_dim);
         let b_rot = cur; cur = align16(cur + (bmax * max_q_cols) as u32);
-        let (b_router_logits, b_moe_mid, b_moe_mid_rot, b_moe_out, bm_ids_u32, bm_w_f32, bm_counts_u32, bm_slots_u32, bm_total) =
+        let (b_router_logits, b_moe_mid, b_moe_mid_rot, b_moe_out, b_fitq_w, b_fitq_in_rot, b_fitq_gu, fitq_pre_chunk, bm_ids_u32, bm_w_f32, bm_counts_u32, bm_slots_u32, bm_total) =
             if let Some(moe) = &cfg.moe {
                 let rl = cur; cur = align16(cur + (bmax * moe.num_experts) as u32);
                 let mid = cur; cur = align16(cur + (bmax * moe.top_k * moe.expert_intermediate) as u32);
@@ -197,14 +189,23 @@ impl Qwen35VulkanSession {
                     mid
                 };
                 let mout = cur; cur = align16(cur + (bmax * moe.top_k * hs) as u32);
+                let (fw, fir, fgu, fcap) = if m.is_fitq_moe {
+                    let cap = bmax.max(moe.top_k);
+                    let w_o = cur; cur = align16(cur + (bmax * moe.top_k) as u32);
+                    let ir_o = cur; cur = align16(cur + (cap * hs) as u32);
+                    let gu_o = cur; cur = align16(cur + (cap * 2 * moe.expert_intermediate) as u32);
+                    (w_o, ir_o, gu_o, cap)
+                } else {
+                    (0, 0, 0, 0)
+                };
                 let ids = 0u32;
                 let w = align16((bmax * moe.top_k) as u32);
                 let cnts = align16(w + (bmax * moe.top_k) as u32);
                 let sls = align16(cnts + moe.num_experts as u32);
                 let tot = align16(sls + (moe.num_experts * bmax) as u32).max(64);
-                (rl, mid, mid_rot, mout, ids, w, cnts, sls, tot)
+                (rl, mid, mid_rot, mout, fw, fir, fgu, fcap, ids, w, cnts, sls, tot)
             } else {
-                (0, 0, 0, 0, 0, 0, 0, 0, 0)
+                (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             };
         let rope_words = align16((2 + 3 * bmax) as u32);
         let b_rope = cur; cur = align16(cur + rope_words);
@@ -235,6 +236,12 @@ impl Qwen35VulkanSession {
             } else {
                 (None, None, 0u32, 0u32)
             };
+        let batch_fitq_ids_io = if m.is_fitq_moe && !is_bounded_moe {
+            let top_k = cfg.moe.as_ref().map_or(1, |x| x.top_k);
+            Some(vk.alloc_buffer((bmax * top_k).max(64) * 4, true)?)
+        } else {
+            None
+        };
         let batch_aux_dev = if aux_sink.is_some() {
             Some(vk.alloc_buffer(bmax * n_aux * hs * 4, false)?)
         } else {
@@ -1138,17 +1145,187 @@ impl Qwen35VulkanSession {
                                 b_o,
                             )?;
                         }
-                        VkFfnSpec::AegonMoeBounded {
+                        VkFfnSpec::FitqMoeResident {
                             router_slab_idx,
                             router_vec4,
                             bias_f32,
-                            had_log2,
+                            res: res_layer,
                             shared,
                         } => {
                             let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
                             let moe_meta = batch_moe_meta.as_ref().expect("MoE layer requires batch_moe_meta");
+                            let ids_io = batch_fitq_ids_io.as_ref().expect("FitqMoeResident prefill requires batch_fitq_ids_io");
+                            let router_slab = &m.slabs[*router_slab_idx];
+                            let num_exp_u = moe_cfg.num_experts as u32;
+                            let top_k = moe_cfg.top_k;
+                            let top_k_u = top_k as u32;
+                            let exp_inter_u = moe_cfg.expert_intermediate as u32;
+
+                            if let Some(sh) = shared {
+                                let sh_in = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
+                                )?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.gate,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_gate,
+                                    b_u,
+                                    sh.up.kind == MatKind::Fitq && sh.up.fitq.rot_in > 1,
+                                )?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.gu_slab_idx],
+                                    &sh.up,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_norm,
+                                    sh_in,
+                                    b_rot,
+                                    b_up,
+                                    b_u,
+                                    false,
+                                )?;
+                            }
+                            vk.dispatch(
+                                &vk.p_f32_gemv,
+                                &[router_slab, &batch_act, &batch_act],
+                                &F32GemvPush {
+                                    rows: num_exp_u,
+                                    cols: hs_u,
+                                    w_vec4_off: *router_vec4,
+                                    x_vec4_off: b_norm / 4,
+                                    y_f32_off: b_router_logits,
+                                },
+                                num_exp_u, b_u, 1,
+                            )?;
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_topk,
+                                &[&batch_act, router_slab, moe_meta, moe_meta],
+                                &MoeTopkPush {
+                                    num_experts: num_exp_u,
+                                    top_k: top_k_u,
+                                    logits_off: b_router_logits,
+                                    bias_off: *bias_f32,
+                                    ids_off: bm_ids_u32,
+                                    weights_off: bm_w_f32,
+                                    routed_scaling: moe_cfg.routed_scaling,
+                                    norm_eps: moe_cfg.norm_eps,
+                                },
+                                b_u, 1, 1,
+                            )?;
+                            if let Some(sh) = shared {
+                                let sh_cnt = b_u * sh.gate.rows;
+                                vk.dispatch(
+                                    &vk.p_act_mul,
+                                    &[&batch_act, &batch_act, &batch_act],
+                                    &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
+                                    sh_cnt.div_ceil(64), 1, 1,
+                                )?;
+                            }
+                            vk.barrier();
+
+                            if let Some(sh) = shared {
+                                let sh_down_x = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
+                                )?;
+                                dispatch_dense_proj_batch(
+                                    vk,
+                                    &m.slabs[sh.down_slab_idx],
+                                    &sh.down,
+                                    &batch_act,
+                                    &batch_q,
+                                    &batch_m,
+                                    b_act,
+                                    sh_down_x,
+                                    b_rot,
+                                    b_o,
+                                    b_u,
+                                    false,
+                                )?;
+                            }
+                            vk.barrier_transfer();
+                            let n_ids = b * top_k;
+                            vk.cmd_copy(moe_meta, bm_ids_u32 as usize * 4, ids_io, 0, n_ids * 4);
+                            vk.submit_and_wait()?;
+                            let mut route_ids = vec![0u32; n_ids];
+                            // SAFETY: submit_and_wait completed GPU write to host-visible ids_io of n_ids u32s.
+                            unsafe {
+                                ptr::copy_nonoverlapping(ids_io.mapped as *const u32, route_ids.as_mut_ptr(), n_ids);
+                            }
+                            let mut per_eid: Vec<Vec<u32>> = vec![Vec::new(); moe_cfg.num_experts];
+                            for (slot_idx, &eid_u32) in route_ids.iter().enumerate() {
+                                per_eid[eid_u32 as usize].push(slot_idx as u32);
+                            }
+                            let mut groups = Vec::new();
+                            for (eid, slots) in per_eid.into_iter().enumerate() {
+                                if !slots.is_empty() {
+                                    let ent = &res_layer.experts[eid];
+                                    groups.push((ent.moe_slab_idx, ent.byte_off, ent.header, slots));
+                                }
+                            }
+                            vk.begin_batch()?;
+                            dispatch_fitq_prefill_groups(
+                                vk,
+                                &m.moe_slabs,
+                                &batch_act,
+                                &groups,
+                                hs_u,
+                                exp_inter_u,
+                                top_k_u,
+                                b_norm,
+                                b_fitq_in_rot,
+                                b_fitq_gu,
+                                b_moe_mid,
+                                b_moe_out,
+                                fitq_pre_chunk,
+                            )?;
+                            dispatch_fitq_weighted_reduce(
+                                vk,
+                                &batch_act,
+                                moe_meta,
+                                hs_u,
+                                top_k_u,
+                                b_u,
+                                bm_w_f32,
+                                b_fitq_w,
+                                b_moe_out,
+                                shared.is_some(),
+                                b_o,
+                            )?;
+                            accum_macs = 0;
+                        }
+                        VkFfnSpec::AegonMoeBounded {
+                            router_slab_idx,
+                            router_vec4,
+                            bias_f32,
+                            had_log2: _,
+                            shared,
+                        } | VkFfnSpec::FitqMoeBounded {
+                            router_slab_idx,
+                            router_vec4,
+                            bias_f32,
+                            shared_gu_in: _,
+                            shared,
+                        } => {
+                            let had_log2 = match &layer.ffn {
+                                VkFfnSpec::AegonMoeBounded { had_log2, .. } => *had_log2,
+                                VkFfnSpec::FitqMoeBounded { .. } => 0u32,
+                                _ => unreachable!(),
+                            };
+                            let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                            let moe_meta = batch_moe_meta.as_ref().expect("MoE layer requires batch_moe_meta");
                             let io_meta = batch_meta_io.as_ref().expect("AegonMoeBounded prefill requires batch_meta_io");
-                            let pipes = m.moe_slot_pipes.as_ref().expect("AegonMoeBounded requires moe_slot_pipes");
+                            let pipes = m.moe_slot_pipes.as_ref();
                             let bdata = m.bounded_moe.as_ref().expect("AegonMoeBounded requires bounded_moe");
                             let bs = self.bounded_moe.as_mut().expect("AegonMoeBounded session state");
                             let router_slab = &m.slabs[*router_slab_idx];
@@ -1157,6 +1334,7 @@ impl Qwen35VulkanSession {
                             let top_k_u = top_k as u32;
                             let exp_inter_u = moe_cfg.expert_intermediate as u32;
                             let en = &bdata.expert_names[l_idx];
+                            let is_fitq = en.is_fitq();
 
                             if let Some(sh) = shared {
                                 let sh_in = vk.prepare_batch_input(
@@ -1252,8 +1430,8 @@ impl Qwen35VulkanSession {
                                 vk.barrier();
                             }
 
-                            let routed_in = if *had_log2 > 0 {
-                                vk.cmd_fwht(&batch_act, &batch_act, b_norm, b_rot, b_u * hs_u, *had_log2)?;
+                            let routed_in = if !is_fitq && had_log2 > 0 {
+                                vk.cmd_fwht(&batch_act, &batch_act, b_norm, b_rot, b_u * hs_u, had_log2)?;
                                 vk.barrier();
                                 b_rot
                             } else {
@@ -1280,10 +1458,13 @@ impl Qwen35VulkanSession {
                             }
 
                             let mut per_eid: Vec<Vec<u32>> = vec![Vec::new(); moe_cfg.num_experts];
+                            let mut per_eid_flat: Vec<Vec<u32>> = vec![Vec::new(); moe_cfg.num_experts];
                             for tok in 0..b {
                                 for k in 0..top_k {
-                                    let eid = route_ids[tok * top_k + k] as usize;
+                                    let slot_idx = tok * top_k + k;
+                                    let eid = route_ids[slot_idx] as usize;
                                     per_eid[eid].push(((tok as u32) << 8) | (k as u32));
+                                    per_eid_flat[eid].push(slot_idx as u32);
                                 }
                             }
                             let mut flat_slots: Vec<u32> = Vec::with_capacity(n_ids);
@@ -1327,43 +1508,70 @@ impl Qwen35VulkanSession {
                                     bs,
                                     false,
                                     |vk, ec, _, _, ready, _is_last_chunk| {
-                                        let mut groups: Vec<BoundedPrefillGroup> =
-                                            Vec::with_capacity(ready.len());
-                                        for &(sl, off, eid, dt) in ready {
-                                            let (sbase, cnt) = eid_sbase_cnt[eid];
-                                            if cnt > 0 {
-                                                groups.push(BoundedPrefillGroup {
-                                                    slab_idx: sl,
-                                                    dtype: dt,
-                                                    byte_off: off,
-                                                    sbase,
-                                                    cnt,
-                                                });
+                                        if is_fitq {
+                                            let mut groups = Vec::with_capacity(ready.len());
+                                            for &(sl, off, eid, _) in ready {
+                                                let slots = &per_eid_flat[eid];
+                                                if !slots.is_empty() {
+                                                    let hdr = m.weights.fitq_expert_header(l_idx, eid)?;
+                                                    groups.push((sl, off, hdr, slots.clone()));
+                                                }
                                             }
+                                            dispatch_fitq_prefill_groups(
+                                                vk,
+                                                &ec.slabs,
+                                                &batch_act,
+                                                &groups,
+                                                hs_u,
+                                                exp_inter_u,
+                                                top_k_u,
+                                                b_norm,
+                                                b_fitq_in_rot,
+                                                b_fitq_gu,
+                                                b_moe_mid,
+                                                b_moe_out,
+                                                fitq_pre_chunk,
+                                            )
+                                        } else {
+                                            let pipes = pipes.expect("AegonMoeBounded requires moe_slot_pipes");
+                                            let mut groups: Vec<BoundedPrefillGroup> =
+                                                Vec::with_capacity(ready.len());
+                                            for &(sl, off, eid, dt) in ready {
+                                                let (sbase, cnt) = eid_sbase_cnt[eid];
+                                                if cnt > 0 {
+                                                    groups.push(BoundedPrefillGroup {
+                                                        slab_idx: sl,
+                                                        dtype: dt,
+                                                        byte_off: off,
+                                                        sbase,
+                                                        cnt,
+                                                    });
+                                                }
+                                            }
+                                            record_bounded_prefill_groups(
+                                                vk,
+                                                pipes,
+                                                &m.moe_expert_layouts,
+                                                &ec.slabs,
+                                                &batch_act,
+                                                moe_meta,
+                                                meta_words_buf,
+                                                &groups,
+                                                &mut desc_host,
+                                                bm_desc_u32,
+                                                had_log2,
+                                                hs_u,
+                                                exp_inter_u,
+                                                top_k_u,
+                                                b_u,
+                                                routed_in,
+                                                b_moe_mid,
+                                                b_moe_mid_rot,
+                                                b_moe_out,
+                                                bm_w_f32,
+                                                Some((io_meta, bm_desc_u32 as usize * 4)),
+                                            )
                                         }
-                                        record_bounded_prefill_groups(
-                                            vk,
-                                            pipes,
-                                            &m.moe_expert_layouts,
-                                            &ec.slabs,
-                                            &batch_act,
-                                            moe_meta,
-                                            meta_words_buf,
-                                            &groups,
-                                            &mut desc_host,
-                                            bm_desc_u32,
-                                            *had_log2,
-                                            hs_u,
-                                            exp_inter_u,
-                                            top_k_u,
-                                            b_u,
-                                            routed_in,
-                                            b_moe_mid,
-                                            b_moe_mid_rot,
-                                            b_moe_out,
-                                            bm_w_f32,
-                                            Some((io_meta, bm_desc_u32 as usize * 4)),
-                                        )
                                     },
                                 )?;
                                 if wi + 1 < waves.len() {
@@ -1375,21 +1583,37 @@ impl Qwen35VulkanSession {
                             }
                             bs.expert_cache.retire_layer_predictions(l_idx);
 
-                            vk.barrier();
-                            vk.dispatch(
-                                &vk.p_moe_reduce,
-                                &[&batch_act, &batch_act],
-                                &MoeReducePush {
-                                    hs: hs_u,
-                                    top_k: top_k_u,
-                                    moe_out_off: b_moe_out,
-                                    shared_off: if shared.is_some() { b_o } else { u32::MAX },
-                                    dst_off: b_o,
-                                    batch: b_u,
-                                },
-                                hs_u.div_ceil(64), b_u, 1,
-                            )?;
-                            vk.barrier();
+                            if is_fitq {
+                                dispatch_fitq_weighted_reduce(
+                                    vk,
+                                    &batch_act,
+                                    moe_meta,
+                                    hs_u,
+                                    top_k_u,
+                                    b_u,
+                                    bm_w_f32,
+                                    b_fitq_w,
+                                    b_moe_out,
+                                    shared.is_some(),
+                                    b_o,
+                                )?;
+                            } else {
+                                vk.barrier();
+                                vk.dispatch(
+                                    &vk.p_moe_reduce,
+                                    &[&batch_act, &batch_act],
+                                    &MoeReducePush {
+                                        hs: hs_u,
+                                        top_k: top_k_u,
+                                        moe_out_off: b_moe_out,
+                                        shared_off: if shared.is_some() { b_o } else { u32::MAX },
+                                        dst_off: b_o,
+                                        batch: b_u,
+                                    },
+                                    hs_u.div_ceil(64), b_u, 1,
+                                )?;
+                                vk.barrier();
+                            }
                             accum_macs = 0;
                         }
                     }
@@ -1632,6 +1856,9 @@ impl Qwen35VulkanSession {
             vk.free_buffer(b);
         }
         if let Some(b) = batch_meta_dev {
+            vk.free_buffer(b);
+        }
+        if let Some(b) = batch_fitq_ids_io {
             vk.free_buffer(b);
         }
         if let Some(b) = batch_aux_dev {
