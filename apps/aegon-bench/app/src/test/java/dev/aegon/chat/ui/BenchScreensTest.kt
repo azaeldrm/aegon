@@ -47,7 +47,10 @@ import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonTheme
+import dev.aegon.chat.ui.theme.BackendInk
+import dev.aegon.chat.ui.theme.ink
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -305,23 +308,30 @@ class BenchScreensTest {
 
   @Test
   fun processorsHaveTheColoursOfTheWebsite() {
-    var seen = emptyMap<BenchProcessor, Color>()
+    var seen = emptyMap<BenchProcessor, BackendInk>()
+    var autoInk: BackendInk? = null
+    var lineColor = Color.Unspecified
 
     @Composable fun Look(dark: Boolean) = AegonTheme(darkTheme = dark) {
-      seen = BenchProcessor.entries.associateWith { it.color }
+      seen = BenchProcessor.entries.associateWith { it.ink }
+      autoInk = Backend.AUTO.ink
+      lineColor = Aegon.colors.line
     }
     var dark by mutableStateOf(true)
     harness.interact({ Look(dark) }) {
       rule.runOnIdle {
-        assertEquals(Color(0xFFF2F1EB), seen[BenchProcessor.VULKAN])
-        assertEquals(Color(0xFF85888B), seen[BenchProcessor.HEXAGON])
-        assertEquals(Color(0xFF5FA8E0), seen[BenchProcessor.CPU])
+        assertEquals(BackendInk(Color(0xFFF4D438), Color(0xFFF4D438), null), seen[BenchProcessor.HEXAGON])
+        assertEquals(BackendInk(Color(0xFFF2F1EB), Color(0xFFF2F1EB), null), seen[BenchProcessor.VULKAN])
+        assertEquals(BackendInk(Color(0xFF85888B), Color(0xFF85888B), null), seen[BenchProcessor.CPU])
+        assertEquals(BackendInk(lineColor, lineColor, null), autoInk)
+        assertNull(seen[BenchProcessor.HEXAGON]?.edge)
         dark = false
       }
       rule.runOnIdle {
-        assertEquals(Color(0xFF101113), seen[BenchProcessor.VULKAN])
-        assertEquals(Color(0xFF85867F), seen[BenchProcessor.HEXAGON])
-        assertEquals(Color(0xFF2468A0), seen[BenchProcessor.CPU])
+        assertEquals(BackendInk(Color(0xFF8A7200), Color(0xFFF4D438), Color(0xFF8A7200)), seen[BenchProcessor.HEXAGON])
+        assertEquals(BackendInk(Color(0xFF101113), Color(0xFF101113), null), seen[BenchProcessor.VULKAN])
+        assertEquals(BackendInk(Color(0xFF85867F), Color(0xFF85867F), null), seen[BenchProcessor.CPU])
+        assertEquals(BackendInk(lineColor, lineColor, null), autoInk)
       }
     }
   }

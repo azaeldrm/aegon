@@ -69,6 +69,7 @@ fun SheetBody(
   title: String,
   subtitle: String?,
   modifier: Modifier = Modifier,
+  subtitleContent: (@Composable () -> Unit)? = null,
   content: @Composable ColumnScope.() -> Unit,
 ) {
   val c = Aegon.colors
@@ -86,23 +87,39 @@ fun SheetBody(
         .size(36.dp, 4.dp)
         .background(c.line, RoundedCornerShape(2.dp)),
     )
-    FlowRowHeader(title, subtitle)
+    FlowRowHeader(title, subtitle, subtitleContent)
     content()
   }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FlowRowHeader(title: String, subtitle: String?) {
+private fun FlowRowHeader(
+  title: String,
+  subtitle: String?,
+  subtitleContent: (@Composable () -> Unit)? = null,
+) {
   FlowRow(
     modifier = Modifier
       .fillMaxWidth()
       .padding(top = 14.dp, bottom = 8.dp),
     horizontalArrangement = Arrangement.SpaceBetween,
+    verticalArrangement = Arrangement.spacedBy(4.dp),
     itemVerticalAlignment = Alignment.CenterVertically,
   ) {
-    Text(title, style = AegonType.sheetTitle, color = Aegon.colors.text, modifier = Modifier.semantics { heading() })
-    if (subtitle != null) Text(subtitle, style = AegonType.monoMeta, color = Aegon.colors.textMuted)
+    Text(
+      title,
+      style = AegonType.sheetTitle,
+      color = Aegon.colors.text,
+      modifier = Modifier
+        .padding(end = 12.dp)
+        .semantics { heading() },
+    )
+    if (subtitleContent != null) {
+      subtitleContent()
+    } else if (subtitle != null) {
+      Text(subtitle, style = AegonType.monoMeta, color = Aegon.colors.textMuted)
+    }
   }
 }
 

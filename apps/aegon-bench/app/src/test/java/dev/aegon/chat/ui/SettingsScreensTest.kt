@@ -15,7 +15,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -27,7 +29,8 @@ import dev.aegon.chat.R
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.InstalledModel
-import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.ModelTier
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.server.LocalServerState
 import dev.aegon.chat.server.ServerActivity
 import dev.aegon.chat.settings.AppSettings
@@ -66,6 +69,46 @@ class SettingsScreensTest {
     harness.each("settings", Look.ALL) { Settings() }
     harness.each("settings-full", listOf(Look.DARK.copy(tag = "dark", heightDp = 1600))) { Settings() }
     harness.assertClean()
+  }
+
+  @Test
+  fun contextLengthShowsSixChoicesAndInstalledOverrideCount() {
+    val oneOverride = AppSettings(
+      contextOverrides = mapOf(
+        SampleData.gemma.id to 8192,
+        "deleted-model.aegon" to 32768,
+      ),
+    )
+    harness.each("settings-one-override", Look.ALL) {
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(oneOverride, SampleData.models, SampleData.device.name, actions)
+      }
+    }
+    harness.assertClean()
+
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(oneOverride, SampleData.models, SampleData.device.name, actions)
+      }
+    }) {
+      rule.onNodeWithText("1 model uses its own, set in Models").performScrollTo().assertIsDisplayed()
+      rule.onNodeWithText("Max").performScrollTo().assertIsDisplayed()
+    }
+
+    val twoOverrides = AppSettings(
+      contextOverrides = mapOf(
+        SampleData.gemma.id to 8192,
+        SampleData.qwen.id to AppSettings.CONTEXT_MAX,
+        "deleted-model.aegon" to 4096,
+      ),
+    )
+    harness.interact({
+      AppShell(tab = AppTab.SETTINGS, onTabChange = {}) {
+        SettingsScreen(twoOverrides, SampleData.models, SampleData.device.name, actions)
+      }
+    }) {
+      rule.onNodeWithText("2 models use their own, set in Models").performScrollTo().assertIsDisplayed()
+    }
   }
 
   @Test
@@ -202,14 +245,68 @@ class SettingsScreensTest {
 
   @Test
   fun backendSheet() {
+    val gemmaXs = InstalledModel(
+      id = "Gemma-4-E2B-XS.aegon",
+      file = File("/data/models/Gemma-4-E2B-XS.aegon"),
+      allFiles = listOf(File("/data/models/Gemma-4-E2B-XS.aegon")),
+      sizeBytes = 2_495_844_736L,
+      familyLabel = "Gemma 4 E2B",
+      quantTag = "fitq",
+      templateFamily = ChatTemplateFamily.GEMMA4,
+      tier = ModelTier.XS,
+    )
     harness.each("backend-sheet", Look.ALL) {
       Box(Modifier.fillMaxSize().background(Aegon.colors.bg), contentAlignment = Alignment.BottomCenter) {
         Box(Modifier.background(Aegon.colors.surface, SheetShape)) {
-          BackendSheetContent(Backend.HEXAGON, SampleData.gemma.shortLabel) {}
+          BackendSheetContent(
+            selected = Backend.HEXAGON,
+            modelLabel = gemmaXs.lineName,
+            modelTier = gemmaXs.tier,
+          ) {}
+        }
+      }
+    }
+    harness.each("backend-sheet-untiered", Look.ALL) {
+      Box(Modifier.fillMaxSize().background(Aegon.colors.bg), contentAlignment = Alignment.BottomCenter) {
+        Box(Modifier.background(Aegon.colors.surface, SheetShape)) {
+          BackendSheetContent(
+            selected = Backend.HEXAGON,
+            modelLabel = SampleData.gemma.lineName,
+            modelTier = null,
+          ) {}
         }
       }
     }
     harness.assertClean()
+
+    harness.interact({
+      Box(Modifier.fillMaxSize().background(Aegon.colors.bg), contentAlignment = Alignment.BottomCenter) {
+        Box(Modifier.background(Aegon.colors.surface, SheetShape)) {
+          BackendSheetContent(
+            selected = Backend.HEXAGON,
+            modelLabel = gemmaXs.lineName,
+            modelTier = gemmaXs.tier,
+          ) {}
+        }
+      }
+    }) {
+      rule.onNodeWithContentDescription("gemma-4-e2b, size extra small, active").assertIsDisplayed()
+    }
+
+    harness.interact({
+      Box(Modifier.fillMaxSize().background(Aegon.colors.bg), contentAlignment = Alignment.BottomCenter) {
+        Box(Modifier.background(Aegon.colors.surface, SheetShape)) {
+          BackendSheetContent(
+            selected = Backend.HEXAGON,
+            modelLabel = SampleData.gemma.lineName,
+            modelTier = null,
+          ) {}
+        }
+      }
+    }) {
+      rule.onNodeWithText("gemma-4-e2b · q4").assertIsDisplayed()
+      assertTrue(rule.onAllNodesWithTag("model_line_hex", useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+    }
   }
 
   @Test

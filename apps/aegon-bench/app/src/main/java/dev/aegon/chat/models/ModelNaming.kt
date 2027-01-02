@@ -8,8 +8,11 @@ val InstalledModel.shortName: String
 val InstalledModel.profileLabel: String
   get() = quantTag?.lowercase(Locale.US) ?: "default"
 
+val InstalledModel.lineName: String
+  get() = if (tier != null) shortName else "$shortName · $profileLabel"
+
 val InstalledModel.shortLabel: String
-  get() = if (tier != null) "$shortName · ${tier.code}" else "$shortName · $profileLabel"
+  get() = if (tier != null) "${tier.code} · $shortName" else "$shortName · $profileLabel"
 
 val ModelPreset.shortName: String
   get() = ModelNaming.shortName(displayName)
@@ -20,8 +23,8 @@ val ModelPreset.baseShortName: String
 object ModelNaming {
   private val SIZE_REGEX = Regex("""(?<![a-z0-9.])(e?\d+(?:\.\d+)?b)(?![a-z0-9])""")
   private val ACTIVE_EXPERTS_REGEX = Regex("""-a\d+(?:\.\d+)?b(?![a-z0-9])""")
-  private val DISPLAY_TIER_SUFFIX_REGEX = Regex("""\s+\((S|M|L)\)$""")
-  private val FILE_TIER_SUFFIX_REGEX = Regex("""-(S|M|L)$""")
+  private val DISPLAY_TIER_SUFFIX_REGEX = Regex("""\s+\((XS|S|M|L)\)$""")
+  private val FILE_TIER_SUFFIX_REGEX = Regex("""-(XS|S|M|L)$""")
 
   fun shortName(label: String): String =
     label.trim().lowercase(Locale.US).replace(Regex("""[\s_]+"""), "-")
@@ -49,7 +52,7 @@ object ModelNaming {
   fun transferNameForFile(fileName: String): String {
     val base = shortNameForFile(fileName)
     val tier = tierOfFile(fileName)
-    return if (tier != null) "$base · ${tier.code}" else base
+    return if (tier != null) "${tier.code} · $base" else base
   }
 
   fun badge(shortName: String): String? = when {

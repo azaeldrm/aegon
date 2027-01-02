@@ -190,7 +190,7 @@ internal fun BenchDetailSheet(
           contentDescription = "Speed line, between ${BenchText.reading(points.minOf { it.rate })} and " +
             "${BenchText.reading(points.maxOf { it.rate })} tokens per second"
         },
-      ) { SparkLine(points, measured.writingRate, entry.processor.color) }
+      ) { SparkLine(points, measured.writingRate, entry.processor.ink.line) }
     } else if (failed != null) {
       StateText(failed.message, c.err, style = AegonType.row)
       failed.detail?.let { Text("The engine said: $it", style = AegonType.small, color = c.textMuted) }

@@ -19,6 +19,11 @@ data class ChatMessage(
   val images: List<ChatImageAttachment> = emptyList(),
 )
 
+enum class ChatErrorKind {
+  LOW_MEMORY,
+  CANCELLED,
+}
+
 data class ChatUiMessage(
   val id: Long,
   val role: ChatRole,
@@ -27,4 +32,6 @@ data class ChatUiMessage(
   val stats: TurnStats? = null,
   val isStreaming: Boolean = false,
   val error: String? = null,
+  val errorKind: ChatErrorKind? = null,
+  val errorMinContextLen: Int? = null,
 )

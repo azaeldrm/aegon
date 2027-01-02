@@ -58,7 +58,10 @@ class CatalogRepository(
       } else {
         null
       }
-      builtIn?.copy(tier = cached.tier) ?: cached
+      builtIn?.copy(
+        tier = cached.tier,
+        formerFileNames = (builtIn.formerFileNames + cached.formerFileNames).distinct(),
+      ) ?: cached
     }
     var applied = false
     _state.update { current ->
@@ -271,7 +274,12 @@ class CatalogRepository(
     appendNullableNumberField("activeRamBytes", preset.activeRamBytes)
     append(',')
     appendBooleanField("isSupportedFamily", preset.isSupportedFamily)
-    append(",\"drafter\":")
+    append(",\"formerFileNames\":[")
+    preset.formerFileNames.forEachIndexed { index, name ->
+      if (index > 0) append(',')
+      append(MiniJson.quoteString(name))
+    }
+    append("],\"drafter\":")
     val drafter = preset.drafter
     if (drafter == null) {
       append("null")
@@ -338,6 +346,12 @@ class CatalogRepository(
     val supportsLoops = obj.booleanOrNull("supportsLoops") ?: false
     val repo = obj.stringOrNull("repo")?.takeIf(String::isNotBlank) ?: return null
     val activeRamBytes = obj.longOrNull("activeRamBytes")?.takeIf { it > 0L }
+    val formerFileNames = (obj.entries["formerFileNames"] as? MiniJsonValue.Arr)
+      ?.items
+      ?.mapNotNull { (it as? MiniJsonValue.Str)?.value?.trim() }
+      ?.filter(HuggingFaceCatalogClient::isSafePlainModelFileName)
+      ?.distinct()
+      .orEmpty()
     val drafter = (obj.entries["drafter"] as? MiniJsonValue.Obj)?.let(::decodeDrafter)
 
     val artifacts = if (sha256 != null) {
@@ -378,6 +392,7 @@ class CatalogRepository(
       repo = repo,
       activeRamBytes = activeRamBytes,
       isSupportedFamily = isSupportedFamily,
+      formerFileNames = formerFileNames,
     )
   }
 

@@ -9,10 +9,12 @@ import dev.aegon.chat.engine.AegonNativeBridge
 import dev.aegon.chat.engine.AegonNativeException
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineReloadSignal
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.EngineStats
 import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.engine.ImagePixels
+import dev.aegon.chat.engine.LowMemoryLoadException
 import dev.aegon.chat.engine.NativeStats
 import dev.aegon.chat.engine.NativeVisionStats
 import dev.aegon.chat.engine.TokenCallback
@@ -1463,5 +1465,112 @@ class ServerSessionTest {
     } finally {
       engine.close()
     }
+  }
+
+  @Test
+  fun perModelContextOverridesUnloadedContextLenReloadSignalAndLowMemoryError() = runTest {
+    val engine = StrictFakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    val modelA = model("alpha-q4.aegon", ChatTemplateFamily.QWEN35)
+    val modelB = model("beta-q4.aegon", ChatTemplateFamily.GEMMA4)
+    val reloadSignal = EngineReloadSignal()
+    val warnings = CopyOnWriteArrayList<String>()
+    val session = ServerSession(
+      engine = engine,
+      gate = EngineGate(),
+      templateFor = { FakeToolTemplate(it) },
+      installedModels = { listOf(modelA, modelB) },
+      activeModel = { modelA },
+      settings = {
+        AppSettings(
+          backend = Backend.HEXAGON,
+          contextSize = AppSettings.CONTEXT_MAX,
+          contextOverrides = mapOf(modelA.id to 16384),
+        )
+      },
+      reloadSignal = reloadSignal,
+      modelMaxContext = { _, path ->
+        when {
+          path.endsWith(modelA.id) -> 9472
+          path.endsWith(modelB.id) -> 65536
+          else -> 0
+        }
+      },
+      warnLog = { warnings += it },
+    )
+
+    val list = session.models()
+    assertEquals(9472, list.first { it.id == modelA.id }.contextLen)
+    assertEquals(65536, list.first { it.id == modelB.id }.contextLen)
+    assertEquals(9472, session.props(modelA.id).contextLen)
+    assertEquals(65536, session.props(modelB.id).contextLen)
+    assertEquals(9472, session.props(null).contextLen)
+
+    session.chat(req("First", model = modelA.id)).toList()
+    assertEquals(16384, engine.loadCalls.last().contextLen)
+
+    session.chat(req("Second", model = modelA.id)).toList()
+    assertEquals(1, engine.loadCalls.size)
+
+    reloadSignal.request(modelA.file.absolutePath)
+    session.chat(req("Reloaded", model = modelA.id)).toList()
+    assertEquals(2, engine.loadCalls.size)
+    assertNull(reloadSignal.pendingPath.value)
+
+    engine.loadError = LowMemoryLoadException(1536, "insufficient pinned headroom for MoE expert cache")
+    val (_, lowMemErr) = collectApiError(session.chat(req("Too big", model = modelB.id)))
+    assertEquals(503, lowMemErr.status)
+    assertEquals("model_load_failed", lowMemErr.code)
+    assertEquals(
+      "Not enough free memory to load '${modelB.id}', even with 1536 tokens of context. Close other apps or use a smaller model.",
+      lowMemErr.message,
+    )
+    assertTrue(warnings.any { it.contains("insufficient pinned headroom for MoE expert cache") })
+  }
+
+  @Test
+  fun busyLoadModelPreservesReloadSignalForSubsequentLoad() = runTest {
+    val engine = StrictFakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    val gate = EngineGate()
+    val m = model()
+    val reloadSignal = EngineReloadSignal()
+    val session = ServerSession(
+      engine = engine,
+      gate = gate,
+      templateFor = { FakeToolTemplate(it) },
+      installedModels = { listOf(m) },
+      activeModel = { m },
+      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 8192) },
+      reloadSignal = reloadSignal,
+    )
+
+    session.chat(req("Initial", model = m.id)).toList()
+    assertEquals(1, engine.loadCalls.size)
+
+    reloadSignal.request(m.file.absolutePath)
+    val holderEntered = CompletableDeferred<Unit>()
+    val holderRelease = CompletableDeferred<Unit>()
+    val holderJob = launch {
+      gate.withEngine(EngineOwner.CHAT) {
+        holderEntered.complete(Unit)
+        holderRelease.await()
+      }
+    }
+    holderEntered.await()
+
+    try {
+      session.loadModel(m.id)
+      fail("Expected 503 server_busy when gate is held")
+    } catch (e: ApiException) {
+      assertEquals(503, e.status)
+      assertEquals("server_busy", e.code)
+    }
+    assertTrue("Busy loadModel must preserve reloadSignal", reloadSignal.isPendingFor(m.file.absolutePath))
+
+    holderRelease.complete(Unit)
+    holderJob.join()
+
+    session.chat(req("After busy", model = m.id)).toList()
+    assertEquals(2, engine.loadCalls.size)
+    assertNull(reloadSignal.pendingPath.value)
   }
 }

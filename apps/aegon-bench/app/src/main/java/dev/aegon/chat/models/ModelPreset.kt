@@ -12,10 +12,19 @@ enum class ModelFormat(val extension: String, val displayName: String) {
 }
 
 enum class ModelTier(val code: String) {
+  XS("XS"),
   S("S"),
   M("M"),
   L("L"),
   ;
+
+  val spokenSize: String
+    get() = when (this) {
+      XS -> "extra small"
+      S -> "small"
+      M -> "medium"
+      L -> "large"
+    }
 
   companion object {
     fun fromCode(code: String?): ModelTier? =
@@ -125,6 +134,7 @@ data class ModelPreset(
   val repo: String = "",
   val activeRamBytes: Long? = null,
   val isSupportedFamily: Boolean = true,
+  val formerFileNames: List<String> = emptyList(),
 ) {
   val supportsVision: Boolean
     get() = hasEmbeddedVision
@@ -313,7 +323,7 @@ object ModelCatalog {
   fun byRepo(repo: String, catalog: List<ModelPreset> = presets): ModelPreset? =
     catalog.firstOrNull { it.repo.equals(repo.trim(), ignoreCase = true) }
 
-  private val ANY_CASE_TIER_SUFFIX_REGEX = Regex("""-(s|m|l)$""", RegexOption.IGNORE_CASE)
+  private val ANY_CASE_TIER_SUFFIX_REGEX = Regex("""-(xs|s|m|l)$""", RegexOption.IGNORE_CASE)
 
   private fun hasAnyCaseTierSuffix(fileName: String): Boolean {
     val trimmed = fileName.substringAfterLast('/').trim()
@@ -330,6 +340,7 @@ object ModelCatalog {
     installed.any { item ->
       item.fileName.equals(preset.fileName, ignoreCase = true) ||
         preset.artifacts.values.any { it.fileName.equals(item.fileName, ignoreCase = true) } ||
+        preset.formerFileNames.any { it.equals(item.fileName, ignoreCase = true) } ||
         (
           item.tier == null &&
             ModelNaming.tierOfFile(item.fileName) == null &&
@@ -339,10 +350,20 @@ object ModelCatalog {
           )
     }
 
-  fun byFileName(fileName: String, catalog: List<ModelPreset> = presets): ModelPreset? =
+  fun byFileName(
+    fileName: String,
+    catalog: List<ModelPreset> = presets,
+    includeFormerFileNames: Boolean = true,
+  ): ModelPreset? =
     catalog.firstOrNull { preset ->
       preset.fileName.equals(fileName, ignoreCase = true) ||
         preset.artifacts.values.any { it.fileName.equals(fileName, ignoreCase = true) }
+    } ?: if (includeFormerFileNames) {
+      catalog.firstOrNull { preset ->
+        preset.formerFileNames.any { it.equals(fileName, ignoreCase = true) }
+      }
+    } else {
+      null
     }
 
   fun byUrl(url: String, catalog: List<ModelPreset> = presets): ModelPreset? {
@@ -381,7 +402,7 @@ object ModelCatalog {
     artifactByFileName(fileName, catalog)?.let { (preset, art) ->
       return preset.toDownloadSpec(art.profile)
     }
-    return byFileName(fileName, catalog)?.toDownloadSpec()
+    return byFileName(fileName, catalog, includeFormerFileNames = false)?.toDownloadSpec()
   }
 
   fun isVulkanOnly(fileNameOrShortName: String, catalog: List<ModelPreset> = presets): Boolean {

@@ -479,10 +479,12 @@ class AegonEngineDrafterTest {
     val vkEngine = newEngine(vkBridge)
     try {
       vkEngine.load(modelFile.absolutePath, Backend.VULKAN, contextLen = 32768)
-      assertTrue(vkBridge.modelMaxContextCalls.isEmpty())
+      assertEquals(listOf(modelFile.absolutePath), vkBridge.modelMaxContextCalls)
       assertEquals(1, vkBridge.loadCalls.size)
-      assertEquals(32768, vkEngine.state.value.contextLen)
-      assertFalse(vkEngine.state.value.isContextReduced)
+      assertEquals(9472, vkEngine.state.value.contextLen)
+      assertEquals(ContextLimit.MODEL, vkEngine.state.value.contextLimit)
+      assertTrue(vkEngine.state.value.isContextReduced)
+      assertEquals("This model reads at most 9472 tokens on Vulkan.", vkEngine.state.value.contextLimitNote())
     } finally {
       vkEngine.close()
     }
@@ -494,11 +496,12 @@ class AegonEngineDrafterTest {
     val autoEngine = newEngine(autoBridge)
     try {
       autoEngine.load(modelFile.absolutePath, Backend.AUTO, contextLen = 8192)
-      assertTrue(autoBridge.modelMaxContextCalls.isEmpty())
+      assertEquals(listOf(modelFile.absolutePath), autoBridge.modelMaxContextCalls)
       val st = autoEngine.state.value
       assertEquals(Backend.HEXAGON, st.activeBackend)
       assertEquals(4096, st.contextLen)
       assertEquals(8192, st.requestedContextLen)
+      assertEquals(ContextLimit.MODEL, st.contextLimit)
       assertTrue(st.isContextReduced)
       assertEquals("This model reads at most 4096 tokens on Hexagon.", st.contextLimitNote())
     } finally {

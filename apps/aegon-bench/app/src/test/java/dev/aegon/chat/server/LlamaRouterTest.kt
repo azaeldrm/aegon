@@ -940,12 +940,13 @@ class LlamaRouterTest {
   }
 
   @Test
-  fun forcedBackendDoesNotFallBackAndRewritesCliHintForAppUsers() = runBlocking {
+  fun forcedBackendDoesNotFallBackAndReturnsCleanLowMemoryMessage() = runBlocking {
     val pinnedErr =
       "model needs 1.2 GB of pinned memory, 1.0 GB available (MemAvailable 2.5 GB - 1.5 GB margin); try --backend cpu"
     val model = makeModel("qwen3.5-4b-q4.aegon", ChatTemplateFamily.QWEN35)
 
     for (forced in listOf(Backend.HEXAGON, Backend.VULKAN)) {
+      val warnings = CopyOnWriteArrayList<String>()
       val engine = RouterFakeEngine().apply {
         loadException = { AegonNativeException(AegonNative.STATUS_ERR_HARDWARE_FAILED, pinnedErr) }
       }
@@ -956,6 +957,7 @@ class LlamaRouterTest {
         installedModels = { listOf(model) },
         activeModel = { model },
         settings = { AppSettings(backend = forced) },
+        warnLog = { warnings += it },
       )
 
       try {
@@ -969,13 +971,11 @@ class LlamaRouterTest {
       } catch (e: ApiException) {
         assertEquals(503, e.status)
         assertEquals("model_load_failed", e.code)
-        val msg = e.message.orEmpty()
-        assertTrue("Expected pinned memory detail: $msg", msg.contains("pinned memory"))
-        assertFalse("Must not contain CLI --backend flag: $msg", msg.contains("--backend"))
-        assertTrue(
-          "Expected actionable app settings hint: $msg",
-          msg.contains("switch the backend to CPU or Auto in Aegon settings"),
+        assertEquals(
+          "Not enough free memory to load '${model.id}', even with 2048 tokens of context. Close other apps or use a smaller model.",
+          e.message,
         )
+        assertTrue(warnings.any { it.contains("pinned memory") })
       }
       assertEquals(listOf(forced), engine.loadAttempts.map { it.backend })
     }

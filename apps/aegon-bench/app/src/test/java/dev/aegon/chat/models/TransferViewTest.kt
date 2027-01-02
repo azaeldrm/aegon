@@ -56,15 +56,22 @@ class TransferViewTest {
         v.notificationText,
       ).joinToString("\n")
       assertFalse(text, banned.containsMatchIn(text))
-      assertEquals("qwen3.5-2b · S", v.name)
+      assertEquals("S · qwen3.5-2b", v.name)
     }
   }
 
   @Test
   fun theNotificationShowsTheSameProgressAsTheApp() {
     val view = TransferView.ofProgress(download(50_000_000L, 100_000_000L), TransferOrigin.DOWNLOAD)
-    assertEquals("qwen3.5-2b · S · 50 %", view.notificationTitle)
+    assertEquals("S · qwen3.5-2b · 50 %", view.notificationTitle)
     assertEquals("Downloading · 50 / 100 MB", view.notificationText)
+  }
+
+  @Test
+  fun xsTransferViewUsesTierFirstName() {
+    val copy = TransferView.ofCopy("Gemma-4-E2B-XS.aegon", 0.5f, 50, 100, 0)
+    assertEquals("XS · gemma-4-e2b", copy.name)
+    assertEquals("XS · gemma-4-e2b · 50 %", copy.notificationTitle)
   }
 
   @Test

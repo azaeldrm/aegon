@@ -361,6 +361,50 @@ class ModelUrlValidatorTest {
       assertTrue("$legacyFile should match Gemma 4 E2B (M, q4)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, legacy))
       assertFalse("$legacyFile must not match Gemma 4 E2B (S, fitq)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, legacy))
     }
+
+    val qwenXs = ModelCatalog.QWEN_35_4B_S.copy(
+      id = "qwen3.5-4b-xs",
+      displayName = "Qwen3.5-4B (XS)",
+      fileName = "Qwen3.5-4B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-4B-XS-aegon/resolve/main/Qwen3.5-4B-XS.aegon",
+      tier = ModelTier.XS,
+      minRamGb = 6,
+      repo = "AegonInfer/Qwen3.5-4B-XS-aegon",
+      artifacts = emptyMap(),
+      formerFileNames = listOf("Qwen3.5-4B-S.aegon"),
+    )
+    val gemmaXs = ModelCatalog.GEMMA_4_E2B_S.copy(
+      id = "gemma-4-e2b-xs",
+      displayName = "Gemma 4 E2B (XS)",
+      fileName = "Gemma-4-E2B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Gemma-4-E2B-XS-aegon/resolve/main/Gemma-4-E2B-XS.aegon",
+      tier = ModelTier.XS,
+      minRamGb = 6,
+      repo = "AegonInfer/Gemma-4-E2B-XS-aegon",
+      artifacts = emptyMap(),
+      formerFileNames = listOf("Gemma-4-E2B-S.aegon"),
+    )
+    val catalog = listOf(qwenXs, gemmaXs, ModelCatalog.GEMMA_4_E2B)
+
+    val oldQwenS = listOf(installedItem("Qwen3.5-4B-S.aegon", "Qwen3.5-4B", "fitq", ModelTier.S))
+    assertTrue(ModelCatalog.isInstalled(qwenXs, oldQwenS))
+    assertEquals(qwenXs.id, ModelCatalog.byFileName("Qwen3.5-4B-S.aegon", catalog)?.id)
+    assertNull(ModelCatalog.byFileName("Qwen3.5-4B-S.aegon", catalog, includeFormerFileNames = false))
+    assertNull(ModelCatalog.downloadSpecByFileName("Qwen3.5-4B-S.aegon", catalog))
+
+    assertTrue(ModelCatalog.isInstalled(gemmaXs, e2bSInstalled))
+    assertEquals(gemmaXs.id, ModelCatalog.byFileName("Gemma-4-E2B-S.aegon", catalog)?.id)
+
+    val matchedGemmaM = ModelCatalog.byFileName("Gemma-4-E2B-M.aegon", catalog)
+    assertNotNull(matchedGemmaM)
+    assertEquals("AegonInfer/Gemma-4-E2B-M-aegon", matchedGemmaM!!.repo)
+    assertEquals(ModelTier.M, matchedGemmaM.tier)
+    assertFalse(ModelCatalog.isInstalled(gemmaXs, e2bMInstalled))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, e2bMInstalled))
+
+    val lowercaseGemmaXs = listOf(installedItem("gemma-4-e2b-xs.aegon", "Gemma 4 E2B", "fitq", tier = null))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, lowercaseGemmaXs))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, lowercaseGemmaXs))
   }
 
   @Test

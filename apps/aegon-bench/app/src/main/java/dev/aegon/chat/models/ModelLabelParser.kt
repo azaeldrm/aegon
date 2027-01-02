@@ -25,7 +25,7 @@ object ModelLabelParser {
     option = RegexOption.IGNORE_CASE,
   )
 
-  private val TIER_SUFFIX_REGEX = Regex(pattern = """-(S|M|L)$""")
+  private val TIER_SUFFIX_REGEX = Regex(pattern = """-(XS|S|M|L)$""")
 
   private val GEMMA4_REGEX = Regex(
     pattern = """(?<![A-Za-z0-9])gemma[-_ .]?4(?:[-_ .]?(e\d+(?:\.\d+)?b|\d+(?:\.\d+)?b))?(?![A-Za-z0-9])""",

@@ -1,6 +1,7 @@
 package dev.aegon.chat.ui
 
 import android.content.ClipData
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -28,21 +29,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.R
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ContextLimit
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.models.CatalogState
@@ -61,10 +69,12 @@ import dev.aegon.chat.models.TransferStatus
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UrlValidationResult
 import dev.aegon.chat.models.baseShortName
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.models.profileLabel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.models.shortName
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.contextLabel
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonCard
 import dev.aegon.chat.ui.components.AegonDialog
@@ -80,11 +90,14 @@ import dev.aegon.chat.ui.components.ButtonKind
 import dev.aegon.chat.ui.components.GroupLabel
 import dev.aegon.chat.ui.components.HexBadge
 import dev.aegon.chat.ui.components.HexBadgeText
+import dev.aegon.chat.ui.components.ModelLine
+import dev.aegon.chat.ui.components.ModelLineSize
 import dev.aegon.chat.ui.components.NoticeRow
 import dev.aegon.chat.ui.components.SegmentedChoice
 import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
+import dev.aegon.chat.ui.theme.badgeStyle
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -108,6 +121,7 @@ class ModelsActions(
   val onRefreshCatalog: () -> Unit,
   val onRescan: () -> Unit,
   val onDismissNotice: () -> Unit,
+  val onOpenContext: (InstalledModel) -> Unit = {},
 )
 
 private sealed interface Confirm {
@@ -128,6 +142,9 @@ fun ModelsScreen(
   contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
   backend: Backend? = null,
   nowMs: Long = System.currentTimeMillis(),
+  contextOverrides: Map<String, Int> = emptyMap(),
+  lastFitContexts: Map<String, Int> = emptyMap(),
+  engineState: EngineState = EngineState(),
 ) {
   var confirm by remember { mutableStateOf<Confirm?>(null) }
   var showLinkDialog by rememberSaveable { mutableStateOf(false) }
@@ -189,6 +206,10 @@ fun ModelsScreen(
         ModelsPage.INSTALLED -> installed(
           state = state,
           actions = actions,
+          contextSize = contextSize,
+          contextOverrides = contextOverrides,
+          lastFitContexts = lastFitContexts,
+          engineState = engineState,
           onBrowse = { onPageChange(ModelsPage.BROWSE) },
           onDelete = { confirm = Confirm.Delete(it) },
         )
@@ -211,7 +232,7 @@ fun ModelsScreen(
     }
   }
 
-  confirm?.let { ConfirmDialog(it, actions, onDismiss = { confirm = null }) }
+  confirm?.let { ConfirmDialog(it, state.activeModel?.id, actions, onDismiss = { confirm = null }) }
   if (showLinkDialog) {
     LinkDialog(
       catalog = state.catalogState.presets,
@@ -276,7 +297,7 @@ internal fun TransferSection(
       )
     }
   }
-  confirm?.let { ConfirmDialog(it, actions, onDismiss = { confirm = null }) }
+  confirm?.let { ConfirmDialog(it, state.activeModel?.id, actions, onDismiss = { confirm = null }) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -319,6 +340,10 @@ private fun ReadyCard(
 private fun LazyListScope.installed(
   state: ModelManagerUiState,
   actions: ModelsActions,
+  contextSize: Int,
+  contextOverrides: Map<String, Int>,
+  lastFitContexts: Map<String, Int>,
+  engineState: EngineState,
   onBrowse: () -> Unit,
   onDelete: (InstalledModel) -> Unit,
 ) {
@@ -330,6 +355,11 @@ private fun LazyListScope.installed(
       model = model,
       isActive = model.id == state.activeModel?.id,
       canDelete = !state.isInUse(model.id),
+      contextSize = contextSize,
+      contextOverrides = contextOverrides,
+      lastFitContexts = lastFitContexts,
+      engineState = engineState,
+      onOpenContext = { actions.onOpenContext(model) },
       onMakeActive = { actions.onSelectModel(model.id) },
       onDelete = { onDelete(model) },
     )
@@ -421,6 +451,11 @@ private fun InstalledCard(
   model: InstalledModel,
   isActive: Boolean,
   canDelete: Boolean,
+  contextSize: Int,
+  contextOverrides: Map<String, Int>,
+  lastFitContexts: Map<String, Int>,
+  engineState: EngineState,
+  onOpenContext: () -> Unit,
   onMakeActive: () -> Unit,
   onDelete: () -> Unit,
 ) {
@@ -435,8 +470,8 @@ private fun InstalledCard(
       },
       highlighted = isActive,
       badge = model.tier?.code,
-      badgeStyle = if (model.tier != null) AegonType.backend else AegonType.badge,
-      badgeDescription = model.tier?.let { "Size ${it.code}" },
+      badgeStyle = model.tier?.badgeStyle ?: AegonType.badge,
+      badgeDescription = model.tier?.let { "Size ${it.spokenSize}" },
     ) {
       if (isActive) StateText("Active", c.signalText)
     }
@@ -448,14 +483,112 @@ private fun InstalledCard(
         AegonTag("GPU only")
       }
     }
-    FlowRow(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
-      if (!isActive) AegonButton("Make active", onMakeActive, small = true)
+    InstalledActionsRow(
+      leading = {
+        ContextLink(
+          model = model,
+          contextSize = contextSize,
+          contextOverrides = contextOverrides,
+          lastFitContexts = lastFitContexts,
+          engineState = engineState,
+          onOpenContext = onOpenContext,
+        )
+      },
+      trailing = {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
+          if (!isActive) AegonButton("Make active", onMakeActive, small = true)
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun InstalledActionsRow(
+  leading: @Composable () -> Unit,
+  trailing: @Composable () -> Unit,
+) {
+  Layout(
+    modifier = Modifier.fillMaxWidth(),
+    contents = listOf(leading, trailing),
+  ) { (leadingMeasurables, trailingMeasurables), constraints ->
+    val gapPx = 8.dp.roundToPx()
+    val maxW = constraints.maxWidth
+    val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+    val leadingPlaceable = leadingMeasurables.first().measure(childConstraints)
+    val trailingPlaceable = trailingMeasurables.first().measure(childConstraints)
+    val sameLine = leadingPlaceable.width + gapPx + trailingPlaceable.width <= maxW
+    if (sameLine) {
+      val h = maxOf(leadingPlaceable.height, trailingPlaceable.height)
+      layout(maxW, h) {
+        leadingPlaceable.placeRelative(0, (h - leadingPlaceable.height) / 2)
+        trailingPlaceable.placeRelative(maxW - trailingPlaceable.width, (h - trailingPlaceable.height) / 2)
+      }
+    } else {
+      val h = leadingPlaceable.height + gapPx + trailingPlaceable.height
+      layout(maxW, h) {
+        leadingPlaceable.placeRelative(0, 0)
+        trailingPlaceable.placeRelative(maxW - trailingPlaceable.width, leadingPlaceable.height + gapPx)
+      }
     }
+  }
+}
+
+@Composable
+private fun ContextLink(
+  model: InstalledModel,
+  contextSize: Int,
+  contextOverrides: Map<String, Int>,
+  lastFitContexts: Map<String, Int>,
+  engineState: EngineState,
+  onOpenContext: () -> Unit,
+) {
+  val c = Aegon.colors
+  val isOwn = model.id in contextOverrides
+  val choice = contextOverrides[model.id] ?: contextSize
+  val isLoadedMatch = engineState.isLoaded &&
+    engineState.loadedModelPath == model.file.absolutePath &&
+    engineState.requestedContextLen == choice
+  val lastFit = lastFitContexts[model.id]
+  val valueText = when {
+    isLoadedMatch && choice == AppSettings.CONTEXT_MAX -> "Max · ${engineState.contextLen}"
+    isLoadedMatch && engineState.contextLimit == ContextLimit.MEMORY ->
+      "${contextLabel(choice)} → ${engineState.contextLen}"
+    !isLoadedMatch && choice == AppSettings.CONTEXT_MAX && lastFit != null -> "Max · $lastFit"
+    else -> contextLabel(choice)
+  }
+  val spoken = when {
+    isLoadedMatch && engineState.contextLimit == ContextLimit.MEMORY && choice != AppSettings.CONTEXT_MAX ->
+      "Context length ${contextLabel(choice)}, running at ${engineState.contextLen} to fit free memory. Change"
+    isLoadedMatch && choice == AppSettings.CONTEXT_MAX ->
+      "Context length Max, running at ${engineState.contextLen}. Change"
+    !isLoadedMatch && choice == AppSettings.CONTEXT_MAX && lastFit != null ->
+      "Context length Max, last fit $lastFit, ${if (isOwn) "set for this model" else "default"}. Change"
+    isOwn -> "Context length ${contextLabel(choice)}, set for this model. Change"
+    else -> "Context length ${contextLabel(choice)}, default. Change"
+  }
+  Row(
+    modifier = Modifier
+      .clickable(role = Role.Button, onClick = onOpenContext)
+      .heightIn(min = 34.dp)
+      .clearAndSetSemantics { contentDescription = spoken },
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = buildAnnotatedString {
+        withStyle(SpanStyle(color = c.textMuted)) { append("ctx ") }
+        withStyle(SpanStyle(color = if (isOwn) c.text else c.textMuted)) { append(valueText) }
+      },
+      style = AegonType.monoValue,
+      maxLines = 1,
+      softWrap = false,
+    )
+    AegonIcon(R.drawable.ic_chevron, null, size = 14.dp, tint = c.textMuted)
   }
 }
 
@@ -522,16 +655,17 @@ private fun LazyListScope.browse(
   }
   item(key = "tiers") {
     SegmentedChoice(
-      options = listOf(null, ModelTier.S, ModelTier.M, ModelTier.L),
+      options = listOf(null) + ModelTier.entries,
       selected = selectedTier,
       onSelect = onSelectTier,
       label = { it?.code ?: "All" },
       description = {
         when (it) {
           null -> "All sizes"
-          ModelTier.S -> "S, 6 to 8 GB phones"
-          ModelTier.M -> "M, 12 GB phones"
-          ModelTier.L -> "L, flagship phones"
+          ModelTier.XS -> "Extra small, 6 GB phones"
+          ModelTier.S -> "Small, 8 GB phones"
+          ModelTier.M -> "Medium, 12 GB phones"
+          ModelTier.L -> "Large, 16 GB and up"
         }
       },
       modifier = Modifier.fillMaxWidth(),
@@ -545,6 +679,7 @@ private fun LazyListScope.browse(
   val matchedAnyTier = if (selectedTier == null) matchedInTier else all.filter { it.matches(query) }
   val shown = matchedInTier.filter { !onlyFitting || it.fits }
   val hiddenCount = matchedInTier.size - shown.size
+  val ownTier = phoneTier(device.totalRamBytes)
 
   for (tier in ModelTier.entries) {
     val tierEntries = shown
@@ -552,7 +687,18 @@ private fun LazyListScope.browse(
       .sortedBy { it.sizeBytes }
     if (tierEntries.isEmpty()) continue
     item(key = "tier-${tier.code}") {
-      GroupLabel(tierHeader(tier))
+      Column {
+        GroupLabel(
+          text = tierHeader(tier),
+          trailing = if (tier == ownTier) "This phone" else null,
+        )
+        Text(
+          text = tierSubtitle(tier),
+          style = AegonType.caption,
+          color = Aegon.colors.textMuted,
+          modifier = Modifier.padding(top = 6.dp),
+        )
+      }
     }
     items(tierEntries, key = { it.preset.repo.ifBlank { it.preset.fileName } }) { entry ->
       BrowseCard(
@@ -679,7 +825,7 @@ private data class BrowseEntry(
     val text = "${preset.baseShortName} ${preset.displayName} $about$tags".lowercase(Locale.US)
     val tierCode = preset.tier.code.lowercase(Locale.US)
     return words.all { word ->
-      if (word == "s" || word == "m" || word == "l") {
+      if (word == "xs" || word == "s" || word == "m" || word == "l") {
         word == tierCode
       } else {
         word in text
@@ -688,27 +834,48 @@ private data class BrowseEntry(
   }
 }
 
-private fun tierHeader(tier: ModelTier): String = when (tier) {
-  ModelTier.S -> "S · 6–8 GB phones"
-  ModelTier.M -> "M · 12 GB phones"
-  ModelTier.L -> "L · Flagship 12–16 GB+"
+private fun phoneTier(totalRamBytes: Long): ModelTier {
+  val gb = DeviceFit.reportedRamGb(totalRamBytes)
+  return when {
+    gb < 8 -> ModelTier.XS
+    gb < 12 -> ModelTier.S
+    gb < 16 -> ModelTier.M
+    else -> ModelTier.L
+  }
 }
 
-private fun browseDescription(preset: ModelPreset): String = when (preset.id) {
-  "lfm3-1.7b" -> "Liquid LFM3 · fastest replies"
-  "minicpm5-2b" -> "OpenBMB MiniCPM5 · compact"
-  "qwen3.5-2b" -> "Qwen 3.5 · fast"
-  "granite-4.2-3b" -> "IBM Granite 4.2 · crisp and capable"
-  "nemotron-dory2.0-4b-s" -> "NVIDIA Nemotron · smaller build"
+private fun tierHeader(tier: ModelTier): String = when (tier) {
+  ModelTier.XS -> "XS · 6 GB phones"
+  ModelTier.S -> "S · 8 GB phones"
+  ModelTier.M -> "M · 12 GB phones"
+  ModelTier.L -> "L · 16 GB+ flagships"
+}
+
+private fun tierSubtitle(tier: ModelTier): String = when (tier) {
+  ModelTier.XS -> "Small models and the lightest builds"
+  ModelTier.S -> "Mid-size models, compact builds"
+  ModelTier.M -> "Higher precision and large MoE models"
+  ModelTier.L -> "Highest precision. Some also run on 12 GB"
+}
+
+internal fun browseDescription(preset: ModelPreset): String = when (preset.id) {
+  "lfm3-1.7b", "lfm3-1.7b-xs" -> "Liquid LFM3 · fastest replies"
+  "minicpm5-2b", "minicpm5-2b-xs" -> "OpenBMB MiniCPM5 · compact"
+  "qwen3.5-2b", "qwen3.5-2b-xs" -> "Qwen 3.5 · fast"
+  "granite-4.2-3b", "granite-4.2-3b-s" -> "IBM Granite 4.2 · crisp and capable"
+  "nemotron-dory2.0-4b-s", "nemotron-dory2.0-4b-xs" -> "NVIDIA Nemotron · smaller build"
   "nemotron-dory2.0-4b" -> "NVIDIA Nemotron · higher precision"
-  "qwen3.5-4b-s" -> "Qwen 3.5 · smaller build"
+  "qwen3.5-4b-s", "qwen3.5-4b-xs" -> "Qwen 3.5 · smaller build"
   "qwen3.5-4b" -> "Qwen 3.5 · higher precision"
-  "gemma-4-e2b-s" -> "Google Gemma 4 · smaller build"
+  "gemma-4-e2b-s", "gemma-4-e2b-xs" -> "Google Gemma 4 · smaller build"
   "gemma-4-e2b" -> "Google Gemma 4 · higher precision"
-  "gemma-4-e4b-m" -> "Google Gemma 4 · smaller build"
+  "gemma-4-e4b-m", "gemma-4-e4b-s" -> "Google Gemma 4 · smaller build"
   "gemma-4-e4b" -> "Google Gemma 4 · higher precision"
   "granite-4.2-8b-m" -> "IBM Granite 4.2 · smaller build"
   "granite-4.2-8b" -> "IBM Granite 4.2 · higher precision"
+  "minicpm5-15b-a2.5b-s" -> "OpenBMB MiniCPM5 · smallest build"
+  "minicpm5-15b-a2.5b-m" -> "OpenBMB MiniCPM5 · smaller build"
+  "minicpm5-15b-a2.5b-l", "minicpm5-15b-a2.5b" -> "OpenBMB MiniCPM5 · higher precision"
   "qwen4-35b-a3b-m" -> "Qwen 4 · smaller build"
   "qwen4-35b-a3b" -> "Qwen 4 · higher precision"
   else -> familyDisplayName(preset.family)
@@ -724,9 +891,6 @@ private fun familyDisplayName(family: ChatTemplateFamily): String = when (family
   ChatTemplateFamily.DORY2 -> "NVIDIA Nemotron"
   ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> ""
 }
-
-private fun contextLabel(tokens: Int): String =
-  if (tokens % 1024 == 0) "${tokens / 1024}K" else tokens.toString()
 
 private fun browseSizeText(entry: BrowseEntry): String {
   val preset = entry.preset
@@ -767,6 +931,7 @@ private fun browseEntries(
     val contextCapLabel = if (
       fits &&
       !preset.isMoE &&
+      contextSize != AppSettings.CONTEXT_MAX &&
       !DeviceFit.fitsInRam(preset, effectiveProfile, device.totalRamBytes, contextSize, backend)
     ) {
       DeviceFit.maxFittingContext(
@@ -812,8 +977,8 @@ private fun BrowseCard(
       name = entry.preset.baseShortName,
       detail = entry.about,
       badge = entry.preset.tier.code,
-      badgeStyle = AegonType.backend,
-      badgeDescription = "Size ${entry.preset.tier.code}",
+      badgeStyle = entry.preset.tier.badgeStyle,
+      badgeDescription = "Size ${entry.preset.tier.spokenSize}",
     ) {
       when {
         isInstalled -> StateText("On device", c.ok)
@@ -839,11 +1004,16 @@ private fun BrowseCard(
 }
 
 @Composable
-private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: () -> Unit) {
+private fun ConfirmDialog(
+  confirm: Confirm,
+  activeModelId: String?,
+  actions: ModelsActions,
+  onDismiss: () -> Unit,
+) {
   val c = Aegon.colors
   when (confirm) {
     is Confirm.Delete -> AegonDialog(
-      title = "Delete ${if (confirm.model.tier != null) confirm.model.shortLabel else confirm.model.shortName}?",
+      title = "Delete this model?",
       confirmLabel = "Delete",
       dismissLabel = "Keep",
       onConfirm = {
@@ -852,6 +1022,12 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
       },
       onDismiss = onDismiss,
     ) {
+      ModelLine(
+        name = confirm.model.lineName,
+        tier = confirm.model.tier,
+        active = confirm.model.id == activeModelId,
+        size = ModelLineSize.NAME,
+      )
       Text(
         "This frees ${ByteFormat.formatModelSize(confirm.model.sizeBytes)} on this device.",
         style = AegonType.row,
