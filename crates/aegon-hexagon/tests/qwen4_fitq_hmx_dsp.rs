@@ -69,6 +69,8 @@ type FnRunFitqHmxDirect = unsafe extern "C" fn(
     *const f32,
     *mut f32,
 ) -> i32;
+type FnRunHmxF32Gemm =
+    unsafe extern "C" fn(*const f32, *const f32, u32, u32, u32, *mut f32) -> i32;
 
 struct AlignedBuf {
     ptr: *mut u8,
@@ -199,6 +201,7 @@ struct HostSim {
     run_moe_batch: FnRunMoeBatch,
     run_moe_direct_batch: FnRunMoeDirectBatch,
     run_fitq_hmx_direct: FnRunFitqHmxDirect,
+    run_hmx_f32_gemm: FnRunHmxF32Gemm,
     lock: Mutex<()>,
 }
 
@@ -418,6 +421,19 @@ int test_run_fitq_hmx_direct(
     hmx_release_op_lock();
     return 0;
 }
+__attribute__((visibility("default")))
+int test_run_hmx_f32_gemm(
+    const float *w_f32,
+    const float *x_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    float *out
+) {
+    hmx_invalidate_act_cache();
+    if (!hmx_f32_eligible(rows, cols, batch)) return 0;
+    return dispatch_hmx_f32_gemm_b(w_f32, x_f32, rows, cols, batch, out);
+}
 "#;
     std::fs::write(&wrapper_path, wrapper_src).unwrap();
     let status = Command::new("cc")
@@ -462,6 +478,7 @@ int test_run_fitq_hmx_direct(
         run_moe_batch,
         run_moe_direct_batch,
         run_fitq_hmx_direct,
+        run_hmx_f32_gemm,
     ) =
         // SAFETY: symbol signatures match wrapper definitions above.
         unsafe {
@@ -482,6 +499,9 @@ int test_run_fitq_hmx_direct(
             )),
             std::mem::transmute::<*mut c_void, FnRunFitqHmxDirect>(load_sym(
                 "test_run_fitq_hmx_direct",
+            )),
+            std::mem::transmute::<*mut c_void, FnRunHmxF32Gemm>(load_sym(
+                "test_run_hmx_f32_gemm",
             )),
         )
     };
@@ -519,6 +539,7 @@ int test_run_fitq_hmx_direct(
         run_moe_batch,
         run_moe_direct_batch,
         run_fitq_hmx_direct,
+        run_hmx_f32_gemm,
         lock: Mutex::new(()),
     }
 }
@@ -1178,5 +1199,94 @@ fn f32_gemm_ab_and_conv_silu_match_reference() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn hmx_f32_router_gemm_matches_cpu_and_top8() {
+    let sim = host_sim();
+    let _guard = sim.lock.lock().unwrap();
+    // SAFETY: ensure HMX host sim is active for router GEMM tests.
+    unsafe { (sim.hmx_open)(1) };
+
+    let mut rng = Rng(0x2027_0102_0256_2048);
+    let rows = 256usize;
+    let cols = 2048usize;
+    let w_f32 = make_vec(&mut rng, rows * cols, 0.12);
+    let w_buf = AlignedBuf::from_bytes(as_bytes_slice(&w_f32));
+
+    for &batch in &[32usize, 128usize] {
+        let x_f32 = make_vec(&mut rng, batch * cols, 0.35);
+        let x_buf = AlignedBuf::from_bytes(as_bytes_slice(&x_f32));
+        let mut out_buf = AlignedBuf::zeroed(batch * rows * 4);
+
+        // SAFETY: aligned low32 buffers match router GEMM shape.
+        let rc = unsafe {
+            (sim.run_hmx_f32_gemm)(
+                w_buf.as_ptr().cast(),
+                x_buf.as_ptr().cast(),
+                rows as u32,
+                cols as u32,
+                batch as u32,
+                out_buf.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(rc, 1, "dispatch_hmx_f32_gemm_b batch={batch} returned {rc}");
+
+        let mut got = vec![0.0f32; batch * rows];
+        // SAFETY: out_buf holds batch * rows initialized f32 values.
+        unsafe {
+            std::ptr::copy_nonoverlapping(out_buf.as_ptr(), got.as_mut_ptr().cast(), got.len() * 4);
+        }
+
+        let mut ref_out = vec![0.0f32; batch * rows];
+        for t in 0..batch {
+            let xr = &x_f32[t * cols..(t + 1) * cols];
+            for r in 0..rows {
+                let wr = &w_f32[r * cols..(r + 1) * cols];
+                let mut acc = 0.0f64;
+                for k in 0..cols {
+                    acc += (wr[k] as f64) * (xr[k] as f64);
+                }
+                ref_out[t * rows + r] = acc as f32;
+            }
+        }
+
+        let rl2 = rel_l2(&got, &ref_out);
+        let ma = max_abs(&got, &ref_out);
+        let mut ref_max = 0.0f32;
+        for &v in &ref_out {
+            ref_max = ref_max.max(v.abs());
+        }
+        let max_rel = ma / ref_max.max(1e-6);
+        let mut top8_match = 0usize;
+        let mut worst_flip_margin = 0.0f32;
+        for t in 0..batch {
+            let mut ref_idx: Vec<usize> = (0..rows).collect();
+            let mut got_idx: Vec<usize> = (0..rows).collect();
+            ref_idx.sort_by(|&a, &b| {
+                ref_out[t * rows + b]
+                    .partial_cmp(&ref_out[t * rows + a])
+                    .unwrap()
+            });
+            got_idx.sort_by(|&a, &b| got[t * rows + b].partial_cmp(&got[t * rows + a]).unwrap());
+            let cutoff = ref_out[t * rows + ref_idx[7]];
+            for &id in &got_idx[..8] {
+                if ref_idx[..8].contains(&id) {
+                    top8_match += 1;
+                } else {
+                    worst_flip_margin = worst_flip_margin.max(cutoff - ref_out[t * rows + id]);
+                }
+            }
+        }
+        let top8_acc = (top8_match as f64) / ((batch * 8) as f64);
+        println!("hmx_f32 router {rows}x{cols}x{batch}: rel_l2={rl2:.6} max_abs={ma:.6} max_rel={max_rel:.6} top8_acc={top8_acc:.6} worst_flip_margin={worst_flip_margin:.6}");
+        assert!(rl2 < 1e-3, "batch={batch} rel_l2={rl2}");
+        assert!(max_rel < 2e-3, "batch={batch} max_rel={max_rel}");
+        assert!(top8_acc >= 0.985, "batch={batch} top8_acc={top8_acc}");
+        assert!(
+            worst_flip_margin < 2e-3,
+            "batch={batch} worst_flip_margin={worst_flip_margin}"
+        );
     }
 }

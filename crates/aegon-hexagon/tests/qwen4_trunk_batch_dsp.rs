@@ -634,6 +634,288 @@ static void check_op3_layer(uint32_t is_full_attn, uint32_t big_b, uint32_t use_
     free(ro_ref); free(ro_sp); free(mx_ref); free(mx_sp); free(h_ref); free(sh_ref); free(in_ref);
 }
 
+static void check_op5_ple_proj_batch(void) {
+    const uint32_t hs = 2048u, hc = 4u, hc_hs = hc * hs, emb_dim = 1280u;
+    const float eps = 1e-6f;
+    size_t off = 0u;
+    uint32_t key_qs_off, key_sc_off, val_qs_off, val_sc_off, norm_key_off, val_out_off;
+    slab_alloc_q4(NULL, &off, hc_hs, emb_dim, &key_qs_off, &key_sc_off, 0.001f, 0.01f);
+    slab_alloc_q4(NULL, &off, hs, emb_dim, &val_qs_off, &val_sc_off, 0.001f, 0.01f);
+    slab_alloc_f32(NULL, &off, hc_hs, &norm_key_off, 0.8f, 1.2f);
+    off = align128(off);
+    val_out_off = (uint32_t)off;
+    off = align128(off + (size_t)hs * 4u);
+    uint8_t *slab = (uint8_t *)xalloc_low32(off);
+    size_t fill_off = 0u;
+    slab_alloc_q4(slab, &fill_off, hc_hs, emb_dim, &key_qs_off, &key_sc_off, 0.001f, 0.01f);
+    slab_alloc_q4(slab, &fill_off, hs, emb_dim, &val_qs_off, &val_sc_off, 0.001f, 0.01f);
+    slab_alloc_f32(slab, &fill_off, hc_hs, &norm_key_off, 0.8f, 1.2f);
+
+    qwen4_ple_proj_desc_t P;
+    memset(&P, 0, sizeof(P));
+    P.hs = hs;
+    P.hc = hc;
+    P.emb_dim = emb_dim;
+    P.eps = eps;
+    P.ple_slab_va = (uint32_t)(uintptr_t)slab;
+    P.norm_key_off = norm_key_off;
+    P.key_qs_off = key_qs_off;
+    P.key_sc_off = key_sc_off;
+    P.val_qs_off = val_qs_off;
+    P.val_sc_off = val_sc_off;
+    P.val_out_off = val_out_off;
+
+    const uint32_t max_b = 256u;
+    float *embs = (float *)xalloc_low32((size_t)max_b * emb_dim * 4u);
+    fill_f32(embs, (size_t)max_b * emb_dim, -0.5f, 0.5f);
+
+    float *kn_hmx = (float *)xalloc_low32((size_t)max_b * hc_hs * 4u);
+    float *vl_hmx = (float *)xalloc_low32((size_t)max_b * hs * 4u);
+    float *kn_hvx = (float *)xalloc_low32((size_t)max_b * hc_hs * 4u);
+    float *vl_hvx = (float *)xalloc_low32((size_t)max_b * hs * 4u);
+    float *kn_256 = (float *)xalloc_low32((size_t)max_b * hc_hs * 4u);
+    float *vl_256 = (float *)xalloc_low32((size_t)max_b * hs * 4u);
+    float *k_ref  = (float *)calloc((size_t)max_b * hc_hs, sizeof(float));
+    float *kn_ref = (float *)calloc((size_t)max_b * hc_hs, sizeof(float));
+    float *vl_ref = (float *)calloc((size_t)max_b * hs, sizeof(float));
+
+    uint32_t batches[3] = { 7u, 128u, 256u };
+    for (uint32_t bi = 0u; bi < 3u; bi++) {
+        uint32_t b = batches[bi];
+        qwen4_prefill_desc_t D;
+        memset(&D, 0, sizeof(D));
+        D.op_code = 5u;
+        D.batch = b;
+        D.hs = hs;
+        D.hc = hc;
+
+        uint64_t stats[4] = { 0u, 0u, 0u, 0u };
+        remote_arg pra[6];
+        pra[0].buf.pv = &D; pra[0].buf.nLen = sizeof(D);
+        pra[1].buf.pv = &P; pra[1].buf.nLen = sizeof(P);
+        pra[2].buf.pv = embs; pra[2].buf.nLen = (uint32_t)((size_t)b * emb_dim * 4u);
+
+        memset(g_q4p_prof_ticks, 0, sizeof(g_q4p_prof_ticks));
+        g_q4p_prof_enabled = 1u;
+
+        dsp_init_hmx(1u);
+        D.flags = Q4P_FLAG_TRUNK_HMX;
+        pra[3].buf.pv = (b == 256u) ? kn_256 : kn_hmx;
+        pra[3].buf.nLen = (uint32_t)((size_t)b * hc_hs * 4u);
+        pra[4].buf.pv = stats; pra[4].buf.nLen = sizeof(stats);
+        pra[5].buf.pv = (b == 256u) ? vl_256 : vl_hmx;
+        pra[5].buf.nLen = (uint32_t)((size_t)b * hs * 4u);
+        int rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(16u, 3u, 3u), pra);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL op5 HMX (B=%u) rc=%d\n", b, rc);
+            exit(1);
+        }
+        if (g_q4p_prof_ticks[Q4PT_DSP_LAYERS] != 0u) {
+            fprintf(stderr, "FAIL op5 inflated Q4PT_DSP_LAYERS=%llu\n",
+                    (unsigned long long)g_q4p_prof_ticks[Q4PT_DSP_LAYERS]);
+            exit(1);
+        }
+        g_q4p_prof_enabled = 0u;
+
+        if (b != 256u) {
+            dsp_init_hmx(0u);
+            D.flags = 0u;
+            pra[3].buf.pv = kn_hvx;
+            pra[5].buf.pv = vl_hvx;
+            rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(16u, 3u, 3u), pra);
+            if (rc != 0) {
+                fprintf(stderr, "FAIL op5 HVX (B=%u) rc=%d\n", b, rc);
+                exit(1);
+            }
+        }
+
+        if (b == 128u) {
+            uint32_t ng = emb_dim >> 5;
+            const uint8_t *kqs = slab + key_qs_off;
+            const uint16_t *ksc = (const uint16_t *)(slab + key_sc_off);
+            const uint8_t *vqs = slab + val_qs_off;
+            const uint16_t *vsc = (const uint16_t *)(slab + val_sc_off);
+            const float *nw = (const float *)(slab + norm_key_off);
+            for (uint32_t t = 0u; t < 4u; t++) {
+                const float *et = embs + (size_t)t * emb_dim;
+                for (uint32_t r = 0u; r < hc_hs; r++) {
+                    float acc = 0.0f;
+                    const uint8_t *qr = kqs + (size_t)r * (emb_dim >> 1);
+                    const uint16_t *sr = ksc + (size_t)r * ng;
+                    for (uint32_t g = 0u; g < ng; g++) {
+                        float s = f16_bits_to_f32(sr[g]);
+                        const uint8_t *qbg = qr + ((size_t)g << 4);
+                        const float *xg = et + ((size_t)g << 5);
+                        for (uint32_t i = 0u; i < 16u; i++) {
+                            uint8_t byte = qbg[i];
+                            acc += (float)((int32_t)(byte & 0x0fu) - 8) * s * xg[i];
+                            acc += (float)((int32_t)(byte >> 4) - 8) * s * xg[16u + i];
+                        }
+                    }
+                    k_ref[(size_t)t * hc_hs + r] = acc;
+                }
+                for (uint32_t s = 0u; s < hc; s++) {
+                    size_t o = ((size_t)t * hc + s) * hs;
+                    dsp_rmsnorm(k_ref + o, nw + (size_t)s * hs, hs, eps, kn_ref + o);
+                }
+                for (uint32_t r = 0u; r < hs; r++) {
+                    float acc = 0.0f;
+                    const uint8_t *qr = vqs + (size_t)r * (emb_dim >> 1);
+                    const uint16_t *sr = vsc + (size_t)r * ng;
+                    for (uint32_t g = 0u; g < ng; g++) {
+                        float s = f16_bits_to_f32(sr[g]);
+                        const uint8_t *qbg = qr + ((size_t)g << 4);
+                        const float *xg = et + ((size_t)g << 5);
+                        for (uint32_t i = 0u; i < 16u; i++) {
+                            uint8_t byte = qbg[i];
+                            acc += (float)((int32_t)(byte & 0x0fu) - 8) * s * xg[i];
+                            acc += (float)((int32_t)(byte >> 4) - 8) * s * xg[16u + i];
+                        }
+                    }
+                    vl_ref[(size_t)t * hs + r] = acc;
+                }
+            }
+            float dk_hmx = max_rel_err(kn_hmx, kn_ref, (size_t)4u * hc_hs);
+            float dv_hmx = max_rel_err(vl_hmx, vl_ref, (size_t)4u * hs);
+            float dk_hvx = max_rel_err(kn_hvx, kn_ref, (size_t)4u * hc_hs);
+            float dv_hvx = max_rel_err(vl_hvx, vl_ref, (size_t)4u * hs);
+            if (dk_hmx > 0.03f || dv_hmx > 0.03f || dk_hvx > 0.03f || dv_hvx > 0.03f) {
+                fprintf(stderr, "FAIL op5 ref B=128: dk_hmx=%g dv_hmx=%g dk_hvx=%g dv_hvx=%g\n",
+                        dk_hmx, dv_hmx, dk_hvx, dv_hvx);
+                g_any_fail = 1;
+            } else {
+                printf("PASS op5 PLE proj B=128 (dk_hmx=%.5f dv_hmx=%.5f dk_hvx=%.5f dv_hvx=%.5f)\n",
+                       dk_hmx, dv_hmx, dk_hvx, dv_hvx);
+            }
+        } else if (b == 7u) {
+            float dk = max_abs_diff(kn_hmx, kn_hvx, (size_t)b * hc_hs);
+            float dv = max_abs_diff(vl_hmx, vl_hvx, (size_t)b * hs);
+            if (dk != 0.0f || dv != 0.0f) {
+                fprintf(stderr, "FAIL op5 B=7 fallback mismatch: dk=%g dv=%g\n", dk, dv);
+                g_any_fail = 1;
+            } else {
+                printf("PASS op5 PLE proj B=7 fallback exact\n");
+            }
+        } else if (b == 256u) {
+            dsp_init_hmx(1u);
+            D.batch = 128u;
+            D.flags = Q4P_FLAG_TRUNK_HMX;
+            for (uint32_t s_off = 0u; s_off < 256u; s_off += 128u) {
+                pra[2].buf.pv = embs + (size_t)s_off * emb_dim;
+                pra[2].buf.nLen = (uint32_t)((size_t)128u * emb_dim * 4u);
+                pra[3].buf.pv = kn_hmx + (size_t)s_off * hc_hs;
+                pra[3].buf.nLen = (uint32_t)((size_t)128u * hc_hs * 4u);
+                pra[5].buf.pv = vl_hmx + (size_t)s_off * hs;
+                pra[5].buf.nLen = (uint32_t)((size_t)128u * hs * 4u);
+                rc = aegon_dsp_skel_handle_invoke(1u, MAKE_SCALAR(16u, 3u, 3u), pra);
+                if (rc != 0) exit(1);
+            }
+            float dk = max_abs_diff(kn_256, kn_hmx, (size_t)256u * hc_hs);
+            float dv = max_abs_diff(vl_256, vl_hmx, (size_t)256u * hs);
+            if (dk != 0.0f || dv != 0.0f) {
+                fprintf(stderr, "FAIL op5 B=256 vs 128+128: dk=%g dv=%g\n", dk, dv);
+                g_any_fail = 1;
+            } else {
+                printf("PASS op5 PLE proj B=256 single-call exact vs 128+128\n");
+            }
+        }
+    }
+
+    xfree_low32(slab, off);
+    xfree_low32(embs, (size_t)max_b * emb_dim * 4u);
+    xfree_low32(kn_hmx, (size_t)max_b * hc_hs * 4u);
+    xfree_low32(vl_hmx, (size_t)max_b * hs * 4u);
+    xfree_low32(kn_hvx, (size_t)max_b * hc_hs * 4u);
+    xfree_low32(vl_hvx, (size_t)max_b * hs * 4u);
+    xfree_low32(kn_256, (size_t)max_b * hc_hs * 4u);
+    xfree_low32(vl_256, (size_t)max_b * hs * 4u);
+    free(k_ref); free(kn_ref); free(vl_ref);
+}
+
+static void check_op3_fused_big(uint32_t is_full_attn, uint32_t load_h_in) {
+    const uint32_t hs = 2048u, hc = 4u, hc_hs = hc * hs, big_b = 256u;
+    uint8_t *slab = NULL, *state_init = NULL;
+    size_t slab_sz = 0u, state_sz = 0u;
+    qwen4_layer_desc_t L;
+    build_slab_and_layer(is_full_attn, &slab, &slab_sz, &state_init, &state_sz, &L);
+    if (!is_full_attn) fill_f32((float *)state_init, state_sz / 4u, -0.05f, 0.05f);
+
+    uint8_t *state_split = (uint8_t *)xalloc_low32(state_sz);
+    uint8_t *state_fused = (uint8_t *)xalloc_low32(state_sz);
+    memcpy(state_split, state_init, state_sz);
+    memcpy(state_fused, state_init, state_sz);
+
+    float *aux = (float *)xalloc_low32((size_t)big_b * 128u * 4u);
+    float *h_in = (float *)xalloc_low32((size_t)big_b * hc_hs * 4u);
+    fill_f32(h_in, (size_t)big_b * hc_hs, -0.5f, 0.5f);
+    for (uint32_t t = 0u; t < big_b; t++) {
+        for (uint32_t i = 0u; i < 64u; i++) {
+            float ang = (float)t * 0.03f / powf(10000.0f, (float)i / 32.0f);
+            aux[(size_t)t * 128u + i] = cosf(ang);
+            aux[(size_t)t * 128u + 64u + i] = sinf(ang);
+        }
+    }
+
+    qwen4_route_out_t *ro_split = (qwen4_route_out_t *)calloc(big_b, sizeof(qwen4_route_out_t));
+    qwen4_route_out_t *ro_fused = (qwen4_route_out_t *)calloc(big_b, sizeof(qwen4_route_out_t));
+    float *mx_split = (float *)calloc((size_t)big_b * hs, sizeof(float));
+    float *mx_fused = (float *)calloc((size_t)big_b * hs, sizeof(float));
+    float *h_split  = (float *)calloc((size_t)big_b * hc_hs, sizeof(float));
+    float *sh_split = (float *)calloc((size_t)big_b * hs, sizeof(float));
+    float *in_split = (float *)calloc((size_t)big_b * hc, sizeof(float));
+
+    uint32_t flags = (load_h_in ? 1u : 0u) | 2u | Q4P_FLAG_FITQ | Q4P_FLAG_TRUNK_HMX;
+    q4p_layout_t lay;
+    if (q4p_big_layout_ex(big_b, hs, hc, 0u, 1u, &lay) != 0) exit(3);
+
+    dsp_init_hmx(1u);
+    if (!load_h_in) memcpy(lay.h_streams_b, h_in, (size_t)big_b * hc_hs * 4u);
+    L.state_dsp_va = (uint32_t)(uintptr_t)state_split;
+    for (uint32_t off = 0u; off < big_b; off += 128u) {
+        L.pos = off;
+        int rc = invoke_op3(&L, flags, big_b, off, 128u, aux + (size_t)off * 128u, h_in + (size_t)off * hc_hs, ro_split + off, mx_split + (size_t)off * hs);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL op3 split 128+128 (attn=%u load_h=%u off=%u) rc=%d\n", is_full_attn, load_h_in, off, rc);
+            exit(1);
+        }
+    }
+    memcpy(h_split, lay.h_streams_b, (size_t)big_b * hc_hs * 4u);
+    memcpy(sh_split, lay.shexp_out_b, (size_t)big_b * hs * 4u);
+    memcpy(in_split, lay.ffn_inj_b, (size_t)big_b * hc * 4u);
+
+    dsp_init_hmx(1u);
+    if (!load_h_in) memcpy(lay.h_streams_b, h_in, (size_t)big_b * hc_hs * 4u);
+    L.state_dsp_va = (uint32_t)(uintptr_t)state_fused;
+    L.pos = 0u;
+    int rc = invoke_op3(&L, flags, big_b, 0u, big_b, aux, h_in, ro_fused, mx_fused);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL op3 fused B=256 (attn=%u load_h=%u) rc=%d\n", is_full_attn, load_h_in, rc);
+        exit(1);
+    }
+
+    float d_mx = max_abs_diff(mx_fused, mx_split, (size_t)big_b * hs);
+    float d_h  = max_abs_diff(lay.h_streams_b, h_split, (size_t)big_b * hc_hs);
+    float d_sh = max_abs_diff(lay.shexp_out_b, sh_split, (size_t)big_b * hs);
+    float d_in = max_abs_diff(lay.ffn_inj_b, in_split, (size_t)big_b * hc);
+    int ro_diff = memcmp(ro_fused, ro_split, (size_t)big_b * sizeof(qwen4_route_out_t));
+    int st_diff = is_full_attn ? 0 : memcmp(state_fused, state_split, state_sz);
+    if (d_mx != 0.0f || d_h != 0.0f || d_sh != 0.0f || d_in != 0.0f || ro_diff != 0 || st_diff != 0) {
+        fprintf(stderr, "FAIL op3 fused B=256 vs 128+128 (attn=%u load_h=%u): d_mx=%g d_h=%g d_sh=%g d_in=%g ro=%d st=%d\n",
+                is_full_attn, load_h_in, d_mx, d_h, d_sh, d_in, ro_diff, st_diff);
+        g_any_fail = 1;
+    } else {
+        printf("PASS op3 fused B=256 exact vs 128+128 (attn=%u load_h=%u)\n", is_full_attn, load_h_in);
+    }
+
+    xfree_low32(slab, slab_sz);
+    xfree_low32(state_init, state_sz);
+    xfree_low32(state_split, state_sz);
+    xfree_low32(state_fused, state_sz);
+    xfree_low32(aux, (size_t)big_b * 128u * 4u);
+    xfree_low32(h_in, (size_t)big_b * hc_hs * 4u);
+    free(ro_split); free(ro_fused); free(mx_split); free(mx_fused); free(h_split); free(sh_split); free(in_split);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -652,6 +934,12 @@ int main(void) {
     check_op3_layer(1u, 64u, 0u, 0u);
     check_op3_layer(1u, 128u, 0u, 0u);
     check_op3_layer(1u, 64u, 1u, 1u);
+
+    check_op5_ple_proj_batch();
+    check_op3_fused_big(0u, 1u);
+    check_op3_fused_big(0u, 0u);
+    check_op3_fused_big(1u, 1u);
+    check_op3_fused_big(1u, 0u);
 
     if (g_any_fail) return 1;
     printf("ALL PASS qwen4_trunk_batch_dsp\n");
@@ -676,7 +964,7 @@ fn qwen4_trunk_batch_single_pass_dsp() {
     let t0 = std::time::Instant::now();
     let status = Command::new("cc")
         .args([
-            "-O0",
+            "-O1",
             "-Wall",
             "-Wextra",
             "-Wno-psabi",

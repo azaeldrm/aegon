@@ -1,5 +1,170 @@
 use super::*;
 
+fn run_ple_layer_batch_core(
+    cfg: &Qwen4MoeConfig,
+    pool: &CpuPool,
+    ple_st: &mut PleState,
+    ple_w: &PleLayerWeights,
+    chunk_toks: &[u32],
+    key_n_b: &[f32],
+    val_b: &[f32],
+    h_streams_b: &mut [f32],
+) {
+    let batch = chunk_toks.len();
+    let hs = cfg.hidden_size;
+    let hc = cfg.hc_count;
+    let hc_hs = cfg.hc_hidden_size();
+    let eps = cfg.rms_norm_eps;
+    let k_sz = cfg.ple_conv_kernel;
+    assert_eq!(k_sz, 4);
+
+    for &tok in chunk_toks {
+        ple_st.prev_tokens = next_prev_tokens(cfg, tok, ple_st.prev_tokens);
+    }
+
+    let mut gv_all = vec![0.0f32; batch * hc_hs];
+    let mut gv_n_all = vec![0.0f32; batch * hc_hs];
+    let inv_sqrt_hs = 1.0 / (hs as f32).sqrt();
+
+    struct Phase1Ctx<'a> {
+        h_streams_ptr: *const f32,
+        key_n_ptr: *const f32,
+        val_ptr: *const f32,
+        gv_ptr: *mut f32,
+        gv_n_ptr: *mut f32,
+        norm_query: &'a [f32],
+        norm_conv: &'a [f32],
+        batch: usize,
+        hs: usize,
+        hc: usize,
+        hc_hs: usize,
+        eps: f32,
+        inv_sqrt_hs: f32,
+    }
+    fn phase1_worker(tid: usize, nt: usize, ctx_ptr: usize) {
+        // SAFETY: `ctx_ptr` points to `Phase1Ctx` on the caller stack for `dispatch`.
+        let ctx = unsafe { &*(ctx_ptr as *const Phase1Ctx<'_>) };
+        let mut query_n = vec![0.0f32; ctx.hc_hs];
+        let chunk = ctx.batch.div_ceil(nt);
+        let t0 = (tid * chunk).min(ctx.batch);
+        let t1 = (t0 + chunk).min(ctx.batch);
+        for t in t0..t1 {
+            let h_off = t * ctx.hc_hs;
+            let v_off = t * ctx.hs;
+            // SAFETY: each `t` is assigned to exactly one worker, so slices are disjoint.
+            unsafe {
+                let h_t = std::slice::from_raw_parts(ctx.h_streams_ptr.add(h_off), ctx.hc_hs);
+                let kn_t = std::slice::from_raw_parts(ctx.key_n_ptr.add(h_off), ctx.hc_hs);
+                let val_t = std::slice::from_raw_parts(ctx.val_ptr.add(v_off), ctx.hs);
+                let gv_t = std::slice::from_raw_parts_mut(ctx.gv_ptr.add(h_off), ctx.hc_hs);
+                let gv_n_t = std::slice::from_raw_parts_mut(ctx.gv_n_ptr.add(h_off), ctx.hc_hs);
+                group_rmsnorm(h_t, ctx.norm_query, ctx.hs, ctx.eps, &mut query_n);
+                for s in 0..ctx.hc {
+                    let off = s * ctx.hs;
+                    let mut dot = 0.0f32;
+                    for d in 0..ctx.hs {
+                        dot += kn_t[off + d] * query_n[off + d];
+                    }
+                    let g_raw = dot * ctx.inv_sqrt_hs;
+                    let g_sign = if g_raw > 0.0 {
+                        1.0
+                    } else if g_raw < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let g = g_raw.abs().max(1e-6).sqrt() * g_sign;
+                    let sig = sigmoid(g);
+                    for d in 0..ctx.hs {
+                        gv_t[off + d] = sig * val_t[d];
+                    }
+                }
+                group_rmsnorm(gv_t, ctx.norm_conv, ctx.hs, ctx.eps, gv_n_t);
+            }
+        }
+    }
+    let p1_ctx = Phase1Ctx {
+        h_streams_ptr: h_streams_b.as_ptr(),
+        key_n_ptr: key_n_b.as_ptr(),
+        val_ptr: val_b.as_ptr(),
+        gv_ptr: gv_all.as_mut_ptr(),
+        gv_n_ptr: gv_n_all.as_mut_ptr(),
+        norm_query: &ple_w.norm_query,
+        norm_conv: &ple_w.norm_conv,
+        batch,
+        hs,
+        hc,
+        hc_hs,
+        eps,
+        inv_sqrt_hs,
+    };
+    pool.dispatch(&p1_ctx, phase1_worker);
+
+    let dil = ple_st.dilation;
+    let st_len = ple_st.state_len;
+    let init_ring_pos = ple_st.ring_pos;
+
+    struct Phase2Ctx<'a> {
+        conv_hist_ptr: *mut f32,
+        h_streams_ptr: *mut f32,
+        gv_ptr: *const f32,
+        gv_n_ptr: *const f32,
+        conv1d: &'a [f32],
+        batch: usize,
+        hc_hs: usize,
+        k_sz: usize,
+        dil: usize,
+        st_len: usize,
+        init_ring_pos: usize,
+    }
+    fn phase2_worker(tid: usize, nt: usize, ctx_ptr: usize) {
+        // SAFETY: `ctx_ptr` points to `Phase2Ctx` on the caller stack for `dispatch`.
+        let ctx = unsafe { &*(ctx_ptr as *const Phase2Ctx<'_>) };
+        let chunk = ctx.hc_hs.div_ceil(nt);
+        let c0 = (tid * chunk).min(ctx.hc_hs);
+        let c1 = (c0 + chunk).min(ctx.hc_hs);
+        let mut r0 = ctx.init_ring_pos;
+        for t in 0..ctx.batch {
+            let r1 = (r0 + ctx.dil) % ctx.st_len;
+            let r2 = (r0 + 2 * ctx.dil) % ctx.st_len;
+            let h_base = t * ctx.hc_hs;
+            let p0 = r0 * ctx.hc_hs;
+            let p1 = r1 * ctx.hc_hs;
+            let p2 = r2 * ctx.hc_hs;
+            for c in c0..c1 {
+                let w = &ctx.conv1d[c * ctx.k_sz..(c + 1) * ctx.k_sz];
+                // SAFETY: each worker owns a disjoint channel range `c0..c1`.
+                unsafe {
+                    let ch0 = *ctx.conv_hist_ptr.add(p0 + c);
+                    let ch1 = *ctx.conv_hist_ptr.add(p1 + c);
+                    let ch2 = *ctx.conv_hist_ptr.add(p2 + c);
+                    let gvn = *ctx.gv_n_ptr.add(h_base + c);
+                    let gv = *ctx.gv_ptr.add(h_base + c);
+                    let conv = w[0] * ch0 + w[1] * ch1 + w[2] * ch2 + w[3] * gvn;
+                    *ctx.h_streams_ptr.add(h_base + c) += gv + silu(conv);
+                    *ctx.conv_hist_ptr.add(p0 + c) = gvn;
+                }
+            }
+            r0 = (r0 + 1) % ctx.st_len;
+        }
+    }
+    let p2_ctx = Phase2Ctx {
+        conv_hist_ptr: ple_st.conv_hist.as_mut_ptr(),
+        h_streams_ptr: h_streams_b.as_mut_ptr(),
+        gv_ptr: gv_all.as_ptr(),
+        gv_n_ptr: gv_n_all.as_ptr(),
+        conv1d: &ple_w.conv1d,
+        batch,
+        hc_hs,
+        k_sz,
+        dil,
+        st_len,
+        init_ring_pos,
+    };
+    pool.dispatch(&p2_ctx, phase2_worker);
+    ple_st.ring_pos = (init_ring_pos + batch) % st_len;
+}
+
 impl Qwen4MoeHexagonSession {
     pub(super) fn run_ple_layer(&mut self, token_id: u32, ple_w: &PleLayerWeights, prep: &NgramPrep) -> Result<(), String> {
         let model = Arc::clone(&self.model);
@@ -57,6 +222,7 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn start_ngram_prep(&self, tokens: &[u32]) -> NgramAhead {
         self.start_ngram_prep_ex(tokens, false)
     }
@@ -68,6 +234,137 @@ impl Qwen4MoeHexagonSession {
             return worker.submit(layer, tokens, st.prev_tokens, lookup_only);
         }
         NgramAhead(None)
+    }
+
+    pub(super) fn run_ple_layer_batch(
+        &mut self,
+        chunk_toks: &[u32],
+        ple_w: &PleLayerWeights,
+        key_n_b: &[f32],
+        val_b: &[f32],
+        h_streams_b: &mut [f32],
+        capture_snaps: bool,
+    ) -> Result<(), String> {
+        let batch = chunk_toks.len();
+        if batch == 0 {
+            return Ok(());
+        }
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+
+        if capture_snaps || batch < 4 {
+            for (t, &tok) in chunk_toks.iter().enumerate() {
+                let base = t * hc_hs;
+                self.h_streams
+                    .copy_from_slice(&h_streams_b[base..base + hc_hs]);
+                let prep = NgramPrep {
+                    key_n: key_n_b[base..base + hc_hs].to_vec(),
+                    val: val_b[t * hs..(t + 1) * hs].to_vec(),
+                    emb: Vec::new(),
+                };
+                self.run_ple_layer(tok, ple_w, &prep)?;
+                h_streams_b[base..base + hc_hs].copy_from_slice(&self.h_streams);
+                if capture_snaps && t + 1 < batch
+                    && let Some(ple) = &self.ple_state
+                {
+                    self.verify_ple_snaps.capture_step(t, ple);
+                }
+            }
+            return Ok(());
+        }
+
+        let t_prof = moe_prof::start();
+        let ple_st = self.ple_state.as_mut().ok_or("missing PLE state")?;
+        run_ple_layer_batch_core(cfg, &self.pool, ple_st, ple_w, chunk_toks, key_n_b, val_b, h_streams_b);
+        if let Some(t) = t_prof {
+            moe_prof::NGRAM_ROWS.add(t);
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_ple_proj_batch_dsp(
+        &mut self,
+        embs: &[f32],
+        batch: usize,
+        use_hmx: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let desc = self.model.ple_proj_desc().ok_or("missing PLE DSP descriptor")?;
+        let hs = self.model.cfg.hidden_size;
+        let hc = self.model.cfg.hc_count;
+        let hc_hs = self.model.cfg.hc_hidden_size();
+        let emb_dim = self.model.cfg.ple_embed_dim();
+        if batch == 0 || batch > Q4P_BIG_MAX_B {
+            return Err(format!("invalid PLE DSP batch {batch}"));
+        }
+        if embs.len() < batch * emb_dim {
+            return Err("PLE embedding buffer too short".into());
+        }
+        let pdesc = Qwen4PrefillDesc {
+            op_code: 5,
+            batch: batch as u32,
+            flags: if use_hmx { Q4P_FLAG_TRUNK_HMX } else { 0 },
+            hs: hs as u32,
+            hc: hc as u32,
+            inter: 0,
+            gate_bytes: 0,
+            up_bytes: 0,
+            n_groups: 0,
+            snap_dsp_va: 0,
+            snap_step_stride: 0,
+            snap_conv_off: 0,
+            snap_s_off: 0,
+            exps_had_log2: 0,
+            top_k: 0,
+            layer: Qwen4LayerDesc::default(),
+        };
+        let mut key_n = vec![0.0f32; batch * hc_hs];
+        let mut val = vec![0.0f32; batch * hs];
+        let mut stats = [0u64; 4];
+        let mut args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&pdesc as *const Qwen4PrefillDesc) as *mut c_void,
+                    n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&desc as *const Qwen4PleProjDesc) as *mut c_void,
+                    n_len: std::mem::size_of::<Qwen4PleProjDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: embs.as_ptr() as *mut c_void,
+                    n_len: batch * emb_dim * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: key_n.as_mut_ptr().cast(),
+                    n_len: batch * hc_hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: stats.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&stats),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: val.as_mut_ptr().cast(),
+                    n_len: batch * hs * 4,
+                },
+            },
+        ];
+        self.model.rpc.invoke(self.model.dsp_handle, 16, 3, 3, &mut args)?;
+        if moe_prof::on() {
+            moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[1]));
+        }
+        Ok((key_n, val))
     }
 
     pub(super) fn run_ple_proj_dsp(&mut self, emb: &[f32]) -> Result<NgramPrep, String> {
@@ -1506,5 +1803,164 @@ impl Qwen4MoeHexagonSession {
             moe_prof::STEP.add(t_step);
         }
         Ok((tok, used_top2))
+    }
+}
+
+#[cfg(test)]
+mod ple_layer_batch_tests {
+    use super::*;
+
+    fn rand_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut x = seed;
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(((x % 2001) as f32 - 1000.0) * scale);
+        }
+        v
+    }
+
+    #[test]
+    fn run_ple_layer_batch_matches_serial_bit_exact() {
+        let cfg = Qwen4MoeConfig {
+            vocab_size: 32,
+            hidden_size: 64,
+            num_hidden_layers: 2,
+            hc_count: 4,
+            hc_lowrank: 16,
+            num_attention_heads: 2,
+            num_key_value_heads: 2,
+            head_dim: 32,
+            rotary_dim: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![true, false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 1,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 16,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: 8,
+            num_experts_per_tok: 2,
+            moe_intermediate_size: 32,
+            shared_expert_intermediate_size: 32,
+            ple_layers: vec![1],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 0,
+            ple_layer_multipliers: vec![17, 31, 47],
+            ple_head_offsets: vec![0, 4, 8, 12],
+            ple_head_vocab_sizes: vec![4, 4, 4, 4],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![0],
+        };
+        let hs = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let hc_hs = cfg.hc_hidden_size();
+        let dil = 3usize;
+        let st_len = (cfg.ple_conv_kernel - 1) * dil + 1;
+        let ple_w = PleLayerWeights {
+            key_proj: String::new(),
+            value_proj: String::new(),
+            norm_key: vec![1.0; hc_hs],
+            norm_query: rand_f32(hc_hs, 0x1111_2222, 0.001)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect(),
+            norm_conv: rand_f32(hc_hs, 0x3333_4444, 0.001)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect(),
+            conv1d: rand_f32(hc_hs * cfg.ple_conv_kernel, 0x5555_6666, 0.0005),
+        };
+        let pool = CpuPool::new(4);
+        let init_hist = rand_f32(st_len * hc_hs, 0x7777_8888, 0.001);
+
+        for &batch in &[4usize, 7, 32] {
+            let chunk_toks: Vec<u32> = (0..batch).map(|i| (i % 13) as u32).collect();
+            let key_n_b = rand_f32(batch * hc_hs, 0xaaaa_0001 + batch as u64, 0.002);
+            let val_b = rand_f32(batch * hs, 0xbbbb_0001 + batch as u64, 0.002);
+            let mut h_par = rand_f32(batch * hc_hs, 0xcccc_0001 + batch as u64, 0.002);
+            let mut h_ser = h_par.clone();
+
+            let mut st_par = PleState {
+                prev_tokens: [0, 5],
+                conv_hist: init_hist.clone(),
+                ring_pos: 2,
+                state_len: st_len,
+                dilation: dil,
+            };
+            let mut st_ser = st_par.clone();
+
+            run_ple_layer_batch_core(&cfg, &pool, &mut st_par, &ple_w, &chunk_toks, &key_n_b, &val_b, &mut h_par);
+
+            let inv_sqrt_hs = 1.0 / (hs as f32).sqrt();
+            let mut qn = vec![0.0f32; hc_hs];
+            let mut gv = vec![0.0f32; hc_hs];
+            let mut gv_n = vec![0.0f32; hc_hs];
+            for (t, &tok) in chunk_toks.iter().enumerate() {
+                let base = t * hc_hs;
+                let ht = &mut h_ser[base..base + hc_hs];
+                let kn = &key_n_b[base..base + hc_hs];
+                let vl = &val_b[t * hs..(t + 1) * hs];
+                st_ser.prev_tokens = next_prev_tokens(&cfg, tok, st_ser.prev_tokens);
+                group_rmsnorm(ht, &ple_w.norm_query, hs, cfg.rms_norm_eps, &mut qn);
+                for s in 0..hc {
+                    let off = s * hs;
+                    let mut dot = 0.0f32;
+                    for d in 0..hs {
+                        dot += kn[off + d] * qn[off + d];
+                    }
+                    let g_raw = dot * inv_sqrt_hs;
+                    let g_sign = if g_raw > 0.0 {
+                        1.0
+                    } else if g_raw < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let g = g_raw.abs().max(1e-6).sqrt() * g_sign;
+                    let sig = sigmoid(g);
+                    for d in 0..hs {
+                        gv[off + d] = sig * vl[d];
+                    }
+                }
+                group_rmsnorm(&gv, &ple_w.norm_conv, hs, cfg.rms_norm_eps, &mut gv_n);
+                let r0 = st_ser.ring_pos;
+                let r1 = (r0 + dil) % st_len;
+                let r2 = (r0 + 2 * dil) % st_len;
+                let h0 = &st_ser.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs];
+                let h1 = &st_ser.conv_hist[r1 * hc_hs..(r1 + 1) * hc_hs];
+                let h2 = &st_ser.conv_hist[r2 * hc_hs..(r2 + 1) * hc_hs];
+                for c in 0..hc_hs {
+                    let w = &ple_w.conv1d[c * 4..(c + 1) * 4];
+                    let conv = w[0] * h0[c] + w[1] * h1[c] + w[2] * h2[c] + w[3] * gv_n[c];
+                    ht[c] += gv[c] + silu(conv);
+                }
+                st_ser.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs].copy_from_slice(&gv_n);
+                st_ser.ring_pos = (r0 + 1) % st_len;
+            }
+
+            assert_eq!(st_par.prev_tokens, st_ser.prev_tokens);
+            assert_eq!(st_par.ring_pos, st_ser.ring_pos);
+            assert_eq!(
+                h_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                h_ser.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "h_streams_b mismatch for batch={batch}"
+            );
+            assert_eq!(
+                st_par.conv_hist.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                st_ser.conv_hist.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "conv_hist mismatch for batch={batch}"
+            );
+        }
     }
 }

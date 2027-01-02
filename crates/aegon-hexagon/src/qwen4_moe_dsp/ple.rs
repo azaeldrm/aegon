@@ -39,10 +39,18 @@ fn lookup_ngram_emb_rows(
     head_dim: usize,
     emb_out: &mut [f32],
 ) -> Result<(), String> {
+    let order: Vec<usize> = if rows.len() >= 16 {
+        let mut o: Vec<usize> = (0..rows.len()).collect();
+        o.sort_unstable_by_key(|&i| rows[i]);
+        o
+    } else {
+        Vec::new()
+    };
     if rows.len() >= 2 && pool.num_threads() > 1 {
         struct LookupCtx<'a> {
             weights: &'a WeightSource,
             rows: &'a [usize],
+            order: &'a [usize],
             head_dim: usize,
             emb_ptr: *mut f32,
             err: Mutex<Option<String>>,
@@ -50,8 +58,18 @@ fn lookup_ngram_emb_rows(
         fn lookup_worker(tid: usize, nt: usize, ctx_ptr: usize) {
             // SAFETY: `ctx_ptr` points to `LookupCtx` on the caller stack for `dispatch`.
             let ctx = unsafe { &*(ctx_ptr as *const LookupCtx<'_>) };
-            let mut h = tid;
-            while h < ctx.rows.len() {
+            let n = ctx.rows.len();
+            let (start, end, step) = if !ctx.order.is_empty() {
+                let chunk = n.div_ceil(nt);
+                let s = (tid * chunk).min(n);
+                let e = (s + chunk).min(n);
+                (s, e, 1)
+            } else {
+                (tid, n, nt)
+            };
+            let mut k = start;
+            while k < end {
+                let h = if !ctx.order.is_empty() { ctx.order[k] } else { k };
                 // SAFETY: each `h` is handled by one worker, so slices in `emb_out` are disjoint.
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut(ctx.emb_ptr.add(h * ctx.head_dim), ctx.head_dim)
@@ -66,12 +84,13 @@ fn lookup_ngram_emb_rows(
                     }
                     return;
                 }
-                h += nt;
+                k += step;
             }
         }
         let ctx = LookupCtx {
             weights,
             rows,
+            order: &order,
             head_dim,
             emb_ptr: emb_out.as_mut_ptr(),
             err: Mutex::new(None),
@@ -79,6 +98,11 @@ fn lookup_ngram_emb_rows(
         pool.dispatch(&ctx, lookup_worker);
         if let Some(e) = ctx.err.into_inner().unwrap() {
             return Err(e);
+        }
+    } else if !order.is_empty() {
+        for &h in &order {
+            let dst = &mut emb_out[h * head_dim..(h + 1) * head_dim];
+            weights.lookup_row_f32("per_layer_token_embd.weight", rows[h], dst)?;
         }
     } else {
         for (&row, e) in rows.iter().zip(emb_out.chunks_exact_mut(head_dim)) {
@@ -576,11 +600,18 @@ impl NgramWorker {
                         let cfg = &model.cfg;
                         let ple_w = model.ple_weights[job.layer].as_ref().ok_or("missing PLE weights")?;
                         let mut p = job.prev;
+                        let mut hint_rows =
+                            Vec::with_capacity(job.tokens.len() * 2 * cfg.ple_heads_per_ngram);
                         for &tok in &job.tokens {
-                            for row in ngram_rows(cfg, tok, p) {
-                                model.weights.hint_row("per_layer_token_embd.weight", row);
-                            }
+                            hint_rows.extend(ngram_rows(cfg, tok, p));
                             p = next_prev_tokens(cfg, tok, p);
+                        }
+                        if hint_rows.len() >= 16 {
+                            hint_rows.sort_unstable();
+                            hint_rows.dedup();
+                        }
+                        for row in hint_rows {
+                            model.weights.hint_row("per_layer_token_embd.weight", row);
                         }
                         let out = if job.tokens.len() >= 2 {
                             if job.lookup_only {
@@ -993,5 +1024,45 @@ mod ple_batch_tests {
                 prev = next_prev_tokens(&cfg, tok, prev);
             }
         }
+    }
+
+    #[test]
+    fn lookup_sorted_order_matches_sequential_exact() {
+        let head_dim = 16usize;
+        let vocab_rows = 64usize;
+        let emb_f32 = rand_f32(vocab_rows * head_dim, 0x55aa_1234, 0.002);
+        let emb_bytes: Vec<u8> = emb_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_q4_ple_sort_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&tmp_path, ArchId::QwenMoE, b"{}", b"").unwrap();
+            wr.add_tensor(
+                "per_layer_token_embd.weight",
+                DType::F32,
+                &[vocab_rows as u64, head_dim as u64],
+                &emb_bytes,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+        let weights = WeightSource::open(&tmp_path).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let rows: Vec<usize> = (0..40).map(|i| (i * 19 + 53) % vocab_rows).collect();
+        let mut got_mt = vec![0.0f32; rows.len() * head_dim];
+        let mut got_st = vec![0.0f32; rows.len() * head_dim];
+        let mut expected = vec![0.0f32; rows.len() * head_dim];
+        let pool_mt = CpuPool::new(4);
+        let pool_st = CpuPool::new(1);
+        lookup_ngram_emb_rows(&weights, &pool_mt, &rows, head_dim, &mut got_mt).unwrap();
+        lookup_ngram_emb_rows(&weights, &pool_st, &rows, head_dim, &mut got_st).unwrap();
+        for (i, &r) in rows.iter().enumerate() {
+            expected[i * head_dim..(i + 1) * head_dim]
+                .copy_from_slice(&emb_f32[r * head_dim..(r + 1) * head_dim]);
+        }
+        assert_eq!(got_mt.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(got_st.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 }

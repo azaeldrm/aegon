@@ -1,8 +1,9 @@
 // HMX provenance:
 //   No new HMX instruction sequences or tile layouts are added in this file.
 //   It only dispatches existing helpers from `dsp/aegon_dsp/hmx_f16.inc`
-//   (`hmx_can_handle`, `hmx_mat_eligible`, `hmx_prepare_act_f32`,
-//   `hmx_invalidate_act_cache`, and `dispatch_hmx_mat_gemm_b`) and
+//   (`hmx_can_handle`, `hmx_mat_eligible`, `hmx_f32_eligible`,
+//   `hmx_prepare_act_f32`, `hmx_invalidate_act_cache`,
+//   `dispatch_hmx_mat_gemm_b`, and `dispatch_hmx_f32_gemm_b`) and
 //   `dsp/aegon_dsp/hmx_attn.inc` (`hmx_attn_can_handle` and
 //   `hmx_attn_q8_gqa`), which cite Qualcomm Hexagon HMX Programmer's
 //   Reference Manual 80-N2040-62 Rev AA, upstream LLVM a3d24e4a (Apache-2.0),
@@ -1599,24 +1600,40 @@ static int q4p_run_trunk_batch_into_ex(
     if (off > sizeof(g_prefill_l2)) return -3;
 
     const float *router_w = (const float *)(slab + L->router_f32_off);
-    if ((n_exp & 1u) == 0u) {
-        uint32_t half_e = n_exp >> 1;
-        dispatch_f32_gemm_ab_b(
-            router_w,
-            router_w + (size_t)half_e * hs,
-            mixed_in_b,
-            router_logits_b,
-            router_logits_b + half_e,
-            half_e, hs, batch, n_exp
-        );
-    } else {
-        for (uint32_t t = 0; t < batch; t++) {
-            dispatch_f32_gemv(
-                router_w, NULL,
-                mixed_in_b + (size_t)t * hs,
-                router_logits_b + (size_t)t * n_exp, NULL,
-                n_exp, hs
+    uint32_t router_hmx_ok = 0u;
+#if AEGON_HMX_ACTIVE
+    if (use_hmx && hmx_f32_eligible(n_exp, hs, batch)) {
+        int rrc = dispatch_hmx_f32_gemm_b(router_w, mixed_in_b, n_exp, hs, batch, router_logits_b);
+        if (rrc > 0) {
+            router_hmx_ok = 1u;
+        }
+#if defined(__hexagon__) && (__HVX_ARCH__ < 75)
+        else if (!hmx_is_ready()) {
+            hmx_release_op_lock();
+        }
+#endif
+    }
+#endif
+    if (!router_hmx_ok) {
+        if ((n_exp & 1u) == 0u) {
+            uint32_t half_e = n_exp >> 1;
+            dispatch_f32_gemm_ab_b(
+                router_w,
+                router_w + (size_t)half_e * hs,
+                mixed_in_b,
+                router_logits_b,
+                router_logits_b + half_e,
+                half_e, hs, batch, n_exp
             );
+        } else {
+            for (uint32_t t = 0; t < batch; t++) {
+                dispatch_f32_gemv(
+                    router_w, NULL,
+                    mixed_in_b + (size_t)t * hs,
+                    router_logits_b + (size_t)t * n_exp, NULL,
+                    n_exp, hs
+                );
+            }
         }
     }
     q4p_prof_mark(Q4PT_ROUTER);
@@ -2727,6 +2744,78 @@ static int op_replay_qwen4_deltanet(remote_arg *pra, uint32_t n_in, uint32_t n_o
     return 0;
 }
 
+static int run_qwen4_ple_proj_batch(
+    const qwen4_ple_proj_desc_t *P,
+    const float *emb_all,
+    uint32_t batch,
+    uint32_t use_hmx,
+    float *key_n_out,
+    float *val_out
+) {
+    if (!g_ctx.initialized || !qwen4_ple_proj_desc_ok(P)) return -2;
+    if (batch == 0u || batch > Q4P_TRUNK_MAX_SUB_B) return -2;
+    uint32_t hs = P->hs;
+    uint32_t hc = P->hc;
+    uint32_t hc_hs = hc * hs;
+    uint32_t emb_dim = P->emb_dim;
+    const uint8_t *slab = (const uint8_t *)(uintptr_t)P->ple_slab_va;
+
+    size_t off = 0u;
+    size_t emb_bytes = q4p_align128((size_t)batch * emb_dim * sizeof(float));
+    size_t key_bytes = q4p_align128((size_t)batch * hc_hs * sizeof(float));
+    size_t val_bytes = q4p_align128((size_t)batch * hs * sizeof(float));
+    if (off + emb_bytes + 2u * key_bytes + val_bytes > sizeof(g_prefill_l2)) return -3;
+    float *emb_tmp   = (float *)(g_prefill_l2 + off); off += emb_bytes;
+    float *key_buf   = (float *)(g_prefill_l2 + off); off += key_bytes;
+    float *key_n_tmp = (float *)(g_prefill_l2 + off); off += key_bytes;
+    float *val_tmp   = (float *)(g_prefill_l2 + off);
+
+    q4p_hvx_copy_bytes(emb_tmp, emb_all, (size_t)batch * emb_dim * sizeof(float));
+
+    const uint8_t *key_qs = slab + P->key_qs_off;
+    const uint16_t *key_sc = (const uint16_t *)(slab + P->key_sc_off);
+    const uint8_t *val_qs = slab + P->val_qs_off;
+    const uint16_t *val_sc = (const uint16_t *)(slab + P->val_sc_off);
+
+    uint32_t act_prepped = (uint32_t)q4p_hmx_try_prep_act(use_hmx, emb_tmp, batch, emb_dim);
+    uint32_t key_ok = act_prepped ? (uint32_t)q4p_hmx_try_mat_gemm_b(
+        use_hmx, MAT_DTYPE_Q4_G32, 0u, 0u,
+        key_qs, NULL, key_sc, hc_hs, emb_dim, batch, key_buf
+    ) : 0u;
+    uint32_t val_ok = act_prepped ? (uint32_t)q4p_hmx_try_mat_gemm_b(
+        use_hmx, MAT_DTYPE_Q4_G32, 0u, 0u,
+        val_qs, NULL, val_sc, hs, emb_dim, batch, val_tmp
+    ) : 0u;
+    if (!key_ok) {
+        q4p_hvx_mat_gemm_b_chunked(
+            MAT_DTYPE_Q4_G32, 0u, 0u,
+            key_qs, NULL, key_sc,
+            emb_tmp, hc_hs, emb_dim, batch, key_buf
+        );
+    }
+    if (!val_ok) {
+        q4p_hvx_mat_gemm_b_chunked(
+            MAT_DTYPE_Q4_G32, 0u, 0u,
+            val_qs, NULL, val_sc,
+            emb_tmp, hs, emb_dim, batch, val_tmp
+        );
+    }
+#if AEGON_HMX_ACTIVE
+    if (act_prepped) {
+        hmx_invalidate_act_cache();
+    }
+#endif
+
+    q4p_dispatch_hc_norm_b(
+        key_buf, (const float *)(slab + P->norm_key_off), key_n_tmp,
+        batch, hs, hc, P->eps
+    );
+
+    q4p_hvx_copy_bytes(key_n_out, key_n_tmp, (size_t)batch * hc_hs * sizeof(float));
+    q4p_hvx_copy_bytes(val_out, val_tmp, (size_t)batch * hs * sizeof(float));
+    return 0;
+}
+
 static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 1 || n_out < 1) return -1;
     const qwen4_prefill_desc_t *D = (const qwen4_prefill_desc_t *)pra[0].buf.pv;
@@ -2809,7 +2898,7 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
 
     if (n_in < 2 || n_out < 2) return -1;
     uint32_t batch = D->batch;
-    uint32_t max_b = (D->op_code == 3u || D->op_code == 4u) ? Q4P_BIG_MAX_B : Q4_PREFILL_MAX_B;
+    uint32_t max_b = (D->op_code == 3u || D->op_code == 4u || D->op_code == 5u) ? Q4P_BIG_MAX_B : Q4_PREFILL_MAX_B;
     if (batch == 0u || batch > max_b) return -2;
 
     int locked = 0;
@@ -2870,14 +2959,67 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
         uint32_t is_q3    = (D->flags & Q4P_FLAG_IS_Q3G32) != 0u;
         uint32_t is_mixed = (D->flags & Q4P_FLAG_MIXED_DTYPE) != 0u;
         uint32_t is_fitq  = (D->flags & Q4P_FLAG_FITQ) != 0u;
-        if (big_b == 0u || big_b > Q4P_BIG_MAX_B || batch > Q4P_TRUNK_MAX_SUB_B || sub_off + batch > big_b) {
+        uint32_t fused_big = (is_fitq && sub_off == 0u && batch == big_b && big_b > Q4P_TRUNK_MAX_SUB_B) ? 1u : 0u;
+        if (big_b == 0u || big_b > Q4P_BIG_MAX_B || (!fused_big && (batch > Q4P_TRUNK_MAX_SUB_B || sub_off + batch > big_b))) {
             hvx_leave(locked);
             return -2;
         }
         if (is_fitq && sub_off == 0u) g_q4p_fitq_a8_ready = 0u;
         q4p_layout_t big_lay;
         rc = q4p_big_layout_ex(big_b, D->hs, D->hc, is_mixed, is_fitq, &big_lay);
-        if (rc == 0) {
+        if (rc == 0 && fused_big) {
+            uint32_t hc_hs = D->hc * D->hs;
+            if (pra[1].buf.nLen < (size_t)big_b * 128u * sizeof(float)
+                || pra[n_in].buf.nLen < (size_t)big_b * sizeof(qwen4_route_out_t)
+                || ((D->flags & 1u) && pra[2].buf.nLen < (size_t)big_b * hc_hs * sizeof(float))) {
+                rc = -3;
+            } else {
+                const float *aux_all = (const float *)pra[1].buf.pv;
+                const float *h_in = (const float *)pra[2].buf.pv;
+                qwen4_route_out_t *ro_b = (qwen4_route_out_t *)pra[n_in].buf.pv;
+                uint32_t want_la_out = ((D->flags & 2u) && n_out >= 3u
+                    && pra[n_in + 2u].buf.nLen >= (size_t)big_b * (size_t)D->hs * sizeof(float)) ? 1u : 0u;
+                float *la_out = want_la_out ? (float *)pra[n_in + 2u].buf.pv : NULL;
+                size_t scratch_off = big_lay.scratch_off + q4p_align128((size_t)big_b * D->hs * 4u);
+                if (scratch_off >= sizeof(g_prefill_l2)) {
+                    rc = -3;
+                } else {
+                    for (uint32_t s_off = 0u; s_off < big_b; s_off += Q4P_TRUNK_MAX_SUB_B) {
+                        uint32_t sb = big_b - s_off;
+                        if (sb > Q4P_TRUNK_MAX_SUB_B) sb = Q4P_TRUNK_MAX_SUB_B;
+                        qwen4_prefill_desc_t sD = *D;
+                        sD.batch = sb;
+                        sD.up_bytes = s_off;
+                        sD.layer.pos = D->layer.pos + s_off;
+                        q4p_layout_t sub_lay;
+                        sub_lay.h_streams_b = big_lay.h_streams_b + (size_t)s_off * hc_hs;
+                        sub_lay.mixed_in_b  = big_lay.mixed_in_b + (size_t)s_off * D->hs;
+                        sub_lay.shexp_out_b = big_lay.shexp_out_b + (size_t)s_off * D->hs;
+                        sub_lay.ffn_inj_b   = big_lay.ffn_inj_b + (size_t)s_off * D->hc;
+                        sub_lay.q2g_table   = big_lay.q2g_table;
+                        sub_lay.q3g_table   = NULL;
+                        sub_lay.scratch_off = scratch_off;
+                        const float *h_in_s = (D->flags & 1u) ? (h_in + (size_t)s_off * hc_hs) : NULL;
+                        rc = q4p_run_trunk_batch_into_ex(
+                            &sD,
+                            aux_all + (size_t)s_off * 128u,
+                            h_in_s,
+                            ro_b + s_off,
+                            &sub_lay,
+                            0u
+                        );
+                        if (rc != 0) break;
+                        if (want_la_out) {
+                            __builtin_memcpy(
+                                la_out + (size_t)s_off * D->hs,
+                                sub_lay.mixed_in_b,
+                                (size_t)sb * (size_t)D->hs * sizeof(float)
+                            );
+                        }
+                    }
+                }
+            }
+        } else if (rc == 0) {
             q4p_layout_t sub_lay;
             sub_lay.h_streams_b = big_lay.h_streams_b + (size_t)sub_off * D->hc * D->hs;
             sub_lay.mixed_in_b  = is_fitq ? (big_lay.mixed_in_b + (size_t)sub_off * D->hs) : big_lay.mixed_in_b;
@@ -2927,6 +3069,46 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
             if (rc == 0 && (D->flags & 4u)) {
                 float *h_out = (float *)pra[n_in].buf.pv;
                 __builtin_memcpy(h_out, big_lay.h_streams_b, (size_t)batch * D->hc * D->hs * sizeof(float));
+            }
+        }
+    } else if (D->op_code == 5u) {
+        if (n_in < 3u || n_out < 3u) {
+            hvx_leave(locked);
+            return -1;
+        }
+        if (pra[1].buf.nLen < sizeof(qwen4_ple_proj_desc_t)) {
+            rc = -3;
+        } else {
+            const qwen4_ple_proj_desc_t *P = (const qwen4_ple_proj_desc_t *)pra[1].buf.pv;
+            if (!qwen4_ple_proj_desc_ok(P)) {
+                rc = -2;
+            } else {
+                uint32_t hc_hs = P->hc * P->hs;
+                uint32_t emb_dim = P->emb_dim;
+                if (pra[2].buf.nLen < (size_t)batch * emb_dim * sizeof(float)
+                    || pra[n_in].buf.nLen < (size_t)batch * hc_hs * sizeof(float)
+                    || pra[n_in + 2u].buf.nLen < (size_t)batch * P->hs * sizeof(float)) {
+                    rc = -3;
+                } else {
+                    const float *emb_all = (const float *)pra[2].buf.pv;
+                    float *key_n_out = (float *)pra[n_in].buf.pv;
+                    float *val_out = (float *)pra[n_in + 2u].buf.pv;
+                    uint32_t use_hmx = (D->flags & Q4P_FLAG_TRUNK_HMX) != 0u;
+                    for (uint32_t s_off = 0u; s_off < batch; s_off += Q4P_TRUNK_MAX_SUB_B) {
+                        uint32_t sb = batch - s_off;
+                        if (sb > Q4P_TRUNK_MAX_SUB_B) sb = Q4P_TRUNK_MAX_SUB_B;
+                        rc = run_qwen4_ple_proj_batch(
+                            P,
+                            emb_all + (size_t)s_off * emb_dim,
+                            sb,
+                            use_hmx,
+                            key_n_out + (size_t)s_off * hc_hs,
+                            val_out + (size_t)s_off * P->hs
+                        );
+                        if (rc != 0) break;
+                    }
+                    stat2 = batch;
+                }
             }
         }
     } else {

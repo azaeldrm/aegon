@@ -306,7 +306,7 @@ impl Qwen4MoeHexagonSession {
         }
         let mut dummy_prof = PrefillProf::default();
         let mut dummy_warm = PrefillProf::default();
-        self.run_method16_chunk_prof(
+        let (stats, _next_ple) = self.run_method16_chunk_prof(
             model,
             chunk_toks,
             pos0,
@@ -316,10 +316,13 @@ impl Qwen4MoeHexagonSession {
             aux_batch,
             routes,
             ple_prefetched,
+            NgramAhead(None),
+            None,
             self.lookahead_enabled,
             &mut dummy_prof,
             &mut dummy_warm,
-        )
+        )?;
+        Ok(stats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -334,10 +337,12 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
         ple_prefetched: Option<Vec<NgramPrep>>,
+        ple_ahead: NgramAhead,
+        next_chunk_toks: Option<&[u32]>,
         use_lookahead: bool,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
-    ) -> Result<Qwen4VerifyStats, String> {
+    ) -> Result<(Qwen4VerifyStats, NgramAhead), String> {
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }
@@ -352,6 +357,8 @@ impl Qwen4MoeHexagonSession {
             aux_batch,
             routes,
             ple_prefetched,
+            ple_ahead,
+            next_chunk_toks,
             use_lookahead,
             prof,
             warm,
@@ -372,10 +379,12 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
         mut ple_prefetched: Option<Vec<NgramPrep>>,
+        ple_ahead: NgramAhead,
+        next_chunk_toks: Option<&[u32]>,
         use_lookahead: bool,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
-    ) -> Result<Qwen4VerifyStats, String> {
+    ) -> Result<(Qwen4VerifyStats, NgramAhead), String> {
         let cfg = &model.cfg;
         let batch = chunk_toks.len();
         let is_big = batch > Q4_PREFILL_MAX_B;
@@ -412,12 +421,17 @@ impl Qwen4MoeHexagonSession {
         } else {
             0u32
         };
+        let use_ple_dsp = !capture_snaps && self.ple_dsp_on && model.ple_proj_desc().is_some();
         let t_embd = prof_on.then(Instant::now);
         let mut ngram = if ple_prefetched.is_some() {
+            drop(ple_ahead);
             NgramAhead(None)
+        } else if ple_ahead.0.is_some() {
+            ple_ahead
         } else {
-            self.start_ngram_prep(chunk_toks)
+            self.start_ngram_prep_ex(chunk_toks, use_ple_dsp)
         };
+        let mut next_ple_ahead = NgramAhead(None);
 
         for (t, &tok) in chunk_toks.iter().enumerate() {
             model
@@ -461,17 +475,43 @@ impl Qwen4MoeHexagonSession {
                         Some(p) => p,
                         None => self.ngram_prep(&mut ngram, chunk_toks, ple_w)?,
                     };
-                    for (t, &tok) in chunk_toks.iter().enumerate() {
-                        let base = t * hc_hs;
-                        self.h_streams
-                            .copy_from_slice(&h_streams_b[base..base + hc_hs]);
-                        self.run_ple_layer(tok, ple_w, &prep[t])?;
-                        h_streams_b[base..base + hc_hs].copy_from_slice(&self.h_streams);
-                        if capture_snaps && t + 1 < batch
-                            && let Some(ple) = &self.ple_state
-                        {
-                            self.verify_ple_snaps.capture_step(t, ple);
+                    let (key_n_b, val_b) = if use_ple_dsp
+                        && prep
+                            .first()
+                            .is_some_and(|p| p.key_n.is_empty() && !p.emb.is_empty())
+                    {
+                        let emb_dim = cfg.ple_embed_dim();
+                        let mut embs = Vec::with_capacity(batch * emb_dim);
+                        for p in &prep {
+                            embs.extend_from_slice(&p.emb);
                         }
+                        let t_pd = prof_on.then(Instant::now);
+                        let res = self.run_ple_proj_batch_dsp(&embs, batch, trunk_hmx_flag != 0)?;
+                        if let Some(t) = t_pd {
+                            prof.dsp_calls_wall_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        res
+                    } else {
+                        let mut kn = Vec::with_capacity(batch * hc_hs);
+                        let mut vl = Vec::with_capacity(batch * hs);
+                        for p in &prep {
+                            kn.extend_from_slice(&p.key_n);
+                            vl.extend_from_slice(&p.val);
+                        }
+                        (kn, vl)
+                    };
+                    self.run_ple_layer_batch(
+                        chunk_toks,
+                        ple_w,
+                        &key_n_b,
+                        &val_b,
+                        h_streams_b,
+                        capture_snaps,
+                    )?;
+                    if let Some(nt) = next_chunk_toks
+                        && model.ple_weights[l + 1..].iter().all(|w| w.is_none())
+                    {
+                        next_ple_ahead = self.start_ngram_prep_ex(nt, use_ple_dsp);
                     }
                     if let Some(t) = t_ple {
                         prof.ple_ngram_ns += t.elapsed().as_nanos() as u64;
@@ -535,7 +575,11 @@ impl Qwen4MoeHexagonSession {
                 let t_tr = prof_on.then(Instant::now);
                 if is_big {
                     let trunk_step_b = if en_cur.is_fitq {
-                        Q4P_TRUNK_MAX_SUB_B
+                        if !load_h_in && batch > Q4P_TRUNK_MAX_SUB_B {
+                            batch
+                        } else {
+                            Q4P_TRUNK_MAX_SUB_B
+                        }
                     } else {
                         Q4_PREFILL_MAX_B
                     };
@@ -1901,7 +1945,11 @@ impl Qwen4MoeHexagonSession {
                         0u32
                     };
                     let trunk_step_b = if en_cur.is_fitq {
-                        Q4P_TRUNK_MAX_SUB_B
+                        if batch > Q4P_TRUNK_MAX_SUB_B {
+                            batch
+                        } else {
+                            Q4P_TRUNK_MAX_SUB_B
+                        }
                     } else {
                         Q4_PREFILL_MAX_B
                     };
@@ -2076,7 +2124,7 @@ impl Qwen4MoeHexagonSession {
                 have_la_mixed = false;
             }
         }
-        Ok(pass_stats)
+        Ok((pass_stats, next_ple_ahead))
     }
 
     fn emit_aux_sink_rows(
@@ -2231,6 +2279,7 @@ impl Qwen4MoeHexagonSession {
         };
 
         let mut offset = 0usize;
+        let mut ple_ahead = NgramAhead(None);
         while offset < tokens.len() {
             let rem = tokens.len() - offset;
             if rem < 4 {
@@ -2269,11 +2318,18 @@ impl Qwen4MoeHexagonSession {
 
             let batch = rem.min(prefill_b);
             let chunk_toks = &tokens[offset..offset + batch];
+            let next_off = offset + batch;
+            let next_rem = tokens.len() - next_off;
+            let next_chunk_toks = if next_rem >= 4 {
+                Some(&tokens[next_off..next_off + next_rem.min(prefill_b)])
+            } else {
+                None
+            };
             let is_last_chunk = offset + batch == tokens.len();
             let pos0 = self.pos;
             let need_h = is_last_chunk || self.aux_final_slot.is_some();
 
-            if let Err(e) = self.run_method16_chunk_prof(
+            match self.run_method16_chunk_prof(
                 &model,
                 chunk_toks,
                 pos0,
@@ -2283,17 +2339,24 @@ impl Qwen4MoeHexagonSession {
                 &mut aux_batch,
                 &mut routes,
                 None,
+                ple_ahead,
+                next_chunk_toks,
                 prefill_la,
                 &mut prof,
                 &mut warm,
             ) {
-                if dsp_prof_on {
-                    let _ = Self::prefill_prof_read_clear(&model, true);
+                Ok((_, next_ple)) => {
+                    ple_ahead = next_ple;
                 }
-                if let Some(sink) = aux_sink.as_deref_mut() {
-                    sink.rollback(initial_pos);
+                Err(e) => {
+                    if dsp_prof_on {
+                        let _ = Self::prefill_prof_read_clear(&model, true);
+                    }
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
             prof.tokens_batched += batch as u64;
 
