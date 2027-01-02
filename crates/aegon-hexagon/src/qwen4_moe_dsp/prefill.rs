@@ -184,6 +184,17 @@ fn prefill_replay_enabled() -> bool {
     std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1")
 }
 
+fn fitq_hmx_min_m_env() -> u32 {
+    static VAL: OnceLock<u32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("AEGON_FITQ_HMX_MIN_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.min(255))
+            .unwrap_or(0)
+    })
+}
+
 impl Qwen4MoeHexagonSession {
     fn invoke_prefill_moe_chunk(
         model: &Qwen4MoeHexagonModel,
@@ -807,6 +818,9 @@ impl Qwen4MoeHexagonSession {
                 if is_big {
                     desc.op_code = 4;
                 }
+                if en.is_fitq {
+                    desc.exps_had_log2 = fitq_hmx_min_m_env();
+                }
                 if fuse_next {
                     let nl = l + 1;
                     desc.flags |= 16u32 | (if want_next_la { 32u32 } else { 0u32 }) | trunk_hmx_flag;
@@ -846,15 +860,29 @@ impl Qwen4MoeHexagonSession {
                     PrefetchLesStats::default()
                 };
                 let t_plan = prof_on.then(Instant::now);
-                let plan = self.expert_cache.plan_grouped_assignments(
-                    &model.weights,
-                    l,
-                    en,
-                    wave_assigns,
-                    &routes[..batch],
-                    top_k,
-                    &mut used_rank_mask,
-                )?;
+                let plan = if self.expert_cache.engine.ram_tier.is_some() {
+                    self.expert_cache.engine.plan_grouped_assignments_deferred(
+                        &self.expert_cache.storage,
+                        &model.weights,
+                        l,
+                        en,
+                        wave_assigns,
+                        &routes[..batch],
+                        top_k,
+                        &mut used_rank_mask,
+                    )?
+                } else {
+                    self.expert_cache.plan_grouped_assignments(
+                        &model.weights,
+                        l,
+                        en,
+                        wave_assigns,
+                        &routes[..batch],
+                        top_k,
+                        &mut used_rank_mask,
+                    )?
+                };
+                let mut t2_pending = plan.t2_pending;
                 if let Some(t) = t_plan {
                     let dt = t.elapsed().as_nanos() as u64;
                     let les_after = self.expert_cache.les_stats().0;
@@ -930,6 +958,9 @@ impl Qwen4MoeHexagonSession {
                 let mut la_done = !do_la;
 
                 if miss_ranges.is_empty() {
+                    if let Some(pending) = t2_pending.take() {
+                        pending.execute_and_finish(&self.pool);
+                    }
                     if hit_ranges.is_empty() {
                         if is_last_wave {
                             let fuse_this = can_fuse_next;
@@ -1259,6 +1290,7 @@ impl Qwen4MoeHexagonSession {
                     if !hit_ranges.is_empty() {
                         for (hi, hr) in hit_ranges.iter().enumerate() {
                             let is_last_hit = hi + 1 == hit_ranges.len();
+                            let pending_here = if hi == 0 { t2_pending.take() } else { None };
                             let flags = if !did_prequant { 1u32 } else { 0u32 };
                             did_prequant = true;
                             let hit_desc = make_moe_desc(hr.len(), flags, false);
@@ -1294,43 +1326,51 @@ impl Qwen4MoeHexagonSession {
                                                     });
                                                     (r, ns)
                                                 });
-                                                let la_handle = s.spawn(|| {
-                                                    if let Some(lp) = la_last_pred {
-                                                        let last_h =
-                                                            &la_mixed[(batch - 1) * hs..batch * hs];
-                                                        predict_batch_lookahead_with_probs(
-                                                            last_h,
-                                                            1,
-                                                            hs,
-                                                            la_router,
-                                                            cfg.num_experts,
-                                                            top_k,
-                                                            top_k,
-                                                            lp,
-                                                            la_scratch,
-                                                        );
-                                                    }
-                                                    predict_batch_lookahead_with_probs_pool(
-                                                        la_pool,
-                                                        la_mixed,
-                                                        batch,
+                                                let dio_handle = s.spawn(|| {
+                                                    run_miss_jobs_opt_in_scope_dio(
+                                                        s,
+                                                        &plan.miss_jobs[first_miss_range.clone()],
+                                                        en,
+                                                        slot_stride,
+                                                        dio_pool,
+                                                    )
+                                                });
+                                                if let Some(pending) = pending_here {
+                                                    pending.execute_and_finish(la_pool);
+                                                }
+                                                if let Some(lp) = la_last_pred {
+                                                    let last_h =
+                                                        &la_mixed[(batch - 1) * hs..batch * hs];
+                                                    predict_batch_lookahead_with_probs(
+                                                        last_h,
+                                                        1,
                                                         hs,
                                                         la_router,
                                                         cfg.num_experts,
                                                         top_k,
-                                                        la_max_cand,
-                                                        la_eids,
+                                                        top_k,
+                                                        lp,
                                                         la_scratch,
                                                     );
-                                                });
-                                                let miss_res = run_miss_jobs_opt_in_scope_dio(
-                                                    s,
-                                                    &plan.miss_jobs[first_miss_range.clone()],
-                                                    en,
-                                                    slot_stride,
-                                                    dio_pool,
+                                                }
+                                                predict_batch_lookahead_with_probs_pool(
+                                                    la_pool,
+                                                    la_mixed,
+                                                    batch,
+                                                    hs,
+                                                    la_router,
+                                                    cfg.num_experts,
+                                                    top_k,
+                                                    la_max_cand,
+                                                    la_eids,
+                                                    la_scratch,
                                                 );
-                                                let la_join = la_handle.join();
+                                                let miss_res = match dio_handle.join() {
+                                                    Ok(v) => v,
+                                                    Err(_) => Err(
+                                                        "Miss loader thread panicked".to_string(),
+                                                    ),
+                                                };
                                                 let (rpc_join, ns) = match rpc_handle.join() {
                                                     Ok(v) => v,
                                                     Err(_) => (
@@ -1339,12 +1379,7 @@ impl Qwen4MoeHexagonSession {
                                                         0,
                                                     ),
                                                 };
-                                                let r = if la_join.is_err() {
-                                                    Err("Lookahead thread panicked".to_string())
-                                                } else {
-                                                    rpc_join.and(miss_res)
-                                                };
-                                                (r, ns)
+                                                (rpc_join.and(miss_res), ns)
                                             })
                                         };
                                         let t_hint = prof_on.then(Instant::now);
@@ -1360,6 +1395,7 @@ impl Qwen4MoeHexagonSession {
                                         (res.0, res.1, hns)
                                     } else {
                                         let dio_pool = self.expert_cache.direct_pool();
+                                        let t2_pool = &self.pool;
                                         let res = std::thread::scope(|s| {
                                             let rpc_handle = s.spawn(|| {
                                                 let tr = prof_on.then(Instant::now);
@@ -1377,13 +1413,32 @@ impl Qwen4MoeHexagonSession {
                                                     .map_or(0, |x| x.elapsed().as_nanos() as u64);
                                                 (r, ns)
                                             });
-                                            let miss_res = run_miss_jobs_opt_in_scope_dio(
-                                                s,
-                                                &plan.miss_jobs[first_miss_range.clone()],
-                                                en,
-                                                slot_stride,
-                                                dio_pool,
-                                            );
+                                            let miss_res = if let Some(pending) = pending_here {
+                                                let dio_handle = s.spawn(|| {
+                                                    run_miss_jobs_opt_in_scope_dio(
+                                                        s,
+                                                        &plan.miss_jobs[first_miss_range.clone()],
+                                                        en,
+                                                        slot_stride,
+                                                        dio_pool,
+                                                    )
+                                                });
+                                                pending.execute_and_finish(t2_pool);
+                                                match dio_handle.join() {
+                                                    Ok(v) => v,
+                                                    Err(_) => Err(
+                                                        "Miss loader thread panicked".to_string(),
+                                                    ),
+                                                }
+                                            } else {
+                                                run_miss_jobs_opt_in_scope_dio(
+                                                    s,
+                                                    &plan.miss_jobs[first_miss_range.clone()],
+                                                    en,
+                                                    slot_stride,
+                                                    dio_pool,
+                                                )
+                                            };
                                             let (rpc_join, ns) = match rpc_handle.join() {
                                                 Ok(v) => v,
                                                 Err(_) => (
@@ -1431,6 +1486,9 @@ impl Qwen4MoeHexagonSession {
                                                 .map_or(0, |x| x.elapsed().as_nanos() as u64);
                                             (r, ns)
                                         });
+                                        if let Some(pending) = pending_here {
+                                            pending.execute_and_finish(la_pool);
+                                        }
                                         if let Some(lp) = la_last_pred {
                                             let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
                                             predict_batch_lookahead_with_probs(
@@ -1483,6 +1541,43 @@ impl Qwen4MoeHexagonSession {
                                     prof.dsp_calls_wall_ns += rpc_ns;
                                 }
                                 rpc_res?;
+                            } else if let Some(pending) = pending_here {
+                                let t_ov = prof_on.then(Instant::now);
+                                let t2_pool = &self.pool;
+                                let (rpc_res, rpc_ns): (Result<(), String>, u64) =
+                                    std::thread::scope(|s| {
+                                        let rpc_handle = s.spawn(|| {
+                                            let tr = prof_on.then(Instant::now);
+                                            let r = Self::invoke_prefill_moe_chunk(
+                                                model,
+                                                &hit_desc,
+                                                &plan.hit_groups[hr.clone()],
+                                                &[],
+                                                &[],
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                            let ns = tr
+                                                .map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                            (r, ns)
+                                        });
+                                        pending.execute_and_finish(t2_pool);
+                                        match rpc_handle.join() {
+                                            Ok(v) => v,
+                                            Err(_) => (
+                                                Err("Method 16 hit thread panicked".to_string()),
+                                                0,
+                                            ),
+                                        }
+                                    });
+                                if let Some(t) = t_ov {
+                                    let ov_wall = t.elapsed().as_nanos() as u64;
+                                    prof.ov_npu_ns += ov_wall.min(rpc_ns);
+                                    prof.ov_load_wait_ns += ov_wall.saturating_sub(rpc_ns);
+                                    prof.dsp_calls_wall_ns += rpc_ns;
+                                }
+                                rpc_res?;
                             } else {
                                 let t_m = prof_on.then(Instant::now);
                                 Self::invoke_prefill_moe_chunk(
@@ -1504,6 +1599,7 @@ impl Qwen4MoeHexagonSession {
                         }
                     } else {
                         let t_ld = prof_on.then(Instant::now);
+                        let pending_here = t2_pending.take();
                         if !la_done {
                             let dio_pool = self.expert_cache.direct_pool();
                             let la_pool = &self.pool;
@@ -1514,45 +1610,48 @@ impl Qwen4MoeHexagonSession {
                             let la_last_pred = la_want_last_pred
                                 .then_some(&mut self.prefill_last_preds[l + 1]);
                             let miss_res = std::thread::scope(|s| {
-                                let la_handle = s.spawn(|| {
-                                    if let Some(lp) = la_last_pred {
-                                        let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
-                                        predict_batch_lookahead_with_probs(
-                                            last_h,
-                                            1,
-                                            hs,
-                                            la_router,
-                                            cfg.num_experts,
-                                            top_k,
-                                            top_k,
-                                            lp,
-                                            la_scratch,
-                                        );
-                                    }
-                                    predict_batch_lookahead_with_probs_pool(
-                                        la_pool,
-                                        la_mixed,
-                                        batch,
+                                let dio_handle = s.spawn(|| {
+                                    run_miss_jobs_opt_in_scope_dio(
+                                        s,
+                                        &plan.miss_jobs[first_miss_range],
+                                        en,
+                                        slot_stride,
+                                        dio_pool,
+                                    )
+                                });
+                                if let Some(pending) = pending_here {
+                                    pending.execute_and_finish(la_pool);
+                                }
+                                if let Some(lp) = la_last_pred {
+                                    let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
+                                    predict_batch_lookahead_with_probs(
+                                        last_h,
+                                        1,
                                         hs,
                                         la_router,
                                         cfg.num_experts,
                                         top_k,
-                                        la_max_cand,
-                                        la_eids,
+                                        top_k,
+                                        lp,
                                         la_scratch,
                                     );
-                                });
-                                let mr = run_miss_jobs_opt_in_scope_dio(
-                                    s,
-                                    &plan.miss_jobs[first_miss_range],
-                                    en,
-                                    slot_stride,
-                                    dio_pool,
-                                );
-                                if la_handle.join().is_err() {
-                                    return Err("Lookahead thread panicked".to_string());
                                 }
-                                mr
+                                predict_batch_lookahead_with_probs_pool(
+                                    la_pool,
+                                    la_mixed,
+                                    batch,
+                                    hs,
+                                    la_router,
+                                    cfg.num_experts,
+                                    top_k,
+                                    la_max_cand,
+                                    la_eids,
+                                    la_scratch,
+                                );
+                                match dio_handle.join() {
+                                    Ok(v) => v,
+                                    Err(_) => Err("Miss loader thread panicked".to_string()),
+                                }
                             });
                             let t_hint = prof_on.then(Instant::now);
                             let _ = self.expert_cache.hint_next_layer_experts_gated(
@@ -1566,6 +1665,29 @@ impl Qwen4MoeHexagonSession {
                                 let tot = t.elapsed().as_nanos() as u64;
                                 prof.load_sync_ns += tot.saturating_sub(hint_ns);
                                 prof.predict_ns += hint_ns;
+                            }
+                            miss_res?;
+                        } else if let Some(pending) = pending_here {
+                            let dio_pool = self.expert_cache.direct_pool();
+                            let t2_pool = &self.pool;
+                            let miss_res = std::thread::scope(|s| {
+                                let dio_handle = s.spawn(|| {
+                                    run_miss_jobs_opt_in_scope_dio(
+                                        s,
+                                        &plan.miss_jobs[first_miss_range],
+                                        en,
+                                        slot_stride,
+                                        dio_pool,
+                                    )
+                                });
+                                pending.execute_and_finish(t2_pool);
+                                match dio_handle.join() {
+                                    Ok(v) => v,
+                                    Err(_) => Err("Miss loader thread panicked".to_string()),
+                                }
+                            });
+                            if let Some(t) = t_ld {
+                                prof.load_sync_ns += t.elapsed().as_nanos() as u64;
                             }
                             miss_res?;
                         } else {

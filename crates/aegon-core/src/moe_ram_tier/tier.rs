@@ -1471,9 +1471,781 @@ impl MoeRamTier {
             }
         }
     }
+}
+
+enum BatchCopyKind {
+    Swap {
+        t2_slot: usize,
+        t2_ptr: *mut u8,
+        new_key: ExpertKey,
+        new_freq: u8,
+        old_key: ExpertKey,
+        old_freq: u8,
+        old_len: usize,
+        new_len: usize,
+    },
+    CopyBoth {
+        promote_slot: usize,
+        promote_ptr: *mut u8,
+        demote_slot: usize,
+        demote_ptr: *mut u8,
+        new_key: ExpertKey,
+        new_freq: u8,
+        old_key: ExpertKey,
+        old_freq: u8,
+        old_len: usize,
+        new_len: usize,
+    },
+    PromoteAndSaveOld {
+        promote_slot: usize,
+        promote_ptr: *mut u8,
+        new_key: ExpertKey,
+        new_freq: u8,
+        old_key: ExpertKey,
+        old_freq: u8,
+        old_len: usize,
+        new_len: usize,
+        saved_old: Vec<u8>,
+    },
+    PromoteOnly {
+        promote_slot: usize,
+        promote_ptr: *mut u8,
+        new_key: ExpertKey,
+        new_freq: u8,
+        new_len: usize,
+    },
+    DemoteOnly {
+        demote_slot: usize,
+        demote_ptr: *mut u8,
+        old_key: ExpertKey,
+        old_freq: u8,
+        old_len: usize,
+    },
+    SaveOldOnly {
+        old_key: ExpertKey,
+        old_freq: u8,
+        old_len: usize,
+        saved_old: Vec<u8>,
+    },
+}
+
+struct BatchPlannedOp {
+    t1_ptr: *mut u8,
+    t1_stride: usize,
+    kind: BatchCopyKind,
+}
+
+// SAFETY: Phase A detaches every T2 slot from `key_index`, `lru`, and `free` and pins its chunk;
+// callers guarantee all `t1_ptr` slots are distinct and non-overlapping with T2 storage.
+unsafe impl Send for BatchPlannedOp {}
+
+struct OpsPtr(*mut BatchPlannedOp);
+// SAFETY: `parallel_for` invokes the worker closure with disjoint `[start..end)` subranges.
+unsafe impl Sync for OpsPtr {}
+
+struct T2PlannedBatch {
+    tier: Option<Arc<MoeRamTier>>,
+    ops: Vec<BatchPlannedOp>,
+    hit_count: usize,
+    miss_count: usize,
+    effective_max_bytes: u64,
+    executed: bool,
+    finished: bool,
+}
+
+fn detach_occupied_slot(st: &mut RamTierState, slot_idx: usize, max_slots_per_chunk: usize) {
+    let cls = st.slots[slot_idx].class as usize;
+    st.remove_slot(slot_idx, max_slots_per_chunk);
+    let detached = st.pop_free(cls).expect("just pushed to free front");
+    debug_assert_eq!(detached, slot_idx);
+    if let Some(c) = st.chunks[slot_idx / max_slots_per_chunk].as_mut() {
+        c.occupied += 1;
+        c.protected += 1;
+    }
+}
+
+fn reserve_demote_slot(
+    st: &mut RamTierState,
+    old_cls: usize,
+    max_slots_per_chunk: usize,
+    chunk_mmap_bytes: usize,
+    effective_max_bytes: u64,
+    max_chunks: usize,
+) -> Option<usize> {
+    if let Some(s) = st.pop_free(old_cls) {
+        if let Some(c) = st.chunks[s / max_slots_per_chunk].as_mut() {
+            c.occupied += 1;
+            c.protected += 1;
+        }
+        return Some(s);
+    }
+    if st.has_empty_chunk_other_than(old_cls) {
+        return None;
+    }
+    let can_grow = st.bytes_resident.saturating_add(chunk_mmap_bytes as u64)
+        <= effective_max_bytes
+        && st.chunks_resident < max_chunks;
+    if can_grow {
+        return None;
+    }
+    if let Some(victim) = st.find_lru_victim(old_cls) {
+        let vk = st.slots[victim].key;
+        st.key_index.remove(vk);
+        detach_occupied_slot(st, victim, max_slots_per_chunk);
+        st.evictions += 1;
+        return Some(victim);
+    }
+    None
+}
+
+fn reattach_occupied_slot(
+    st: &mut RamTierState,
+    slot_idx: usize,
+    key: ExpertKey,
+    len: usize,
+    freq: u8,
+    max_slots_per_chunk: usize,
+    count_demotion: bool,
+) {
+    let cls = st.slots[slot_idx].class as usize;
+    if let Some(dup) = st.key_index.get(key) {
+        st.key_index.remove(key);
+        st.remove_slot(dup, max_slots_per_chunk);
+    }
+    st.slots[slot_idx].key = key;
+    st.slots[slot_idx].payload_len = len as u32;
+    st.slots[slot_idx].freq = freq;
+    st.key_index.insert(key, slot_idx);
+    st.push_front(T2SlotState::Occupied, cls, slot_idx);
+    st.touch_seq = st.touch_seq.wrapping_add(1);
+    let seq = st.touch_seq;
+    if let Some(c) = st.chunks[slot_idx / max_slots_per_chunk].as_mut() {
+        c.protected = c.protected.saturating_sub(1);
+        c.last_touch_seq = seq;
+    }
+    if count_demotion {
+        st.demotions += 1;
+    }
+}
+
+fn reattach_free_slot(st: &mut RamTierState, slot_idx: usize, max_slots_per_chunk: usize) {
+    let cls = st.slots[slot_idx].class as usize;
+    st.slots[slot_idx].payload_len = 0;
+    st.push_front(T2SlotState::Free, cls, slot_idx);
+    if let Some(c) = st.chunks[slot_idx / max_slots_per_chunk].as_mut() {
+        c.occupied = c.occupied.saturating_sub(1);
+        c.protected = c.protected.saturating_sub(1);
+    }
+}
+
+fn run_batch_op(op: &mut BatchPlannedOp, on_hit: &(dyn Fn(*mut u8, usize, usize) + Sync)) {
+    let t1_ptr = op.t1_ptr;
+    let t1_stride = op.t1_stride;
+    match &mut op.kind {
+        BatchCopyKind::Swap {
+            t2_ptr,
+            old_len,
+            new_len,
+            ..
+        } => {
+            let common = (*old_len).min(*new_len);
+            let mut tmp = [0u8; 4096];
+            let mut off = 0usize;
+            while off < common {
+                let chunk = (common - off).min(tmp.len());
+                // SAFETY: `t1_ptr` and `t2_ptr` are disjoint buffers with at least `common` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(t1_ptr.add(off), tmp.as_mut_ptr(), chunk);
+                    ptr::copy_nonoverlapping(t2_ptr.add(off), t1_ptr.add(off), chunk);
+                    ptr::copy_nonoverlapping(tmp.as_ptr(), t2_ptr.add(off), chunk);
+                }
+                off += chunk;
+            }
+            if *new_len > common {
+                // SAFETY: `t2_ptr` holds `*new_len` bytes and `t1_ptr` fits `*new_len`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        t2_ptr.add(common),
+                        t1_ptr.add(common),
+                        *new_len - common,
+                    );
+                }
+            } else if *old_len > common {
+                // SAFETY: `t1_ptr` holds `*old_len` bytes and `t2_ptr` fits `*old_len`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        t1_ptr.add(common),
+                        t2_ptr.add(common),
+                        *old_len - common,
+                    );
+                }
+            }
+            on_hit(t1_ptr, *new_len, t1_stride);
+        }
+        BatchCopyKind::CopyBoth {
+            promote_ptr,
+            demote_ptr,
+            old_len,
+            new_len,
+            ..
+        } => {
+            // SAFETY: `t1_ptr`, `demote_ptr`, and `promote_ptr` are disjoint valid buffers.
+            unsafe {
+                ptr::copy_nonoverlapping(t1_ptr, *demote_ptr, *old_len);
+                ptr::copy_nonoverlapping(*promote_ptr, t1_ptr, *new_len);
+            }
+            on_hit(t1_ptr, *new_len, t1_stride);
+        }
+        BatchCopyKind::PromoteAndSaveOld {
+            promote_ptr,
+            old_len,
+            new_len,
+            saved_old,
+            ..
+        } => {
+            // SAFETY: `t1_ptr`, `saved_old`, and `promote_ptr` are disjoint valid buffers.
+            unsafe {
+                ptr::copy_nonoverlapping(t1_ptr, saved_old.as_mut_ptr(), *old_len);
+                ptr::copy_nonoverlapping(*promote_ptr, t1_ptr, *new_len);
+            }
+            on_hit(t1_ptr, *new_len, t1_stride);
+        }
+        BatchCopyKind::PromoteOnly {
+            promote_ptr,
+            new_len,
+            ..
+        } => {
+            // SAFETY: `promote_ptr` holds `*new_len` bytes and `t1_ptr` fits `*new_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(*promote_ptr, t1_ptr, *new_len);
+            }
+            on_hit(t1_ptr, *new_len, t1_stride);
+        }
+        BatchCopyKind::DemoteOnly {
+            demote_ptr,
+            old_len,
+            ..
+        } => {
+            // SAFETY: `t1_ptr` holds `*old_len` bytes and `demote_ptr` fits `*old_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(t1_ptr, *demote_ptr, *old_len);
+            }
+        }
+        BatchCopyKind::SaveOldOnly {
+            old_len,
+            saved_old,
+            ..
+        } => {
+            // SAFETY: `t1_ptr` holds `*old_len` bytes and `saved_old` has length `*old_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(t1_ptr, saved_old.as_mut_ptr(), *old_len);
+            }
+        }
+    }
+}
+
+fn execute_batch_ops(
+    ops: &mut [BatchPlannedOp],
+    on_hit: &(dyn Fn(*mut u8, usize, usize) + Sync),
+    parallel_for: Option<&(dyn Fn(usize, &(dyn Fn(usize, usize) + Sync)) + Sync)>,
+) {
+    let n_ops = ops.len();
+    if n_ops == 0 {
+        return;
+    }
+    if n_ops < 4 || parallel_for.is_none() {
+        for op in ops {
+            run_batch_op(op, on_hit);
+        }
+        return;
+    }
+    let runner = parallel_for.expect("checked Some above");
+    let ops_ptr = OpsPtr(ops.as_mut_ptr());
+    let work = move |start: usize, end: usize| {
+        let _ = &ops_ptr;
+        for i in start..end {
+            // SAFETY: `runner` guarantees disjoint `[start..end)` ranges inside `0..n_ops`.
+            let op = unsafe { &mut *ops_ptr.0.add(i) };
+            run_batch_op(op, on_hit);
+        }
+    };
+    runner(n_ops, &work);
+}
+
+impl T2PlannedBatch {
+    fn finish_with_tier(&mut self, tier: &MoeRamTier) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let TierBacking::Anon(a) = &tier.backing else {
+            return;
+        };
+        let mut st = a.state.lock().unwrap();
+        if self.executed {
+            for op in &self.ops {
+                match &op.kind {
+                    BatchCopyKind::Swap {
+                        t2_slot,
+                        old_key,
+                        old_freq,
+                        old_len,
+                        ..
+                    }
+                    | BatchCopyKind::DemoteOnly {
+                        demote_slot: t2_slot,
+                        old_key,
+                        old_freq,
+                        old_len,
+                        ..
+                    } => {
+                        reattach_occupied_slot(
+                            &mut st,
+                            *t2_slot,
+                            *old_key,
+                            *old_len,
+                            *old_freq,
+                            a.max_slots_per_chunk,
+                            true,
+                        );
+                    }
+                    BatchCopyKind::CopyBoth {
+                        promote_slot,
+                        demote_slot,
+                        old_key,
+                        old_freq,
+                        old_len,
+                        ..
+                    } => {
+                        reattach_free_slot(&mut st, *promote_slot, a.max_slots_per_chunk);
+                        reattach_occupied_slot(
+                            &mut st,
+                            *demote_slot,
+                            *old_key,
+                            *old_len,
+                            *old_freq,
+                            a.max_slots_per_chunk,
+                            true,
+                        );
+                    }
+                    BatchCopyKind::PromoteOnly { promote_slot, .. }
+                    | BatchCopyKind::PromoteAndSaveOld { promote_slot, .. } => {
+                        reattach_free_slot(&mut st, *promote_slot, a.max_slots_per_chunk);
+                    }
+                    BatchCopyKind::SaveOldOnly { .. } => {}
+                }
+            }
+            for op in &self.ops {
+                match &op.kind {
+                    BatchCopyKind::PromoteAndSaveOld {
+                        old_key,
+                        old_freq,
+                        saved_old,
+                        ..
+                    }
+                    | BatchCopyKind::SaveOldOnly {
+                        old_key,
+                        old_freq,
+                        saved_old,
+                        ..
+                    } => {
+                        st.demote_locked(
+                            &tier.cfg,
+                            self.effective_max_bytes,
+                            a.num_classes,
+                            &a.class_strides,
+                            a.chunk_mmap_bytes,
+                            a.max_slots_per_chunk,
+                            &a.slots_per_chunk,
+                            tier.mem_reader.as_ref(),
+                            *old_key,
+                            saved_old,
+                            *old_freq,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            st.hits += self.hit_count as u64;
+            st.misses += self.miss_count as u64;
+        } else {
+            for op in &self.ops {
+                match &op.kind {
+                    BatchCopyKind::Swap {
+                        t2_slot,
+                        new_key,
+                        new_freq,
+                        new_len,
+                        ..
+                    }
+                    | BatchCopyKind::PromoteOnly {
+                        promote_slot: t2_slot,
+                        new_key,
+                        new_freq,
+                        new_len,
+                        ..
+                    }
+                    | BatchCopyKind::PromoteAndSaveOld {
+                        promote_slot: t2_slot,
+                        new_key,
+                        new_freq,
+                        new_len,
+                        ..
+                    } => {
+                        reattach_occupied_slot(
+                            &mut st,
+                            *t2_slot,
+                            *new_key,
+                            *new_len,
+                            *new_freq,
+                            a.max_slots_per_chunk,
+                            false,
+                        );
+                    }
+                    BatchCopyKind::CopyBoth {
+                        promote_slot,
+                        demote_slot,
+                        new_key,
+                        new_freq,
+                        new_len,
+                        ..
+                    } => {
+                        reattach_occupied_slot(
+                            &mut st,
+                            *promote_slot,
+                            *new_key,
+                            *new_len,
+                            *new_freq,
+                            a.max_slots_per_chunk,
+                            false,
+                        );
+                        reattach_free_slot(&mut st, *demote_slot, a.max_slots_per_chunk);
+                    }
+                    BatchCopyKind::DemoteOnly { demote_slot, .. } => {
+                        reattach_free_slot(&mut st, *demote_slot, a.max_slots_per_chunk);
+                    }
+                    BatchCopyKind::SaveOldOnly { .. } => {}
+                }
+            }
+        }
+        self.ops.clear();
+    }
+}
+
+impl Drop for T2PlannedBatch {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(tier) = self.tier.take()
+        {
+            self.finish_with_tier(&tier);
+        }
+    }
+}
+
+impl MoeRamTier {
+    #[allow(clippy::too_many_arguments)]
+    fn build_planned_batch(
+        &self,
+        a: &AnonBacking,
+        old_items: &[Option<(ExpertKey, u8, usize)>],
+        new_keys: &[ExpertKey],
+        new_lens: &[usize],
+        t1_ptrs: &[*mut u8],
+        t1_strides: &[usize],
+        hits_out: &mut [bool],
+        tier_arc: Option<Arc<MoeRamTier>>,
+    ) -> T2PlannedBatch {
+        let n = new_keys.len();
+        let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
+        let mut ops: Vec<BatchPlannedOp> = Vec::with_capacity(n);
+        let mut hit_count = 0usize;
+        let mut miss_count = 0usize;
+        hits_out.fill(false);
+
+        {
+            let mut st = a.state.lock().unwrap();
+            let mut pending_hits: Vec<(
+                usize,
+                usize,
+                ExpertKey,
+                u8,
+                usize,
+                usize,
+                Option<(ExpertKey, u8, usize)>,
+            )> = Vec::new();
+
+            for i in 0..n {
+                let new_key = new_keys[i];
+                let new_len = new_lens[i];
+                let t1_stride = t1_strides[i];
+                let new_in_range = (new_key.layer as usize) < self.cfg.num_layers
+                    && (new_key.expert as usize) < self.cfg.num_experts;
+                if !new_in_range {
+                    continue;
+                }
+                let Some(slot_idx) = st.key_index.get(new_key) else {
+                    continue;
+                };
+                let stored_len = st.slots[slot_idx].payload_len as usize;
+                let stored_cls = st.slots[slot_idx].class as usize;
+                let stored_freq = st.slots[slot_idx].freq;
+                if stored_len > t1_stride || (new_len != 0 && stored_len != new_len) {
+                    continue;
+                }
+                let eff_old = match old_items[i] {
+                    Some((ok, of, ol))
+                        if ol > 0
+                            && ol <= self.cfg.slot_stride
+                            && ol <= t1_stride
+                            && ok != new_key
+                            && (ok.layer as usize) < self.cfg.num_layers
+                            && (ok.expert as usize) < self.cfg.num_experts =>
+                    {
+                        Some((ok, of, ol))
+                    }
+                    _ => None,
+                };
+                st.key_index.remove(new_key);
+                detach_occupied_slot(&mut st, slot_idx, a.max_slots_per_chunk);
+                hits_out[i] = true;
+                hit_count += 1;
+                pending_hits.push((
+                    i,
+                    slot_idx,
+                    new_key,
+                    stored_freq,
+                    stored_len,
+                    stored_cls,
+                    eff_old,
+                ));
+            }
+
+            for (i, t2_slot, new_key, new_freq, stored_len, stored_cls, eff_old) in pending_hits {
+                let t2_ptr = st.slot_ptr(t2_slot, a.max_slots_per_chunk, &a.class_strides);
+                let kind = match eff_old {
+                    Some((old_key, old_freq, old_len)) => {
+                        if let Some(dup) = st.key_index.get(old_key) {
+                            st.key_index.remove(old_key);
+                            st.remove_slot(dup, a.max_slots_per_chunk);
+                        }
+                        match class_for_len(old_len, a.num_classes, &a.class_strides) {
+                            Some(oc) if oc == stored_cls => BatchCopyKind::Swap {
+                                t2_slot,
+                                t2_ptr,
+                                new_key,
+                                new_freq,
+                                old_key,
+                                old_freq,
+                                old_len,
+                                new_len: stored_len,
+                            },
+                            Some(oc) => {
+                                if let Some(demote_slot) = reserve_demote_slot(
+                                    &mut st,
+                                    oc,
+                                    a.max_slots_per_chunk,
+                                    a.chunk_mmap_bytes,
+                                    effective_max_bytes,
+                                    a.max_chunks,
+                                ) {
+                                    let demote_ptr = st.slot_ptr(
+                                        demote_slot,
+                                        a.max_slots_per_chunk,
+                                        &a.class_strides,
+                                    );
+                                    BatchCopyKind::CopyBoth {
+                                        promote_slot: t2_slot,
+                                        promote_ptr: t2_ptr,
+                                        demote_slot,
+                                        demote_ptr,
+                                        new_key,
+                                        new_freq,
+                                        old_key,
+                                        old_freq,
+                                        old_len,
+                                        new_len: stored_len,
+                                    }
+                                } else {
+                                    BatchCopyKind::PromoteAndSaveOld {
+                                        promote_slot: t2_slot,
+                                        promote_ptr: t2_ptr,
+                                        new_key,
+                                        new_freq,
+                                        old_key,
+                                        old_freq,
+                                        old_len,
+                                        new_len: stored_len,
+                                        saved_old: vec![0u8; old_len],
+                                    }
+                                }
+                            }
+                            None => BatchCopyKind::PromoteOnly {
+                                promote_slot: t2_slot,
+                                promote_ptr: t2_ptr,
+                                new_key,
+                                new_freq,
+                                new_len: stored_len,
+                            },
+                        }
+                    }
+                    None => BatchCopyKind::PromoteOnly {
+                        promote_slot: t2_slot,
+                        promote_ptr: t2_ptr,
+                        new_key,
+                        new_freq,
+                        new_len: stored_len,
+                    },
+                };
+                ops.push(BatchPlannedOp {
+                    t1_ptr: t1_ptrs[i],
+                    t1_stride: t1_strides[i],
+                    kind,
+                });
+            }
+
+            for i in 0..n {
+                if hits_out[i] {
+                    continue;
+                }
+                miss_count += 1;
+                let Some((old_key, old_freq, old_len)) = old_items[i] else {
+                    continue;
+                };
+                if old_len == 0
+                    || old_len > t1_strides[i]
+                    || (old_key.layer as usize) >= self.cfg.num_layers
+                    || (old_key.expert as usize) >= self.cfg.num_experts
+                {
+                    continue;
+                }
+                let Some(old_cls) = class_for_len(old_len, a.num_classes, &a.class_strides) else {
+                    continue;
+                };
+                if let Some(dup) = st.key_index.get(old_key) {
+                    st.key_index.remove(old_key);
+                    st.remove_slot(dup, a.max_slots_per_chunk);
+                }
+                let kind = if let Some(demote_slot) = reserve_demote_slot(
+                    &mut st,
+                    old_cls,
+                    a.max_slots_per_chunk,
+                    a.chunk_mmap_bytes,
+                    effective_max_bytes,
+                    a.max_chunks,
+                ) {
+                    let demote_ptr =
+                        st.slot_ptr(demote_slot, a.max_slots_per_chunk, &a.class_strides);
+                    BatchCopyKind::DemoteOnly {
+                        demote_slot,
+                        demote_ptr,
+                        old_key,
+                        old_freq,
+                        old_len,
+                    }
+                } else {
+                    BatchCopyKind::SaveOldOnly {
+                        old_key,
+                        old_freq,
+                        old_len,
+                        saved_old: vec![0u8; old_len],
+                    }
+                };
+                ops.push(BatchPlannedOp {
+                    t1_ptr: t1_ptrs[i],
+                    t1_stride: t1_strides[i],
+                    kind,
+                });
+            }
+        }
+
+        T2PlannedBatch {
+            tier: tier_arc,
+            ops,
+            hit_count,
+            miss_count,
+            effective_max_bytes,
+            executed: false,
+            finished: false,
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_batch<F>(
+    pub fn plan_resolve_batch(
+        self: &Arc<Self>,
+        old_items: &[Option<(ExpertKey, u8, usize)>],
+        new_keys: &[ExpertKey],
+        new_lens: &[usize],
+        t1_ptrs: &[*mut u8],
+        t1_strides: &[usize],
+        hits_out: &mut [bool],
+        on_hit_sync_fallback: &(dyn Fn(*mut u8, usize, usize) + Sync),
+    ) -> (usize, Option<Box<dyn std::any::Any + Send>>) {
+        let n = new_keys.len();
+        assert_eq!(old_items.len(), n);
+        assert_eq!(new_lens.len(), n);
+        assert_eq!(t1_ptrs.len(), n);
+        assert_eq!(t1_strides.len(), n);
+        assert_eq!(hits_out.len(), n);
+        hits_out.fill(false);
+        if n == 0 {
+            return (0, None);
+        }
+        let TierBacking::Anon(a) = &self.backing else {
+            let hits = self.resolve_batch_with_runner(
+                old_items,
+                new_keys,
+                new_lens,
+                t1_ptrs,
+                t1_strides,
+                hits_out,
+                on_hit_sync_fallback,
+                None,
+            );
+            return (hits, None);
+        };
+        let planned = self.build_planned_batch(
+            a,
+            old_items,
+            new_keys,
+            new_lens,
+            t1_ptrs,
+            t1_strides,
+            hits_out,
+            Some(Arc::clone(self)),
+        );
+        let hit_count = planned.hit_count;
+        if planned.ops.is_empty() && planned.miss_count == 0 {
+            return (hit_count, None);
+        }
+        (hit_count, Some(Box::new(planned)))
+    }
+
+    pub fn execute_planned_batch(
+        &self,
+        pending: &mut (dyn std::any::Any + Send),
+        on_hit: &(dyn Fn(*mut u8, usize, usize) + Sync),
+        parallel_for: Option<&(dyn Fn(usize, &(dyn Fn(usize, usize) + Sync)) + Sync)>,
+    ) {
+        let planned = pending
+            .downcast_mut::<T2PlannedBatch>()
+            .expect("invalid T2 planned batch token");
+        if planned.executed || planned.finished {
+            return;
+        }
+        execute_batch_ops(&mut planned.ops, on_hit, parallel_for);
+        planned.executed = true;
+    }
+
+    pub fn finish_planned_batch(&self, mut pending: Box<dyn std::any::Any + Send>) {
+        let planned = pending
+            .downcast_mut::<T2PlannedBatch>()
+            .expect("invalid T2 planned batch token");
+        let _ = planned.tier.take();
+        planned.finish_with_tier(self);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_batch_with_runner<F>(
         &self,
         old_items: &[Option<(ExpertKey, u8, usize)>],
         new_keys: &[ExpertKey],
@@ -1482,6 +2254,7 @@ impl MoeRamTier {
         t1_strides: &[usize],
         hits_out: &mut [bool],
         on_hit: F,
+        parallel_for: Option<&(dyn Fn(usize, &(dyn Fn(usize, usize) + Sync)) + Sync)>,
     ) -> usize
     where
         F: Fn(*mut u8, usize, usize) + Sync,
@@ -1525,552 +2298,47 @@ impl MoeRamTier {
             return hit_count;
         };
 
-        enum CopyKind {
-            Swap {
-                t2_slot: usize,
-                t2_ptr: *mut u8,
-                old_key: ExpertKey,
-                old_freq: u8,
-                old_len: usize,
-                new_len: usize,
-            },
-            CopyBoth {
-                promote_slot: usize,
-                promote_ptr: *mut u8,
-                demote_slot: usize,
-                demote_ptr: *mut u8,
-                old_key: ExpertKey,
-                old_freq: u8,
-                old_len: usize,
-                new_len: usize,
-            },
-            PromoteAndSaveOld {
-                promote_slot: usize,
-                promote_ptr: *mut u8,
-                old_key: ExpertKey,
-                old_freq: u8,
-                old_len: usize,
-                new_len: usize,
-                saved_old: Vec<u8>,
-            },
-            PromoteOnly {
-                promote_slot: usize,
-                promote_ptr: *mut u8,
-                new_len: usize,
-            },
-            DemoteOnly {
-                demote_slot: usize,
-                demote_ptr: *mut u8,
-                old_key: ExpertKey,
-                old_freq: u8,
-                old_len: usize,
-            },
-            SaveOldOnly {
-                old_key: ExpertKey,
-                old_freq: u8,
-                old_len: usize,
-                saved_old: Vec<u8>,
-            },
-        }
-
-        struct PlannedOp {
-            t1_ptr: *mut u8,
-            t1_stride: usize,
-            kind: CopyKind,
-        }
-
-        // SAFETY: Phase 1 detaches every `t2_slot`/`demote_slot`/`promote_slot` from `key_index`,
-        // `lru`, and `free` and pins its chunk (`occupied` and `protected`); callers guarantee
-        // all `t1_ptr` slots are distinct and non-overlapping with T2 storage.
-        unsafe impl Send for PlannedOp {}
-
-        fn detach_occupied(st: &mut RamTierState, slot_idx: usize, max_slots_per_chunk: usize) {
-            let cls = st.slots[slot_idx].class as usize;
-            st.remove_slot(slot_idx, max_slots_per_chunk);
-            let detached = st.pop_free(cls).expect("just pushed to free front");
-            debug_assert_eq!(detached, slot_idx);
-            if let Some(c) = st.chunks[slot_idx / max_slots_per_chunk].as_mut() {
-                c.occupied += 1;
-                c.protected += 1;
-            }
-        }
-
-        fn reserve_demote_slot(
-            st: &mut RamTierState,
-            old_cls: usize,
-            max_slots_per_chunk: usize,
-            chunk_mmap_bytes: usize,
-            effective_max_bytes: u64,
-            max_chunks: usize,
-        ) -> Option<usize> {
-            if let Some(s) = st.pop_free(old_cls) {
-                if let Some(c) = st.chunks[s / max_slots_per_chunk].as_mut() {
-                    c.occupied += 1;
-                    c.protected += 1;
-                }
-                return Some(s);
-            }
-            if st.has_empty_chunk_other_than(old_cls) {
-                return None;
-            }
-            let can_grow = st.bytes_resident.saturating_add(chunk_mmap_bytes as u64)
-                <= effective_max_bytes
-                && st.chunks_resident < max_chunks;
-            if can_grow {
-                return None;
-            }
-            if let Some(victim) = st.find_lru_victim(old_cls) {
-                let vk = st.slots[victim].key;
-                st.key_index.remove(vk);
-                detach_occupied(st, victim, max_slots_per_chunk);
-                st.evictions += 1;
-                return Some(victim);
-            }
-            None
-        }
-
-        fn reattach_occupied(
-            st: &mut RamTierState,
-            slot_idx: usize,
-            key: ExpertKey,
-            len: usize,
-            freq: u8,
-            max_slots_per_chunk: usize,
-        ) {
-            let cls = st.slots[slot_idx].class as usize;
-            if let Some(dup) = st.key_index.get(key) {
-                st.key_index.remove(key);
-                st.remove_slot(dup, max_slots_per_chunk);
-            }
-            st.slots[slot_idx].key = key;
-            st.slots[slot_idx].payload_len = len as u32;
-            st.slots[slot_idx].freq = freq;
-            st.key_index.insert(key, slot_idx);
-            st.push_front(T2SlotState::Occupied, cls, slot_idx);
-            st.touch_seq = st.touch_seq.wrapping_add(1);
-            let seq = st.touch_seq;
-            if let Some(c) = st.chunks[slot_idx / max_slots_per_chunk].as_mut() {
-                c.protected = c.protected.saturating_sub(1);
-                c.last_touch_seq = seq;
-            }
-            st.demotions += 1;
-        }
-
-        fn reattach_free(st: &mut RamTierState, slot_idx: usize, max_slots_per_chunk: usize) {
-            let cls = st.slots[slot_idx].class as usize;
-            st.slots[slot_idx].payload_len = 0;
-            st.push_front(T2SlotState::Free, cls, slot_idx);
-            if let Some(c) = st.chunks[slot_idx / max_slots_per_chunk].as_mut() {
-                c.occupied = c.occupied.saturating_sub(1);
-                c.protected = c.protected.saturating_sub(1);
-            }
-        }
-
-        fn run_batch_op<F: Fn(*mut u8, usize, usize) + Sync>(op: &mut PlannedOp, on_hit: &F) {
-            let t1_ptr = op.t1_ptr;
-            let t1_stride = op.t1_stride;
-            match &mut op.kind {
-                CopyKind::Swap {
-                    t2_ptr,
-                    old_len,
-                    new_len,
-                    ..
-                } => {
-                    let common = (*old_len).min(*new_len);
-                    let mut tmp = [0u8; 4096];
-                    let mut off = 0usize;
-                    while off < common {
-                        let chunk = (common - off).min(tmp.len());
-                        // SAFETY: `t1_ptr` and `t2_ptr` are disjoint buffers with at least `common` bytes.
-                        unsafe {
-                            ptr::copy_nonoverlapping(t1_ptr.add(off), tmp.as_mut_ptr(), chunk);
-                            ptr::copy_nonoverlapping(t2_ptr.add(off), t1_ptr.add(off), chunk);
-                            ptr::copy_nonoverlapping(tmp.as_ptr(), t2_ptr.add(off), chunk);
-                        }
-                        off += chunk;
-                    }
-                    if *new_len > common {
-                        // SAFETY: `t2_ptr` holds `*new_len` bytes and `t1_ptr` fits `*new_len`.
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                t2_ptr.add(common),
-                                t1_ptr.add(common),
-                                *new_len - common,
-                            );
-                        }
-                    } else if *old_len > common {
-                        // SAFETY: `t1_ptr` holds `*old_len` bytes and `t2_ptr` fits `*old_len`.
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                t1_ptr.add(common),
-                                t2_ptr.add(common),
-                                *old_len - common,
-                            );
-                        }
-                    }
-                    on_hit(t1_ptr, *new_len, t1_stride);
-                }
-                CopyKind::CopyBoth {
-                    promote_ptr,
-                    demote_ptr,
-                    old_len,
-                    new_len,
-                    ..
-                } => {
-                    // SAFETY: `t1_ptr`, `demote_ptr`, and `promote_ptr` are disjoint valid buffers.
-                    unsafe {
-                        ptr::copy_nonoverlapping(t1_ptr, *demote_ptr, *old_len);
-                        ptr::copy_nonoverlapping(*promote_ptr, t1_ptr, *new_len);
-                    }
-                    on_hit(t1_ptr, *new_len, t1_stride);
-                }
-                CopyKind::PromoteAndSaveOld {
-                    promote_ptr,
-                    old_len,
-                    new_len,
-                    saved_old,
-                    ..
-                } => {
-                    // SAFETY: `t1_ptr`, `saved_old`, and `promote_ptr` are disjoint valid buffers.
-                    unsafe {
-                        ptr::copy_nonoverlapping(t1_ptr, saved_old.as_mut_ptr(), *old_len);
-                        ptr::copy_nonoverlapping(*promote_ptr, t1_ptr, *new_len);
-                    }
-                    on_hit(t1_ptr, *new_len, t1_stride);
-                }
-                CopyKind::PromoteOnly {
-                    promote_ptr,
-                    new_len,
-                    ..
-                } => {
-                    // SAFETY: `promote_ptr` holds `*new_len` bytes and `t1_ptr` fits `*new_len`.
-                    unsafe {
-                        ptr::copy_nonoverlapping(*promote_ptr, t1_ptr, *new_len);
-                    }
-                    on_hit(t1_ptr, *new_len, t1_stride);
-                }
-                CopyKind::DemoteOnly {
-                    demote_ptr,
-                    old_len,
-                    ..
-                } => {
-                    // SAFETY: `t1_ptr` holds `*old_len` bytes and `demote_ptr` fits `*old_len`.
-                    unsafe {
-                        ptr::copy_nonoverlapping(t1_ptr, *demote_ptr, *old_len);
-                    }
-                }
-                CopyKind::SaveOldOnly {
-                    old_len,
-                    saved_old,
-                    ..
-                } => {
-                    // SAFETY: `t1_ptr` holds `*old_len` bytes and `saved_old` has length `*old_len`.
-                    unsafe {
-                        ptr::copy_nonoverlapping(t1_ptr, saved_old.as_mut_ptr(), *old_len);
-                    }
-                }
-            }
-        }
-
-        let effective_max_bytes = self.effective_max_bytes.load(Ordering::Acquire);
-        let mut ops: Vec<PlannedOp> = Vec::with_capacity(n);
-        let mut is_hit = vec![false; n];
-        let mut hit_count = 0usize;
-        let mut miss_count = 0usize;
-
-        {
-            let mut st = a.state.lock().unwrap();
-            let mut pending_hits: Vec<(usize, usize, usize, usize, Option<(ExpertKey, u8, usize)>)> =
-                Vec::new();
-
-            for i in 0..n {
-                let new_key = new_keys[i];
-                let new_len = new_lens[i];
-                let t1_stride = t1_strides[i];
-                let new_in_range = (new_key.layer as usize) < self.cfg.num_layers
-                    && (new_key.expert as usize) < self.cfg.num_experts;
-                if !new_in_range {
-                    continue;
-                }
-                let Some(slot_idx) = st.key_index.get(new_key) else {
-                    continue;
-                };
-                let stored_len = st.slots[slot_idx].payload_len as usize;
-                let stored_cls = st.slots[slot_idx].class as usize;
-                if stored_len > t1_stride || (new_len != 0 && stored_len != new_len) {
-                    continue;
-                }
-                let eff_old = match old_items[i] {
-                    Some((ok, of, ol))
-                        if ol > 0
-                            && ol <= self.cfg.slot_stride
-                            && ol <= t1_stride
-                            && ok != new_key
-                            && (ok.layer as usize) < self.cfg.num_layers
-                            && (ok.expert as usize) < self.cfg.num_experts =>
-                    {
-                        Some((ok, of, ol))
-                    }
-                    _ => None,
-                };
-                st.key_index.remove(new_key);
-                detach_occupied(&mut st, slot_idx, a.max_slots_per_chunk);
-                is_hit[i] = true;
-                hit_count += 1;
-                pending_hits.push((i, slot_idx, stored_len, stored_cls, eff_old));
-            }
-
-            for (i, t2_slot, stored_len, stored_cls, eff_old) in pending_hits {
-                let t2_ptr = st.slot_ptr(t2_slot, a.max_slots_per_chunk, &a.class_strides);
-                let kind = match eff_old {
-                    Some((old_key, old_freq, old_len)) => {
-                        if let Some(dup) = st.key_index.get(old_key) {
-                            st.key_index.remove(old_key);
-                            st.remove_slot(dup, a.max_slots_per_chunk);
-                        }
-                        match class_for_len(old_len, a.num_classes, &a.class_strides) {
-                            Some(oc) if oc == stored_cls => CopyKind::Swap {
-                                t2_slot,
-                                t2_ptr,
-                                old_key,
-                                old_freq,
-                                old_len,
-                                new_len: stored_len,
-                            },
-                            Some(oc) => {
-                                if let Some(demote_slot) = reserve_demote_slot(
-                                    &mut st,
-                                    oc,
-                                    a.max_slots_per_chunk,
-                                    a.chunk_mmap_bytes,
-                                    effective_max_bytes,
-                                    a.max_chunks,
-                                ) {
-                                    let demote_ptr = st.slot_ptr(
-                                        demote_slot,
-                                        a.max_slots_per_chunk,
-                                        &a.class_strides,
-                                    );
-                                    CopyKind::CopyBoth {
-                                        promote_slot: t2_slot,
-                                        promote_ptr: t2_ptr,
-                                        demote_slot,
-                                        demote_ptr,
-                                        old_key,
-                                        old_freq,
-                                        old_len,
-                                        new_len: stored_len,
-                                    }
-                                } else {
-                                    CopyKind::PromoteAndSaveOld {
-                                        promote_slot: t2_slot,
-                                        promote_ptr: t2_ptr,
-                                        old_key,
-                                        old_freq,
-                                        old_len,
-                                        new_len: stored_len,
-                                        saved_old: vec![0u8; old_len],
-                                    }
-                                }
-                            }
-                            None => CopyKind::PromoteOnly {
-                                promote_slot: t2_slot,
-                                promote_ptr: t2_ptr,
-                                new_len: stored_len,
-                            },
-                        }
-                    }
-                    None => CopyKind::PromoteOnly {
-                        promote_slot: t2_slot,
-                        promote_ptr: t2_ptr,
-                        new_len: stored_len,
-                    },
-                };
-                ops.push(PlannedOp {
-                    t1_ptr: t1_ptrs[i],
-                    t1_stride: t1_strides[i],
-                    kind,
-                });
-            }
-
-            for i in 0..n {
-                if is_hit[i] {
-                    continue;
-                }
-                miss_count += 1;
-                let Some((old_key, old_freq, old_len)) = old_items[i] else {
-                    continue;
-                };
-                if old_len == 0
-                    || old_len > t1_strides[i]
-                    || (old_key.layer as usize) >= self.cfg.num_layers
-                    || (old_key.expert as usize) >= self.cfg.num_experts
-                {
-                    continue;
-                }
-                let Some(old_cls) = class_for_len(old_len, a.num_classes, &a.class_strides) else {
-                    continue;
-                };
-                if let Some(dup) = st.key_index.get(old_key) {
-                    st.key_index.remove(old_key);
-                    st.remove_slot(dup, a.max_slots_per_chunk);
-                }
-                let kind = if let Some(demote_slot) = reserve_demote_slot(
-                    &mut st,
-                    old_cls,
-                    a.max_slots_per_chunk,
-                    a.chunk_mmap_bytes,
-                    effective_max_bytes,
-                    a.max_chunks,
-                ) {
-                    let demote_ptr =
-                        st.slot_ptr(demote_slot, a.max_slots_per_chunk, &a.class_strides);
-                    CopyKind::DemoteOnly {
-                        demote_slot,
-                        demote_ptr,
-                        old_key,
-                        old_freq,
-                        old_len,
-                    }
-                } else {
-                    CopyKind::SaveOldOnly {
-                        old_key,
-                        old_freq,
-                        old_len,
-                        saved_old: vec![0u8; old_len],
-                    }
-                };
-                ops.push(PlannedOp {
-                    t1_ptr: t1_ptrs[i],
-                    t1_stride: t1_strides[i],
-                    kind,
-                });
-            }
-        }
-
-        let n_ops = ops.len();
-        if n_ops > 0 {
-            let max_thr = std::thread::available_parallelism()
-                .map_or(4, |v| v.get())
-                .clamp(1, 6);
-            let n_thr = n_ops.min(max_thr);
-            if n_thr <= 1 {
-                for op in &mut ops {
-                    run_batch_op(op, &on_hit);
-                }
-            } else {
-                let chunk = n_ops.div_ceil(n_thr);
-                std::thread::scope(|s| {
-                    let mut rest: &mut [PlannedOp] = &mut ops;
-                    let mut handles = Vec::with_capacity(n_thr.saturating_sub(1));
-                    while rest.len() > chunk {
-                        let (head, tail) = rest.split_at_mut(chunk);
-                        rest = tail;
-                        handles.push(s.spawn(|| {
-                            for op in head {
-                                run_batch_op(op, &on_hit);
-                            }
-                        }));
-                    }
-                    for op in rest {
-                        run_batch_op(op, &on_hit);
-                    }
-                    for h in handles {
-                        h.join().expect("T2 batch copy worker panicked");
-                    }
-                });
-            }
-        }
-
-        {
-            let mut st = a.state.lock().unwrap();
-            for op in &ops {
-                match &op.kind {
-                    CopyKind::Swap {
-                        t2_slot,
-                        old_key,
-                        old_freq,
-                        old_len,
-                        ..
-                    }
-                    | CopyKind::DemoteOnly {
-                        demote_slot: t2_slot,
-                        old_key,
-                        old_freq,
-                        old_len,
-                        ..
-                    } => {
-                        reattach_occupied(
-                            &mut st,
-                            *t2_slot,
-                            *old_key,
-                            *old_len,
-                            *old_freq,
-                            a.max_slots_per_chunk,
-                        );
-                    }
-                    CopyKind::CopyBoth {
-                        promote_slot,
-                        demote_slot,
-                        old_key,
-                        old_freq,
-                        old_len,
-                        ..
-                    } => {
-                        reattach_free(&mut st, *promote_slot, a.max_slots_per_chunk);
-                        reattach_occupied(
-                            &mut st,
-                            *demote_slot,
-                            *old_key,
-                            *old_len,
-                            *old_freq,
-                            a.max_slots_per_chunk,
-                        );
-                    }
-                    CopyKind::PromoteOnly { promote_slot, .. }
-                    | CopyKind::PromoteAndSaveOld { promote_slot, .. } => {
-                        reattach_free(&mut st, *promote_slot, a.max_slots_per_chunk);
-                    }
-                    CopyKind::SaveOldOnly { .. } => {}
-                }
-            }
-            for op in &ops {
-                match &op.kind {
-                    CopyKind::PromoteAndSaveOld {
-                        old_key,
-                        old_freq,
-                        saved_old,
-                        ..
-                    }
-                    | CopyKind::SaveOldOnly {
-                        old_key,
-                        old_freq,
-                        saved_old,
-                        ..
-                    } => {
-                        st.demote_locked(
-                            &self.cfg,
-                            effective_max_bytes,
-                            a.num_classes,
-                            &a.class_strides,
-                            a.chunk_mmap_bytes,
-                            a.max_slots_per_chunk,
-                            &a.slots_per_chunk,
-                            self.mem_reader.as_ref(),
-                            *old_key,
-                            saved_old,
-                            *old_freq,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            st.hits += hit_count as u64;
-            st.misses += miss_count as u64;
-        }
-
-        hits_out.copy_from_slice(&is_hit);
+        let mut planned = self.build_planned_batch(
+            a,
+            old_items,
+            new_keys,
+            new_lens,
+            t1_ptrs,
+            t1_strides,
+            hits_out,
+            None,
+        );
+        execute_batch_ops(&mut planned.ops, &on_hit, parallel_for);
+        planned.executed = true;
+        let hit_count = planned.hit_count;
+        planned.finish_with_tier(self);
         hit_count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_batch<F>(
+        &self,
+        old_items: &[Option<(ExpertKey, u8, usize)>],
+        new_keys: &[ExpertKey],
+        new_lens: &[usize],
+        t1_ptrs: &[*mut u8],
+        t1_strides: &[usize],
+        hits_out: &mut [bool],
+        on_hit: F,
+    ) -> usize
+    where
+        F: Fn(*mut u8, usize, usize) + Sync,
+    {
+        self.resolve_batch_with_runner(
+            old_items,
+            new_keys,
+            new_lens,
+            t1_ptrs,
+            t1_strides,
+            hits_out,
+            on_hit,
+            None,
+        )
     }
 
     pub fn remove(&self, key: ExpertKey) -> bool {
@@ -2706,5 +2974,166 @@ mod batch_tests {
         let st = t2.stats();
         assert_eq!(st.slots_occupied, 8);
         assert_eq!(st.bytes_resident, (2 * chunk) as u64);
+    }
+
+    #[test]
+    fn resolve_batch_cap_reached_evicts_lru_without_saved_old() {
+        let small = 4096usize;
+        let large = 8192usize;
+        let chunk = 16 * 1024usize;
+        let mut cfg = RamTierConfig::new_multi_class(4, 64, &[small, large], (2 * chunk) as u64);
+        cfg.chunk_bytes = chunk;
+        cfg.register_global = false;
+        let t2 = MoeRamTier::with_mem_reader(cfg, unlimited_mem());
+
+        for e in 0..4u32 {
+            assert!(t2.demote(ExpertKey::new(0, e), &pattern(0, e, 3800), 1));
+        }
+        for e in 0..2u32 {
+            assert!(t2.demote(ExpertKey::new(1, e), &pattern(1, e, 7800), 1));
+        }
+        let st_before = t2.stats();
+        assert_eq!(st_before.bytes_resident, (2 * chunk) as u64);
+        assert_eq!(st_before.evictions, 0);
+
+        let n = 4usize;
+        let mut t1_slots: Vec<Vec<u8>> = vec![vec![0xBBu8; large]; n];
+        let old_items = vec![
+            Some((ExpertKey::new(2, 0), 5, 3800)),
+            Some((ExpertKey::new(2, 1), 5, 3800)),
+            Some((ExpertKey::new(2, 2), 6, 3800)),
+            Some((ExpertKey::new(2, 3), 6, 3800)),
+        ];
+        let new_keys = vec![
+            ExpertKey::new(1, 0),
+            ExpertKey::new(1, 1),
+            ExpertKey::new(3, 0),
+            ExpertKey::new(3, 1),
+        ];
+        let new_lens = vec![7800, 7800, 3800, 3800];
+        for (i, slot) in t1_slots.iter_mut().enumerate() {
+            slot[..3800].copy_from_slice(&pattern(2, i as u32, 3800));
+        }
+        let t1_ptrs: Vec<*mut u8> = t1_slots.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        let t1_strides = vec![large; n];
+        let mut hits = vec![false; n];
+        let called = AtomicUsize::new(0);
+        let runner = |len: usize, f: &(dyn Fn(usize, usize) + Sync)| {
+            called.fetch_add(1, Ordering::Relaxed);
+            let mid = len / 2;
+            std::thread::scope(|s| {
+                let h = s.spawn(|| f(0, mid));
+                f(mid, len);
+                h.join().unwrap();
+            });
+        };
+        let got = t2.resolve_batch_with_runner(
+            &old_items,
+            &new_keys,
+            &new_lens,
+            &t1_ptrs,
+            &t1_strides,
+            &mut hits,
+            |_, _, _| {},
+            Some(&runner),
+        );
+        assert_eq!(got, 2);
+        assert!(hits[0] && hits[1] && !hits[2] && !hits[3]);
+        assert_eq!(called.load(Ordering::Relaxed), 1);
+        assert_eq!(&t1_slots[0][..7800], pattern(1, 0, 7800).as_slice());
+        assert_eq!(&t1_slots[1][..7800], pattern(1, 1, 7800).as_slice());
+
+        let st_after = t2.stats();
+        assert_eq!(st_after.evictions, 4);
+        assert_eq!(st_after.hits, 2);
+        assert_eq!(st_after.misses, 2);
+        assert_eq!(st_after.bytes_resident, (2 * chunk) as u64);
+
+        let mut check = vec![0u8; large];
+        for i in 0..4usize {
+            let ok = ExpertKey::new(2, i as u32);
+            assert!(t2.contains(ok), "demoted key {ok:?} missing");
+            assert_eq!(t2.take_into(ok, &mut check), Some(3800));
+            assert_eq!(&check[..3800], pattern(2, i as u32, 3800).as_slice());
+        }
+    }
+
+    #[test]
+    fn planned_batch_deferred_execute_and_abort_rollback() {
+        let stride = 4096usize;
+        let payload = 3900usize;
+        let mut cfg = RamTierConfig::new(4, 32, stride, 256 * 1024);
+        cfg.chunk_bytes = 64 * 1024;
+        cfg.register_global = false;
+        let t2 = MoeRamTier::with_mem_reader(cfg, unlimited_mem());
+
+        for e in 0..4u32 {
+            assert!(t2.demote(ExpertKey::new(0, e), &pattern(0, e, payload), (e + 1) as u8));
+        }
+        let mut t1_slots: Vec<Vec<u8>> = vec![vec![0xDDu8; stride]; 4];
+        let old_items = vec![
+            Some((ExpertKey::new(1, 0), 9, payload)),
+            None,
+            Some((ExpertKey::new(1, 2), 8, payload)),
+            None,
+        ];
+        let new_keys = vec![
+            ExpertKey::new(0, 0),
+            ExpertKey::new(0, 1),
+            ExpertKey::new(2, 2),
+            ExpertKey::new(2, 3),
+        ];
+        let new_lens = vec![payload; 4];
+        for i in [0usize, 2] {
+            t1_slots[i][..payload].copy_from_slice(&pattern(1, i as u32, payload));
+        }
+        let t1_ptrs: Vec<*mut u8> = t1_slots.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        let t1_strides = vec![stride; 4];
+        let mut hits = vec![false; 4];
+
+        let (hit_cnt, pending) = t2.plan_resolve_batch(
+            &old_items,
+            &new_keys,
+            &new_lens,
+            &t1_ptrs,
+            &t1_strides,
+            &mut hits,
+            &|_, _, _| {},
+        );
+        assert_eq!(hit_cnt, 2);
+        assert!(hits[0] && hits[1] && !hits[2] && !hits[3]);
+        drop(pending);
+        for e in 0..4u32 {
+            assert!(t2.contains(ExpertKey::new(0, e)), "aborted batch lost key {e}");
+        }
+        assert!(!t2.contains(ExpertKey::new(1, 0)));
+        assert!(!t2.contains(ExpertKey::new(1, 2)));
+        let st_abort = t2.stats();
+        assert_eq!(st_abort.hits, 0);
+        assert_eq!(st_abort.misses, 0);
+
+        let (hit_cnt, pending) = t2.plan_resolve_batch(
+            &old_items,
+            &new_keys,
+            &new_lens,
+            &t1_ptrs,
+            &t1_strides,
+            &mut hits,
+            &|_, _, _| {},
+        );
+        assert_eq!(hit_cnt, 2);
+        let mut pending = pending.expect("expected pending batch");
+        t2.execute_planned_batch(&mut *pending, &|_, _, _| {}, None);
+        t2.finish_planned_batch(pending);
+
+        assert_eq!(&t1_slots[0][..payload], pattern(0, 0, payload).as_slice());
+        assert_eq!(&t1_slots[1][..payload], pattern(0, 1, payload).as_slice());
+        assert!(t2.contains(ExpertKey::new(1, 0)));
+        assert!(t2.contains(ExpertKey::new(1, 2)));
+        assert!(!t2.contains(ExpertKey::new(0, 0)));
+        assert!(!t2.contains(ExpertKey::new(0, 1)));
+        let st_done = t2.stats();
+        assert_eq!(st_done.hits, 2);
+        assert_eq!(st_done.misses, 2);
     }
 }

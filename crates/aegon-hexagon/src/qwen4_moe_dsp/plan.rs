@@ -532,6 +532,55 @@ impl LayerExpertPlan<'_> {
     }
 }
 
+pub(crate) struct T2PendingBatch {
+    tier: Arc<MoeRamTier>,
+    pending: Option<Box<dyn std::any::Any + Send>>,
+    clean_dcache: bool,
+}
+
+impl T2PendingBatch {
+    pub(crate) fn new(
+        tier: Arc<MoeRamTier>,
+        pending: Box<dyn std::any::Any + Send>,
+        clean_dcache: bool,
+    ) -> Self {
+        Self {
+            tier,
+            pending: Some(pending),
+            clean_dcache,
+        }
+    }
+
+    pub(crate) fn execute_and_finish(mut self, pool: &CpuPool) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        let clean_dcache = self.clean_dcache;
+        let on_hit = move |t1_ptr: *mut u8, new_len: usize, slot_stride: usize| {
+            let tail_end = (new_len + 128).min(slot_stride);
+            if new_len < tail_end {
+                // SAFETY: `t1_ptr` is exclusively owned for this slot and `tail_end <= slot_stride`.
+                unsafe {
+                    std::ptr::write_bytes(t1_ptr.add(new_len), 0, tail_end - new_len);
+                }
+            }
+            if clean_dcache {
+                cache_write_back(t1_ptr, tail_end);
+            }
+        };
+        let runner = |n: usize, f: &(dyn Fn(usize, usize) + Sync)| {
+            pool_parallel_for(pool, n, f);
+        };
+        let prof = moe_prof::on().then(std::time::Instant::now);
+        self.tier
+            .execute_planned_batch(&mut *pending, &on_hit, Some(&runner));
+        self.tier.finish_planned_batch(pending);
+        if let Some(t) = prof {
+            moe_prof::DEMAND_RAM.add(t);
+        }
+    }
+}
+
 pub(crate) struct PrefillExpertPlan<'a> {
     pub(crate) unique_experts: u64,
     pub(crate) hit_groups: Vec<Qwen4ExpGroup>,
@@ -540,6 +589,7 @@ pub(crate) struct PrefillExpertPlan<'a> {
     pub(crate) miss_ptrs: Vec<usize>,
     pub(crate) miss_sync_lens: Vec<usize>,
     pub(crate) miss_jobs: Vec<Option<MissJob<'a>>>,
+    pub(crate) t2_pending: Option<T2PendingBatch>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -626,22 +676,23 @@ pub(super) fn predict_batch_lookahead_with_probs(
     top_k: usize,
     max_candidates: usize,
     out_candidates: &mut Vec<(u32, f32)>,
-    scratch: &mut Vec<i16>,
+    _scratch: &mut Vec<i16>,
 ) {
     out_candidates.clear();
     if batch == 0 || hs == 0 || num_experts == 0 || top_k == 0 || max_candidates == 0 {
         return;
     }
     let k = top_k.min(16).min(num_experts);
-    let mut tok_top = [0u32; 16];
-    let mut tok_probs = [0.0f32; 16];
 
     if batch == 1 {
-        let n = router.predict_with_probs(
+        let mut tok_top = [0u32; 16];
+        let mut tok_probs = [0.0f32; 16];
+        let n = router.predict_batch_with_probs(
             &mixed_in_b[..hs],
+            1,
+            k,
             &mut tok_top[..k],
             &mut tok_probs[..k],
-            scratch,
         );
         let take = n.min(max_candidates);
         for i in 0..take {
@@ -650,18 +701,22 @@ pub(super) fn predict_batch_lookahead_with_probs(
         return;
     }
 
+    let mut all_top = vec![0u32; batch * k];
+    let mut all_probs = vec![0.0f32; batch * k];
+    let eff_k = router.predict_batch_with_probs(
+        &mixed_in_b[..batch * hs],
+        batch,
+        k,
+        &mut all_top,
+        &mut all_probs,
+    );
     let mut votes: Vec<(u32, f32)> = vec![(0u32, 0.0f32); num_experts];
-    let mut seen: Vec<u32> = Vec::with_capacity(batch * k);
+    let mut seen: Vec<u32> = Vec::with_capacity((batch * eff_k).min(num_experts));
     for t in 0..batch {
-        let n = router.predict_with_probs(
-            &mixed_in_b[t * hs..(t + 1) * hs],
-            &mut tok_top[..k],
-            &mut tok_probs[..k],
-            scratch,
-        );
-        for i in 0..n {
-            let eid = tok_top[i];
-            let p = tok_probs[i];
+        let base = t * k;
+        for i in 0..eff_k {
+            let eid = all_top[base + i];
+            let p = all_probs[base + i];
             let entry = &mut votes[eid as usize];
             if entry.0 == 0 {
                 seen.push(eid);
@@ -741,21 +796,23 @@ pub(super) fn predict_batch_lookahead_with_probs_pool(
         }
         // SAFETY: each `tid` exclusively owns `votes_ptrs[tid]` of length `ctx.num_experts`.
         let votes = unsafe { std::slice::from_raw_parts_mut(ctx.votes_ptrs[tid], ctx.num_experts) };
-        let mut tok_top = [0u32; 16];
-        let mut tok_probs = [0.0f32; 16];
-        let mut local_scratch = Vec::with_capacity(ctx.hs);
-        for t in t0..t1 {
-            let n = ctx.router.predict_with_probs(
-                &ctx.mixed_in_b[t * ctx.hs..(t + 1) * ctx.hs],
-                &mut tok_top[..ctx.k],
-                &mut tok_probs[..ctx.k],
-                &mut local_scratch,
-            );
-            for i in 0..n {
-                let entry = &mut votes[tok_top[i] as usize];
+        let n_tok = t1 - t0;
+        let mut local_eids = vec![0u32; n_tok * ctx.k];
+        let mut local_probs = vec![0.0f32; n_tok * ctx.k];
+        let eff_k = ctx.router.predict_batch_with_probs(
+            &ctx.mixed_in_b[t0 * ctx.hs..t1 * ctx.hs],
+            n_tok,
+            ctx.k,
+            &mut local_eids,
+            &mut local_probs,
+        );
+        for t in 0..n_tok {
+            let base = t * ctx.k;
+            for i in 0..eff_k {
+                let entry = &mut votes[local_eids[base + i] as usize];
                 entry.0 += 1;
-                if tok_probs[i] > entry.1 {
-                    entry.1 = tok_probs[i];
+                if local_probs[base + i] > entry.1 {
+                    entry.1 = local_probs[base + i];
                 }
             }
         }

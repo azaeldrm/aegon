@@ -28,6 +28,11 @@ pub struct CpuPool {
 impl CpuPool {
     pub fn new(num_threads: usize) -> Self {
         let n = num_threads.max(1);
+        let fast_mask = if cfg!(target_os = "android") {
+            cached_fast_core_mask()
+        } else {
+            0
+        };
         let shared = Arc::new(Shared {
             n_threads: n,
             dispatch_lock: Mutex::new(()),
@@ -45,6 +50,13 @@ impl CpuPool {
         for tid in 1..n {
             let sh = Arc::clone(&shared);
             workers.push(std::thread::spawn(move || {
+                if fast_mask != 0
+                    && let Some(cur) = affinity::get()
+                    && cur & fast_mask != 0
+                    && cur & fast_mask != cur
+                {
+                    let _ = affinity::set(cur & fast_mask);
+                }
                 let mut last_epoch = 0usize;
                 loop {
                     for _ in 0..SPIN_BEFORE_SLEEP {
@@ -120,10 +132,14 @@ pub struct FastCoreGuard {
     saved: Option<u64>,
 }
 
+fn cached_fast_core_mask() -> u64 {
+    static FAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FAST.get_or_init(fast_core_mask)
+}
+
 impl FastCoreGuard {
     pub fn new() -> Self {
-        static FAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let fast = *FAST.get_or_init(fast_core_mask);
+        let fast = cached_fast_core_mask();
         let saved = if fast == 0 { None } else { affinity::get() };
         match saved {
             Some(cur) if cur & fast != 0 && cur & fast != cur && affinity::set(cur & fast) => {
