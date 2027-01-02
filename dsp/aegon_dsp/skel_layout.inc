@@ -190,6 +190,9 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_Q4_F32_TAIL_GEMM_B      134u
 #define JOB_KIND_Q4P_HC_NORM_B           135u
 #define JOB_KIND_Q4P_TRUNK_ELEM_B        136u
+#define JOB_KIND_HMX_FITQ_MOE_PACK       137u
+#define JOB_KIND_HMX_FITQ_MOE_EXPAND     138u
+#define JOB_KIND_HMX_FITQ_MOE_UNPACK     139u
 
 #define Q4P_ELEM_HC_ACT_DOWN             0u
 #define Q4P_ELEM_INJECT                  1u

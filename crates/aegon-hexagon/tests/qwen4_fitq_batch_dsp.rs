@@ -344,7 +344,7 @@ void test_apply_sign_bits(
     // SAFETY: exported signature matches FnTestApplySigns.
     let apply_signs: FnTestApplySigns = unsafe { std::mem::transmute(sym("test_apply_sign_bits")) };
 
-    let mut init_in = [4u32, vtcm_bytes, 0u32, 1u32];
+    let mut init_in = [4u32, vtcm_bytes, 0u32, 0u32];
     let mut init_out = [0u64; 6];
     let mut pra = [
         RemoteArg {

@@ -1868,13 +1868,86 @@ static int q4p_run_moe_group_batch_into(
         }
 
         uint64_t total_pairs = 0u;
+        uint32_t n_cold = 0u;
+#if AEGON_HMX_ACTIVE
+        uint32_t hmx_min_m = (D->exps_had_log2 != 0u) ? D->exps_had_log2 : 8u;
+        uint32_t fitq_hmx_on = (hmx_min_m != 255u) && hmx_fitq_moe_ready();
+        uint8_t done_mask[Q4_PREFILL_MAX_UNIQ];
+        uint32_t n_hot = 0u;
+        if (fitq_hmx_on) {
+            __builtin_memset(done_mask, 0, n_groups);
+            for (uint32_t g = 0u; g < n_groups; g++) {
+                uint32_t m = groups[g].n_toks;
+                if (m > 0u && m <= Q4_PREFILL_MAX_B && m <= batch) {
+                    total_pairs += m;
+                    if (m >= hmx_min_m && hmx_fitq_moe_eligible((const uint8_t *)(uintptr_t)groups[g].exp_dsp_va, hs, inter)) {
+                        n_hot++;
+                    } else {
+                        n_cold++;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t g = 0u; g < n_groups; g++) {
+                uint32_t m = groups[g].n_toks;
+                if (m > 0u && m <= Q4_PREFILL_MAX_B && m <= batch) total_pairs += m;
+            }
+            n_cold = n_groups;
+        }
+#else
         for (uint32_t g = 0u; g < n_groups; g++) {
             uint32_t m = groups[g].n_toks;
             if (m > 0u && m <= Q4_PREFILL_MAX_B && m <= batch) total_pairs += m;
         }
+        n_cold = n_groups;
+#endif
         q4p_prof_mark(Q4PT_MOE_OTHER);
 
-        if (n_groups > 0u) {
+#if AEGON_HMX_ACTIVE
+        if (fitq_hmx_on && n_hot > 0u) {
+            if (hmx_ensure_locked()) {
+                for (uint32_t g = 0u; g < n_groups; g++) {
+                    const qwen4_exp_group_t *grp = &groups[g];
+                    uint32_t m_tot = grp->n_toks;
+                    if (m_tot < hmx_min_m || m_tot > Q4_PREFILL_MAX_B || m_tot > batch || grp->exp_dsp_va == 0u) continue;
+                    const uint8_t *rec = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
+                    if (!hmx_fitq_moe_eligible(rec, hs, inter)) continue;
+
+                    uint8_t v_tok[Q4_PREFILL_MAX_B];
+                    uint8_t v_k[Q4_PREFILL_MAX_B];
+                    uint32_t valid = 0u;
+                    for (uint32_t j = 0u; j < m_tot; j++) {
+                        uint32_t tok = (uint32_t)grp->tok_idx[j];
+                        uint32_t tk  = (uint32_t)grp->tok_k[j];
+                        if (tok >= batch || tk >= top_k) continue;
+                        g_q4p_exp_w[tok][tk] = grp->tok_w[j];
+                        v_tok[valid] = (uint8_t)tok;
+                        v_k[valid] = (uint8_t)tk;
+                        valid++;
+                    }
+                    if (valid == 0u) {
+                        done_mask[g] = 1u;
+                        continue;
+                    }
+                    if (valid < hmx_min_m) {
+                        n_cold++;
+                        continue;
+                    }
+                    fitq_run_expert_blob_hmx(
+                        rec, valid, v_tok, v_k, top_k, hs, inter,
+                        shared_gu, shared_gu ? a8_table : NULL, mixed_in_b, exp_out_b
+                    );
+                    done_mask[g] = 1u;
+                }
+                hmx_release_op_lock();
+                g_fitq_batch_skip_mask = done_mask;
+            } else {
+                n_cold = n_groups;
+            }
+        }
+#endif
+
+        if (n_cold > 0u) {
             g_ctx.job_kind = JOB_KIND_FITQ_EXPERTS_BATCH;
             g_ctx.q2g_batch_job.groups = groups;
             g_ctx.q2g_batch_job.n_groups = n_groups;
@@ -1894,6 +1967,9 @@ static int q4p_run_moe_group_batch_into(
             __atomic_store_n(&g_ctx.q2g_batch_job.next_group, 0u, __ATOMIC_RELAXED);
             dispatch_current_job();
         }
+#if AEGON_HMX_ACTIVE
+        g_fitq_batch_skip_mask = NULL;
+#endif
 
         if (D->flags & 2u) {
             q4p_prof_mark(Q4PT_MOE_EXPERTS);

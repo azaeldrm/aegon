@@ -3236,6 +3236,8 @@ static __attribute__((noinline)) void run_fitq_prequant_b_slice(uint32_t tid) {
     }
 }
 
+static const uint8_t *g_fitq_batch_skip_mask = NULL;
+
 static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid) {
     q2g_experts_batch_job_t *jb = &g_ctx.q2g_batch_job;
     uint32_t n_groups = jb->n_groups;
@@ -3246,6 +3248,7 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
     size_t a8_stride = fitq_a8_tok_stride(hs);
     size_t q_b = (hs + 127u) & ~((size_t)127u);
     uint32_t n_blk = fitq_a8_block_count(hs);
+    const uint8_t *skip_mask = g_fitq_batch_skip_mask;
 
     fitq_thr_ws_t ws;
     fitq_bind_thr_ws(tid, &ws);
@@ -3255,6 +3258,7 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
     for (;;) {
         uint32_t g = __atomic_fetch_add(&jb->next_group, 1u, __ATOMIC_RELAXED);
         if (g >= n_groups) break;
+        if (skip_mask && skip_mask[g]) continue;
         const qwen4_exp_group_t *grp = &jb->groups[g];
         uint32_t m_tot = grp->n_toks;
         if (m_tot == 0u || m_tot > Q4_PREFILL_MAX_B || m_tot > batch || grp->exp_dsp_va == 0u) continue;
