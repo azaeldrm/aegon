@@ -53,9 +53,14 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
   private val problems = mutableListOf<String>()
 
   fun each(name: String, looks: List<Look> = listOf(Look.DARK, Look.LIGHT), content: @Composable () -> Unit) =
-    looks.forEach { shoot(name, it, content) }
+    looks.forEach { shoot(name, it, content = content) }
 
-  fun shoot(name: String, look: Look, content: @Composable () -> Unit) {
+  fun shoot(
+    name: String,
+    look: Look,
+    content: @Composable () -> Unit,
+    extraCheck: () -> Unit = {},
+  ) {
     shadowOf(ApplicationProvider.getApplicationContext<Application>().packageManager)
       .addActivityIfNotPresent(ComponentName(ApplicationProvider.getApplicationContext(), ComponentActivity::class.java))
     RuntimeEnvironment.setQualifiers("w${look.widthDp}dp-h${look.heightDp}dp-xhdpi")
@@ -78,6 +83,7 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
       }
       repeat(9) { rule.mainClock.advanceTimeBy(100) }
       check("$name-${look.tag}", look)
+      extraCheck()
       scenario.onActivity { save(it, "$name-${look.tag}") }
     }
   }
