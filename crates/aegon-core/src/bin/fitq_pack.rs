@@ -3,19 +3,20 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aegon_core::config::Qwen4MoeConfig;
+use aegon_core::config::{Qwen35Config, Qwen4MoeConfig};
 use aegon_core::fitq::{
-    FitqCheckpoint, FitqRecordKind, fitq_code_name, pack_dense_fitq_from_base,
+    FitqCheckpoint, FitqExpertHeader, FitqRecordKind, fitq_code_name, pack_dense_fitq_from_base,
     pack_dense_fitq_from_hf,
 };
 use aegon_core::format::{
-    AegonFile, AegonWriter, DType, EXPERT_ALIGN, TENSOR_FLAG_EXPERT_ALIGN_4K, align_up,
+    AegonFile, AegonWriter, ArchId, DType, EXPERT_ALIGN, TENSOR_FLAG_EXPERT_ALIGN_4K, align_up,
     encode_fitq_layer_dir,
 };
 use aegon_core::json::parse_json;
 use aegon_core::quant::{
     bf16_to_f32, f16_to_f32, q8_row_stride_bytes, quantize_row_packed_q8_g32,
 };
+use aegon_core::weights::WeightSource;
 
 struct OverlayEntry {
     dtype: DType,
@@ -457,11 +458,524 @@ fn parse_legacy_expert_layer(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("blk.")?;
     let (ls, suffix) = rest.split_once('.')?;
     match suffix {
-        "exps_q2g64" | "exps_q2g32" | "exps_q3g32" | "exps_q4g32" | "exps_map" | "exps_fitq" => {
-            ls.parse::<usize>().ok()
-        }
+        "exps_q2g64"
+        | "exps_q2g32"
+        | "exps_q3g32"
+        | "exps_q4g32"
+        | "exps_map"
+        | "exps_fitq"
+        | "ffn_gate_exps.weight"
+        | "ffn_up_exps.weight"
+        | "ffn_down_exps.weight" => ls.parse::<usize>().ok(),
         _ => None,
     }
+}
+
+#[derive(Debug)]
+struct MoeFitqPackReport {
+    fitq_layers: usize,
+    overlay_tensors: usize,
+    exp_streams_bytes: u64,
+    exp_scales_bytes: u64,
+    exp_out_signs_bytes: u64,
+    exp_dn_in_signs_bytes: u64,
+    exp_gu_in_signs_bytes: u64,
+    base_expert_bytes_kept: u64,
+    exp_padded_total_bytes: u64,
+    non_expert_bytes: u64,
+    ple_bytes: u64,
+    code_counts: BTreeMap<String, usize>,
+}
+
+fn engram_dtype_mode_name(mode: EngramDTypeMode) -> &'static str {
+    match mode {
+        EngramDTypeMode::Q4 => "q4",
+        EngramDTypeMode::Q8 => "q8",
+        EngramDTypeMode::Bf16 => "bf16",
+    }
+}
+
+fn verify_packed_moe_fitq(
+    out_path: &Path,
+    expected_arch: ArchId,
+    first_moe_layer: usize,
+    fitq_layers: &BTreeSet<usize>,
+    num_experts: usize,
+    hs: usize,
+    inter: usize,
+    kept_tensors: &BTreeSet<String>,
+) -> Result<(), String> {
+    let af = AegonFile::open(out_path)
+        .map_err(|e| format!("verify reopen {}: {e}", out_path.display()))?;
+    let ws = WeightSource::open(out_path)
+        .map_err(|e| format!("verify open WeightSource {}: {e}", out_path.display()))?;
+    if af.header.arch_id != expected_arch {
+        return Err(format!(
+            "verify arch mismatch: got {:?}, expected {expected_arch:?}",
+            af.header.arch_id
+        ));
+    }
+    for l in 0..first_moe_layer {
+        if ws.has_fitq_experts(l) {
+            return Err(format!(
+                "verify failed: dense layer {l} (< first_moe_layer={first_moe_layer}) has exps_fitq"
+            ));
+        }
+    }
+    let out_names: BTreeSet<&str> = af.tensors.iter().map(|t| t.name.as_str()).collect();
+    for name in kept_tensors {
+        if !out_names.contains(name.as_str()) {
+            return Err(format!("verify failed: kept base tensor '{name}' missing from output"));
+        }
+    }
+    for t in &af.tensors {
+        if let Some(l) = parse_legacy_expert_layer(&t.name)
+            && fitq_layers.contains(&l)
+            && t.name != format!("blk.{l}.exps_fitq")
+        {
+            return Err(format!(
+                "verify failed: legacy expert tensor '{}' remained for FITQ layer {l}",
+                t.name
+            ));
+        }
+    }
+    for &l in fitq_layers {
+        if !ws.has_fitq_experts(l) {
+            return Err(format!("verify failed: missing exps_fitq table for layer {l}"));
+        }
+        let n_slots = ws.fitq_expert_count(l)?;
+        if n_slots != num_experts {
+            return Err(format!(
+                "verify failed: layer {l} exps_fitq slot count {n_slots} != {num_experts}"
+            ));
+        }
+        for eid in 0..num_experts {
+            let loc = ws.fitq_expert_location(l, eid)?;
+            if !loc.aligned_4k
+                || !loc.file_offset.is_multiple_of(EXPERT_ALIGN)
+                || !(loc.padded_len as u64).is_multiple_of(EXPERT_ALIGN)
+            {
+                return Err(format!(
+                    "verify failed: layer {l} expert {eid} not 4 KiB aligned (offset={} padded_len={} aligned_4k={})",
+                    loc.file_offset, loc.padded_len, loc.aligned_4k
+                ));
+            }
+            let blob = ws.fitq_expert_bytes(l, eid)?;
+            let hdr = FitqExpertHeader::from_bytes(blob)
+                .map_err(|e| format!("verify failed: layer {l} expert {eid} header: {e}"))?;
+            hdr.validate_against_dims(hs, inter)
+                .map_err(|e| format!("verify failed: layer {l} expert {eid} dims: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_moe_fitq(
+    base_path: &Path,
+    fitq_dir: &Path,
+    out_path: &Path,
+    overlay_dir: Option<&Path>,
+    engram_dtype_mode: EngramDTypeMode,
+    allow_partial: bool,
+    allow_trim: bool,
+    verify_digests: bool,
+) -> Result<MoeFitqPackReport, String> {
+    let base = AegonFile::open(base_path)?;
+    let (hs, inter, num_experts, first_moe_layer, num_layers, qwen4_cfg) = match base.header.arch_id {
+        ArchId::QwenMoE => {
+            let cfg = Qwen4MoeConfig::from_json_bytes(base.config_bytes())
+                .map_err(|e| format!("parse Qwen4MoeConfig: {e}"))?;
+            (
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+                cfg.num_experts,
+                0usize,
+                cfg.num_hidden_layers,
+                Some(cfg),
+            )
+        }
+        ArchId::GqaDense => {
+            if engram_dtype_mode != EngramDTypeMode::Q4 {
+                return Err(format!(
+                    "--engram-dtype {} is not supported for GqaDense (no Engram table)",
+                    engram_dtype_mode_name(engram_dtype_mode)
+                ));
+            }
+            let cfg = Qwen35Config::from_json_bytes(base.config_bytes())
+                .map_err(|e| format!("parse Qwen35Config: {e}"))?;
+            let moe = cfg
+                .moe
+                .as_ref()
+                .ok_or_else(|| "GqaDense base pack has no MoE config; use --dense for dense models".to_string())?;
+            if moe.first_moe_layer >= cfg.num_hidden_layers {
+                return Err(format!(
+                    "GqaDense MoE first_moe_layer={} >= num_hidden_layers={}",
+                    moe.first_moe_layer, cfg.num_hidden_layers
+                ));
+            }
+            (
+                cfg.hidden_size,
+                moe.expert_intermediate,
+                moe.num_experts,
+                moe.first_moe_layer,
+                cfg.num_hidden_layers,
+                None,
+            )
+        }
+        other => {
+            return Err(format!(
+                "unsupported arch_id {:?} for MoE FITQ pack (expected QwenMoE or GqaDense)",
+                other
+            ));
+        }
+    };
+
+    let overlay = match overlay_dir {
+        Some(dir) => load_overlay(dir)?,
+        None => BTreeMap::new(),
+    };
+    let ckpt = FitqCheckpoint::open_with_options(fitq_dir, allow_partial, allow_trim, verify_digests)?;
+
+    for l in 0..first_moe_layer {
+        for eid in 0..num_experts {
+            let gu = ckpt.expert_tensor_name(l, eid, "gate_up");
+            let dn = ckpt.expert_tensor_name(l, eid, "down");
+            if ckpt.records().contains_key(&gu) || ckpt.records().contains_key(&dn) {
+                return Err(format!(
+                    "FITQ checkpoint contains routed expert {eid} for dense layer {l} (< first_moe_layer={first_moe_layer})"
+                ));
+            }
+        }
+    }
+
+    let mut fitq_layers = BTreeSet::new();
+    for l in first_moe_layer..num_layers {
+        let mut present = 0usize;
+        let expected = num_experts * 2;
+        for eid in 0..num_experts {
+            let gu = ckpt.expert_tensor_name(l, eid, "gate_up");
+            let dn = ckpt.expert_tensor_name(l, eid, "down");
+            if ckpt.records().contains_key(&gu) {
+                present += 1;
+            }
+            if ckpt.records().contains_key(&dn) {
+                present += 1;
+            }
+        }
+        if present != 0 && present != expected {
+            return Err(format!(
+                "FITQ checkpoint layer {l} is partially populated ({present}/{expected} expert matrices present)"
+            ));
+        }
+        if present == expected {
+            fitq_layers.insert(l);
+        }
+    }
+    if fitq_layers.is_empty() {
+        return Err(format!(
+            "no FITQ routed expert layers found in {}",
+            fitq_dir.display()
+        ));
+    }
+    if !allow_partial {
+        for l in first_moe_layer..num_layers {
+            if !fitq_layers.contains(&l) {
+                return Err(format!(
+                    "FITQ checkpoint missing MoE layer {l} (expected all layers {first_moe_layer}..{num_layers} without --allow-partial)"
+                ));
+            }
+        }
+    }
+
+    let mut writer = AegonWriter::create(
+        out_path,
+        base.header.arch_id,
+        base.config_bytes(),
+        base.tokenizer_bytes(),
+    )?;
+
+    let mut used_overlay = BTreeSet::new();
+    let mut kept_tensors = BTreeSet::new();
+    let mut non_expert_bytes = 0u64;
+    let mut ple_bytes = 0u64;
+    let mut base_expert_bytes_kept = 0u64;
+    let mut wrote_engram_override = false;
+
+    for t in &base.tensors {
+        if let Some(l) = parse_legacy_expert_layer(&t.name)
+            && fitq_layers.contains(&l)
+        {
+            continue;
+        }
+        let is_expert = parse_legacy_expert_layer(&t.name).is_some();
+        let is_ple =
+            t.name.contains("per_layer_token_embd") || t.name.contains("ple_") || t.name.contains(".ple.");
+        if t.name == "per_layer_token_embd.weight" && engram_dtype_mode != EngramDTypeMode::Q4 {
+            let cfg = qwen4_cfg
+                .as_ref()
+                .ok_or_else(|| "engram override requested for non-QwenMoE archive".to_string())?;
+            if overlay.contains_key(&t.name) {
+                return Err(format!(
+                    "cannot combine --engram-dtype {} with overlay entry '{}'",
+                    engram_dtype_mode_name(engram_dtype_mode),
+                    t.name
+                ));
+            }
+            let ndim = t.ndim as usize;
+            let shape = &t.shape[..ndim];
+            let written = match engram_dtype_mode {
+                EngramDTypeMode::Bf16 => stream_fitq_engram_bf16(&ckpt, cfg, shape, &mut writer)
+                    .map_err(|e| format!("stream fitq bf16 engram: {e}"))?,
+                EngramDTypeMode::Q8 => stream_fitq_engram_q8(&ckpt, cfg, shape, &mut writer)
+                    .map_err(|e| format!("stream fitq q8 engram: {e}"))?,
+                EngramDTypeMode::Q4 => unreachable!(),
+            };
+            non_expert_bytes += written;
+            ple_bytes += written;
+            wrote_engram_override = true;
+            kept_tensors.insert(t.name.clone());
+        } else if let Some(ov) = overlay.get(&t.name) {
+            let bytes = fs::read(&ov.file)
+                .map_err(|e| format!("read overlay {}: {e}", ov.file.display()))?;
+            writer.add_tensor_with_flags(&t.name, ov.dtype, &ov.shape, ov.flags, &bytes)?;
+            used_overlay.insert(t.name.clone());
+            kept_tensors.insert(t.name.clone());
+            non_expert_bytes += bytes.len() as u64;
+            if is_ple {
+                ple_bytes += bytes.len() as u64;
+            }
+        } else {
+            let ndim = t.ndim as usize;
+            let shape = &t.shape[..ndim];
+            let (_, data) = base.tensor(&t.name)?;
+            writer.add_tensor_with_flags(&t.name, t.dtype, shape, t.flags, data)?;
+            kept_tensors.insert(t.name.clone());
+            if is_expert {
+                base_expert_bytes_kept += data.len() as u64;
+            } else {
+                non_expert_bytes += data.len() as u64;
+                if is_ple {
+                    ple_bytes += data.len() as u64;
+                }
+            }
+        }
+    }
+
+    if let Some(cfg) = qwen4_cfg.as_ref()
+        && engram_dtype_mode != EngramDTypeMode::Q4
+        && !cfg.ple_layers.is_empty()
+        && !wrote_engram_override
+    {
+        return Err(format!(
+            "--engram-dtype {} requested but base pack lacks per_layer_token_embd.weight",
+            engram_dtype_mode_name(engram_dtype_mode)
+        ));
+    }
+
+    for name in overlay.keys() {
+        if !used_overlay.contains(name) {
+            return Err(format!("overlay tensor '{name}' not found in base pack"));
+        }
+    }
+
+    let mut exp_streams_bytes = 0u64;
+    let mut exp_scales_bytes = 0u64;
+    let mut exp_out_signs_bytes = 0u64;
+    let mut exp_dn_in_signs_bytes = 0u64;
+    let mut exp_gu_in_signs_bytes = 0u64;
+    let mut exp_padded_total_bytes = 0u64;
+    let mut seen_gu_sign_keys = BTreeSet::new();
+    let mut code_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for &l in &fitq_layers {
+        let mut recs: Vec<Vec<u8>> = Vec::with_capacity(num_experts);
+        let mut dir_entries: Vec<(u64, u32, u32)> = Vec::with_capacity(num_experts);
+        let dir_bytes = align_up((16 + num_experts * 16) as u64, EXPERT_ALIGN);
+        let mut cur_rel = dir_bytes;
+
+        for eid in 0..num_experts {
+            let gu_name = ckpt.expert_tensor_name(l, eid, "gate_up");
+            let dn_name = ckpt.expert_tensor_name(l, eid, "down");
+            let gu_rec = ckpt
+                .records()
+                .get(&gu_name)
+                .ok_or_else(|| format!("missing {gu_name}"))?;
+            let dn_rec = ckpt
+                .records()
+                .get(&dn_name)
+                .ok_or_else(|| format!("missing {dn_name}"))?;
+
+            let (gu_st_b, gu_sc_b, gu_os_b, gu_sign_in) = match &gu_rec.kind {
+                FitqRecordKind::Packed {
+                    streams_key,
+                    s_row_key,
+                    out_signs_key,
+                    sign_in,
+                    ..
+                } => (
+                    ckpt.raw_part(streams_key)?.len() as u64,
+                    ckpt.raw_part(s_row_key)?.len() as u64,
+                    out_signs_key
+                        .as_deref()
+                        .map(|k| ckpt.raw_part(k).map(|b| b.len() as u64))
+                        .transpose()?
+                        .unwrap_or(0),
+                    sign_in.clone(),
+                ),
+                FitqRecordKind::Plain8 {
+                    u8_key,
+                    s_row_key,
+                    out_signs_key,
+                    sign_in,
+                    ..
+                } => (
+                    ckpt.raw_part(u8_key)?.len() as u64,
+                    ckpt.raw_part(s_row_key)?.len() as u64,
+                    out_signs_key
+                        .as_deref()
+                        .map(|k| ckpt.raw_part(k).map(|b| b.len() as u64))
+                        .transpose()?
+                        .unwrap_or(0),
+                    sign_in.clone(),
+                ),
+                _ => return Err(format!("unexpected kind for {gu_name}")),
+            };
+            let (dn_st_b, dn_sc_b, dn_os_b, dn_is_b) = match &dn_rec.kind {
+                FitqRecordKind::Packed {
+                    streams_key,
+                    s_row_key,
+                    out_signs_key,
+                    sign_in,
+                    rot_in,
+                    ..
+                } => {
+                    let is_b = if *rot_in > 1 {
+                        let sk = sign_in
+                            .as_deref()
+                            .ok_or_else(|| format!("{dn_name}: missing sign_in"))?;
+                        let (_, _, sw) = ckpt.read_signs_words(sk)?;
+                        (sw.len() * 4) as u64
+                    } else {
+                        0
+                    };
+                    (
+                        ckpt.raw_part(streams_key)?.len() as u64,
+                        ckpt.raw_part(s_row_key)?.len() as u64,
+                        out_signs_key
+                            .as_deref()
+                            .map(|k| ckpt.raw_part(k).map(|b| b.len() as u64))
+                            .transpose()?
+                            .unwrap_or(0),
+                        is_b,
+                    )
+                }
+                FitqRecordKind::Plain8 {
+                    u8_key,
+                    s_row_key,
+                    out_signs_key,
+                    sign_in,
+                    rot_in,
+                    ..
+                } => {
+                    let is_b = if *rot_in > 1 {
+                        let sk = sign_in
+                            .as_deref()
+                            .ok_or_else(|| format!("{dn_name}: missing sign_in"))?;
+                        let (_, _, sw) = ckpt.read_signs_words(sk)?;
+                        (sw.len() * 4) as u64
+                    } else {
+                        0
+                    };
+                    (
+                        ckpt.raw_part(u8_key)?.len() as u64,
+                        ckpt.raw_part(s_row_key)?.len() as u64,
+                        out_signs_key
+                            .as_deref()
+                            .map(|k| ckpt.raw_part(k).map(|b| b.len() as u64))
+                            .transpose()?
+                            .unwrap_or(0),
+                        is_b,
+                    )
+                }
+                _ => return Err(format!("unexpected kind for {dn_name}")),
+            };
+            exp_streams_bytes += gu_st_b + dn_st_b;
+            exp_scales_bytes += gu_sc_b + dn_sc_b;
+            exp_out_signs_bytes += gu_os_b + dn_os_b;
+            exp_dn_in_signs_bytes += dn_is_b;
+            if let Some(sk) = gu_sign_in
+                && seen_gu_sign_keys.insert(sk.clone())
+            {
+                let (_, _, sw) = ckpt.read_signs_words(&sk)?;
+                exp_gu_in_signs_bytes += (sw.len() * 4) as u64;
+            }
+
+            let (blob, hdr, _, _) = ckpt
+                .pack_expert_record(l, eid, hs, inter)
+                .map_err(|e| format!("pack layer {l} expert {eid}: {e}"))?;
+            let gu_cname = fitq_code_name(hdr.gu_code_id as u8)?;
+            let dn_cname = fitq_code_name(hdr.dn_code_id as u8)?;
+            *code_counts.entry(format!("gu:{gu_cname}")).or_insert(0) += 1;
+            *code_counts.entry(format!("dn:{dn_cname}")).or_insert(0) += 1;
+
+            let payload_len = blob.len() as u32;
+            let padded_len = align_up(blob.len() as u64, EXPERT_ALIGN) as u32;
+            dir_entries.push((cur_rel, payload_len, padded_len));
+            cur_rel += padded_len as u64;
+            recs.push(blob);
+        }
+
+        let dir_buf = encode_fitq_layer_dir(&dir_entries);
+        let tname = format!("blk.{l}.exps_fitq");
+        let idx = writer.begin_streaming_tensor_with_flags(
+            &tname,
+            DType::Fitq,
+            &[cur_rel],
+            TENSOR_FLAG_EXPERT_ALIGN_4K,
+        )?;
+        writer.write_tensor_chunk(idx, &dir_buf)?;
+        let mut pad_buf = Vec::new();
+        for (blob, &(_, _, padded_len)) in recs.iter().zip(dir_entries.iter()) {
+            writer.write_tensor_chunk(idx, blob)?;
+            let pad = padded_len as usize - blob.len();
+            if pad > 0 {
+                if pad_buf.len() < pad {
+                    pad_buf.resize(pad, 0);
+                }
+                writer.write_tensor_chunk(idx, &pad_buf[..pad])?;
+            }
+        }
+        exp_padded_total_bytes += cur_rel;
+    }
+
+    writer.finish()?;
+
+    verify_packed_moe_fitq(
+        out_path,
+        base.header.arch_id,
+        first_moe_layer,
+        &fitq_layers,
+        num_experts,
+        hs,
+        inter,
+        &kept_tensors,
+    )?;
+
+    Ok(MoeFitqPackReport {
+        fitq_layers: fitq_layers.len(),
+        overlay_tensors: used_overlay.len(),
+        exp_streams_bytes,
+        exp_scales_bytes,
+        exp_out_signs_bytes,
+        exp_dn_in_signs_bytes,
+        exp_gu_in_signs_bytes,
+        base_expert_bytes_kept,
+        exp_padded_total_bytes,
+        non_expert_bytes,
+        ple_bytes,
+        code_counts,
+    })
 }
 
 fn f32_to_bf16_round(x: f32) -> u16 {
@@ -599,331 +1113,53 @@ fn main() {
     let fitq_dir = fitq_dir.unwrap_or_else(|| usage());
     let out_path = out_path.unwrap_or_else(|| usage());
 
-    let base = AegonFile::open(&base_path).expect("open base .aegon");
-    let cfg = Qwen4MoeConfig::from_json_bytes(base.config_bytes()).expect("parse Qwen4MoeConfig");
-    let hs = cfg.hidden_size;
-    let inter = cfg.moe_intermediate_size;
-    let num_experts = cfg.num_experts;
-    let num_layers = cfg.num_hidden_layers;
-
-    let overlay = match overlay_dir {
-        Some(ref dir) => load_overlay(dir).expect("load overlay"),
-        None => BTreeMap::new(),
-    };
-    let ckpt = FitqCheckpoint::open_with_options(&fitq_dir, allow_partial, allow_trim, verify_digests)
-        .expect("open FITQ checkpoint");
-
-    let mut fitq_layers = BTreeSet::new();
-    for l in 0..num_layers {
-        let gu0 = ckpt.expert_tensor_name(l, 0, "gate_up");
-        let dn0 = ckpt.expert_tensor_name(l, 0, "down");
-        if ckpt.records().contains_key(&gu0) && ckpt.records().contains_key(&dn0) {
-            fitq_layers.insert(l);
-        }
-    }
-    if fitq_layers.is_empty() {
-        panic!("no FITQ routed expert layers found in {}", fitq_dir.display());
-    }
-
-    let mut writer = AegonWriter::create(
+    let report = pack_moe_fitq(
+        &base_path,
+        &fitq_dir,
         &out_path,
-        base.header.arch_id,
-        base.config_bytes(),
-        base.tokenizer_bytes(),
+        overlay_dir.as_deref(),
+        engram_dtype_mode,
+        allow_partial,
+        allow_trim,
+        verify_digests,
     )
-    .expect("create output .aegon");
+    .unwrap_or_else(|e| {
+        eprintln!("fitq pack failed: {e}");
+        std::process::exit(1);
+    });
 
-    let mut used_overlay = BTreeSet::new();
-    let mut non_expert_bytes = 0u64;
-    let mut ple_bytes = 0u64;
-    let mut base_expert_bytes_kept = 0u64;
-    let mut wrote_engram_override = false;
-
-    for t in &base.tensors {
-        if let Some(l) = parse_legacy_expert_layer(&t.name)
-            && fitq_layers.contains(&l)
-        {
-            continue;
-        }
-        let is_expert = parse_legacy_expert_layer(&t.name).is_some();
-        let is_ple =
-            t.name.contains("per_layer_token_embd") || t.name.contains("ple_") || t.name.contains(".ple.");
-        if t.name == "per_layer_token_embd.weight" && engram_dtype_mode != EngramDTypeMode::Q4 {
-            if overlay.contains_key(&t.name) {
-                panic!(
-                    "cannot combine --engram-dtype {} with overlay entry '{}'",
-                    match engram_dtype_mode {
-                        EngramDTypeMode::Q4 => "q4",
-                        EngramDTypeMode::Q8 => "q8",
-                        EngramDTypeMode::Bf16 => "bf16",
-                    },
-                    t.name
-                );
-            }
-            let ndim = t.ndim as usize;
-            let shape = &t.shape[..ndim];
-            let written = match engram_dtype_mode {
-                EngramDTypeMode::Bf16 => stream_fitq_engram_bf16(&ckpt, &cfg, shape, &mut writer)
-                    .unwrap_or_else(|e| panic!("stream fitq bf16 engram: {e}")),
-                EngramDTypeMode::Q8 => stream_fitq_engram_q8(&ckpt, &cfg, shape, &mut writer)
-                    .unwrap_or_else(|e| panic!("stream fitq q8 engram: {e}")),
-                EngramDTypeMode::Q4 => unreachable!(),
-            };
-            non_expert_bytes += written;
-            ple_bytes += written;
-            wrote_engram_override = true;
-        } else if let Some(ov) = overlay.get(&t.name) {
-            let bytes = fs::read(&ov.file)
-                .unwrap_or_else(|e| panic!("read overlay {}: {e}", ov.file.display()));
-            writer
-                .add_tensor_with_flags(&t.name, ov.dtype, &ov.shape, ov.flags, &bytes)
-                .expect("write overlay tensor");
-            used_overlay.insert(t.name.clone());
-            non_expert_bytes += bytes.len() as u64;
-            if is_ple {
-                ple_bytes += bytes.len() as u64;
-            }
-        } else {
-            let ndim = t.ndim as usize;
-            let shape = &t.shape[..ndim];
-            let (_, data) = base.tensor(&t.name).expect("read base tensor");
-            writer
-                .add_tensor_with_flags(&t.name, t.dtype, shape, t.flags, data)
-                .expect("write base tensor");
-            if is_expert {
-                base_expert_bytes_kept += data.len() as u64;
-            } else {
-                non_expert_bytes += data.len() as u64;
-                if is_ple {
-                    ple_bytes += data.len() as u64;
-                }
-            }
-        }
-    }
-
-    if engram_dtype_mode != EngramDTypeMode::Q4
-        && !cfg.ple_layers.is_empty()
-        && !wrote_engram_override
-    {
-        panic!(
-            "--engram-dtype {} requested but base pack lacks per_layer_token_embd.weight",
-            match engram_dtype_mode {
-                EngramDTypeMode::Q4 => "q4",
-                EngramDTypeMode::Q8 => "q8",
-                EngramDTypeMode::Bf16 => "bf16",
-            }
-        );
-    }
-
-    for name in overlay.keys() {
-        if !used_overlay.contains(name) {
-            panic!("overlay tensor '{name}' not found in base pack");
-        }
-    }
-
-    let mut exp_streams_bytes = 0u64;
-    let mut exp_scales_bytes = 0u64;
-    let mut exp_out_signs_bytes = 0u64;
-    let mut exp_dn_in_signs_bytes = 0u64;
-    let mut exp_gu_in_signs_bytes = 0u64;
-    let mut exp_padded_total_bytes = 0u64;
-    let mut seen_gu_sign_keys = BTreeSet::new();
-    let mut code_counts: BTreeMap<String, usize> = BTreeMap::new();
-
-    for &l in &fitq_layers {
-        let mut recs: Vec<Vec<u8>> = Vec::with_capacity(num_experts);
-        let mut dir_entries: Vec<(u64, u32, u32)> = Vec::with_capacity(num_experts);
-        let dir_bytes = align_up((16 + num_experts * 16) as u64, EXPERT_ALIGN);
-        let mut cur_rel = dir_bytes;
-
-        for eid in 0..num_experts {
-            let gu_name = ckpt.expert_tensor_name(l, eid, "gate_up");
-            let dn_name = ckpt.expert_tensor_name(l, eid, "down");
-            let gu_rec = ckpt
-                .records()
-                .get(&gu_name)
-                .unwrap_or_else(|| panic!("missing {gu_name}"));
-            let dn_rec = ckpt
-                .records()
-                .get(&dn_name)
-                .unwrap_or_else(|| panic!("missing {dn_name}"));
-
-            let (gu_st_b, gu_sc_b, gu_os_b, gu_sign_in) = match &gu_rec.kind {
-                FitqRecordKind::Packed {
-                    streams_key,
-                    s_row_key,
-                    out_signs_key,
-                    sign_in,
-                    ..
-                } => (
-                    ckpt.raw_part(streams_key).unwrap().len() as u64,
-                    ckpt.raw_part(s_row_key).unwrap().len() as u64,
-                    out_signs_key
-                        .as_deref()
-                        .map(|k| ckpt.raw_part(k).unwrap().len() as u64)
-                        .unwrap_or(0),
-                    sign_in.clone(),
-                ),
-                FitqRecordKind::Plain8 {
-                    u8_key,
-                    s_row_key,
-                    out_signs_key,
-                    sign_in,
-                    ..
-                } => (
-                    ckpt.raw_part(u8_key).unwrap().len() as u64,
-                    ckpt.raw_part(s_row_key).unwrap().len() as u64,
-                    out_signs_key
-                        .as_deref()
-                        .map(|k| ckpt.raw_part(k).unwrap().len() as u64)
-                        .unwrap_or(0),
-                    sign_in.clone(),
-                ),
-                _ => panic!("unexpected kind for {gu_name}"),
-            };
-            let (dn_st_b, dn_sc_b, dn_os_b, dn_is_b) = match &dn_rec.kind {
-                FitqRecordKind::Packed {
-                    streams_key,
-                    s_row_key,
-                    out_signs_key,
-                    sign_in,
-                    rot_in,
-                    ..
-                } => {
-                    let is_b = if *rot_in > 1 {
-                        let sk = sign_in.as_deref().unwrap();
-                        let (_, _, sw) = ckpt.read_signs_words(sk).unwrap();
-                        (sw.len() * 4) as u64
-                    } else {
-                        0
-                    };
-                    (
-                        ckpt.raw_part(streams_key).unwrap().len() as u64,
-                        ckpt.raw_part(s_row_key).unwrap().len() as u64,
-                        out_signs_key
-                            .as_deref()
-                            .map(|k| ckpt.raw_part(k).unwrap().len() as u64)
-                            .unwrap_or(0),
-                        is_b,
-                    )
-                }
-                FitqRecordKind::Plain8 {
-                    u8_key,
-                    s_row_key,
-                    out_signs_key,
-                    sign_in,
-                    rot_in,
-                    ..
-                } => {
-                    let is_b = if *rot_in > 1 {
-                        let sk = sign_in.as_deref().unwrap();
-                        let (_, _, sw) = ckpt.read_signs_words(sk).unwrap();
-                        (sw.len() * 4) as u64
-                    } else {
-                        0
-                    };
-                    (
-                        ckpt.raw_part(u8_key).unwrap().len() as u64,
-                        ckpt.raw_part(s_row_key).unwrap().len() as u64,
-                        out_signs_key
-                            .as_deref()
-                            .map(|k| ckpt.raw_part(k).unwrap().len() as u64)
-                            .unwrap_or(0),
-                        is_b,
-                    )
-                }
-                _ => panic!("unexpected kind for {dn_name}"),
-            };
-            exp_streams_bytes += gu_st_b + dn_st_b;
-            exp_scales_bytes += gu_sc_b + dn_sc_b;
-            exp_out_signs_bytes += gu_os_b + dn_os_b;
-            exp_dn_in_signs_bytes += dn_is_b;
-            if let Some(sk) = gu_sign_in
-                && seen_gu_sign_keys.insert(sk.clone())
-            {
-                let (_, _, sw) = ckpt.read_signs_words(&sk).unwrap();
-                exp_gu_in_signs_bytes += (sw.len() * 4) as u64;
-            }
-
-            let (blob, hdr, _, _) = ckpt
-                .pack_expert_record(l, eid, hs, inter)
-                .unwrap_or_else(|e| panic!("pack layer {l} expert {eid}: {e}"));
-            let gu_cname = fitq_code_name(hdr.gu_code_id as u8).unwrap();
-            let dn_cname = fitq_code_name(hdr.dn_code_id as u8).unwrap();
-            *code_counts.entry(format!("gu:{gu_cname}")).or_insert(0) += 1;
-            *code_counts.entry(format!("dn:{dn_cname}")).or_insert(0) += 1;
-
-            let payload_len = blob.len() as u32;
-            let padded_len = align_up(blob.len() as u64, EXPERT_ALIGN) as u32;
-            dir_entries.push((cur_rel, payload_len, padded_len));
-            cur_rel += padded_len as u64;
-            recs.push(blob);
-        }
-
-        let dir_buf = encode_fitq_layer_dir(&dir_entries);
-        let tname = format!("blk.{l}.exps_fitq");
-        let idx = writer
-            .begin_streaming_tensor_with_flags(
-                &tname,
-                DType::Fitq,
-                &[cur_rel],
-                TENSOR_FLAG_EXPERT_ALIGN_4K,
-            )
-            .expect("begin fitq tensor");
-        writer
-            .write_tensor_chunk(idx, &dir_buf)
-            .expect("write fitq layer directory");
-        let mut pad_buf = Vec::new();
-        for (blob, &(_, _, padded_len)) in recs.iter().zip(dir_entries.iter()) {
-            writer
-                .write_tensor_chunk(idx, blob)
-                .expect("write fitq expert payload");
-            let pad = padded_len as usize - blob.len();
-            if pad > 0 {
-                if pad_buf.len() < pad {
-                    pad_buf.resize(pad, 0);
-                }
-                writer
-                    .write_tensor_chunk(idx, &pad_buf[..pad])
-                    .expect("write fitq expert padding");
-            }
-        }
-        exp_padded_total_bytes += cur_rel;
-    }
-
-    writer.finish().expect("finish output .aegon");
-
-    let exp_real_total = exp_streams_bytes
-        + exp_scales_bytes
-        + exp_out_signs_bytes
-        + exp_dn_in_signs_bytes
-        + exp_gu_in_signs_bytes
-        + base_expert_bytes_kept;
-    let total_real = exp_real_total + non_expert_bytes;
-    let total_padded = exp_padded_total_bytes + base_expert_bytes_kept + non_expert_bytes;
+    let exp_real_total = report.exp_streams_bytes
+        + report.exp_scales_bytes
+        + report.exp_out_signs_bytes
+        + report.exp_dn_in_signs_bytes
+        + report.exp_gu_in_signs_bytes
+        + report.base_expert_bytes_kept;
+    let total_real = exp_real_total + report.non_expert_bytes;
+    let total_padded = report.exp_padded_total_bytes + report.base_expert_bytes_kept + report.non_expert_bytes;
     let gb = |b: u64| -> f64 { b as f64 / 1e9 };
-    println!("fitq_layers={}", fitq_layers.len());
-    println!("overlay_tensors={}", used_overlay.len());
-    println!("experts_streams_bytes={exp_streams_bytes} ({:.6} GB)", gb(exp_streams_bytes));
-    println!("experts_scales_bytes={exp_scales_bytes} ({:.6} GB)", gb(exp_scales_bytes));
-    println!("experts_out_signs_bytes={exp_out_signs_bytes} ({:.6} GB)", gb(exp_out_signs_bytes));
-    println!("experts_down_in_signs_bytes={exp_dn_in_signs_bytes} ({:.6} GB)", gb(exp_dn_in_signs_bytes));
-    println!("experts_gu_in_signs_shared_bytes={exp_gu_in_signs_bytes} ({:.6} GB)", gb(exp_gu_in_signs_bytes));
-    if base_expert_bytes_kept > 0 {
-        println!("experts_base_kept_bytes={base_expert_bytes_kept} ({:.6} GB)", gb(base_expert_bytes_kept));
+    println!("fitq_layers={}", report.fitq_layers);
+    println!("overlay_tensors={}", report.overlay_tensors);
+    println!("experts_streams_bytes={} ({:.6} GB)", report.exp_streams_bytes, gb(report.exp_streams_bytes));
+    println!("experts_scales_bytes={} ({:.6} GB)", report.exp_scales_bytes, gb(report.exp_scales_bytes));
+    println!("experts_out_signs_bytes={} ({:.6} GB)", report.exp_out_signs_bytes, gb(report.exp_out_signs_bytes));
+    println!("experts_down_in_signs_bytes={} ({:.6} GB)", report.exp_dn_in_signs_bytes, gb(report.exp_dn_in_signs_bytes));
+    println!("experts_gu_in_signs_shared_bytes={} ({:.6} GB)", report.exp_gu_in_signs_bytes, gb(report.exp_gu_in_signs_bytes));
+    if report.base_expert_bytes_kept > 0 {
+        println!("experts_base_kept_bytes={} ({:.6} GB)", report.base_expert_bytes_kept, gb(report.base_expert_bytes_kept));
     }
     println!("experts_real_total_bytes={exp_real_total} ({:.6} GB)", gb(exp_real_total));
-    println!("experts_padded_total_bytes={exp_padded_total_bytes} ({:.6} GB)", gb(exp_padded_total_bytes));
-    println!("non_expert_bytes={non_expert_bytes} ({:.6} GB)", gb(non_expert_bytes));
-    println!("non_expert_ple_bytes={ple_bytes} ({:.6} GB)", gb(ple_bytes));
+    println!("experts_padded_total_bytes={} ({:.6} GB)", report.exp_padded_total_bytes, gb(report.exp_padded_total_bytes));
+    println!("non_expert_bytes={} ({:.6} GB)", report.non_expert_bytes, gb(report.non_expert_bytes));
+    println!("non_expert_ple_bytes={} ({:.6} GB)", report.ple_bytes, gb(report.ple_bytes));
     println!(
         "non_expert_other_bytes={} ({:.6} GB)",
-        non_expert_bytes - ple_bytes,
-        gb(non_expert_bytes - ple_bytes)
+        report.non_expert_bytes - report.ple_bytes,
+        gb(report.non_expert_bytes - report.ple_bytes)
     );
     println!("total_real_bytes={total_real} ({:.6} GB)", gb(total_real));
     println!("total_padded_bytes={total_padded} ({:.6} GB)", gb(total_padded));
-    let hist: Vec<String> = code_counts
+    let hist: Vec<String> = report
+        .code_counts
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
@@ -1207,5 +1443,406 @@ mod tests {
 
         let _ = fs::remove_file(&out);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_gqa_moe_cfg(num_layers: usize, first_moe_layer: usize, num_experts: usize) -> Qwen35Config {
+        use aegon_core::config::MoeFfnConfig;
+        Qwen35Config {
+            vocab_size: 8,
+            hidden_size: 64,
+            intermediate_size: 64,
+            num_hidden_layers: num_layers,
+            full_attention_interval: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 32,
+            rotary_dim: 16,
+            mrope_sections: Qwen35Config::default_mrope_sections(16),
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: Qwen35Config::default_attention_scale(32),
+            moe: Some(MoeFfnConfig {
+                num_experts,
+                top_k: 2,
+                expert_intermediate: 64,
+                shared_intermediate: 64,
+                first_moe_layer,
+                routed_scaling: 2.5,
+                norm_eps: 1e-20,
+            }),
+            conv_mix: None,
+        }
+    }
+
+    fn write_fitq_moe_ckpt(
+        dir: &Path,
+        layers_prefix: &str,
+        experts_name: &str,
+        moe_layers: &[usize],
+        num_experts: usize,
+        hs: usize,
+        inter: usize,
+    ) {
+        let mut specs = Vec::new();
+        for &l in moe_layers {
+            for eid in 0..num_experts {
+                specs.push((l, eid, "gate_up"));
+                specs.push((l, eid, "down"));
+            }
+        }
+        write_fitq_moe_ckpt_selected(dir, layers_prefix, experts_name, &specs, hs, inter);
+    }
+
+    fn write_fitq_moe_ckpt_selected(
+        dir: &Path,
+        layers_prefix: &str,
+        experts_name: &str,
+        specs: &[(usize, usize, &str)],
+        hs: usize,
+        inter: usize,
+    ) {
+        use aegon_core::fitq::fitq_code_by_name;
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+        let mut owned: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut t_entries = Vec::new();
+        let mut ts_entries = Vec::new();
+
+        let in_sign_name = format!("{layers_prefix}shared_in_signs");
+        let in_sign_words = vec![0x5A3C_96F0u32; hs.div_ceil(32)];
+        let in_sign_bytes: Vec<u8> = in_sign_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        owned.push((in_sign_name.clone(), "U32".into(), vec![in_sign_words.len() as u64], in_sign_bytes.clone()));
+        t_entries.push(format!(
+            "\"{in_sign_name}\":{{\"block\":64,\"kind\":\"signs\",\"layer\":-1,\"n\":{hs},\"parts\":{{\"bits\":\"{in_sign_name}\"}},\"role\":\"sign\",\"shape\":[{}],\"shard\":0}}",
+            in_sign_words.len()
+        ));
+        ts_entries.push(format!("\"{in_sign_name}\":\"{}\"", sha256_hex(&in_sign_bytes)));
+
+        let codes = ["fq2", "fq3"];
+        for &(l, eid, part) in specs {
+            let exp_prefix = if experts_name.contains("{l}") {
+                experts_name.replace("{l}", &l.to_string())
+            } else {
+                format!("{layers_prefix}{l}.{experts_name}")
+            };
+            let exp_prefix = exp_prefix.trim_end_matches('.');
+            let cs = fitq_code_by_name(codes[(l + eid) % codes.len()]).unwrap();
+            let (rows, cols, use_in_sign) = if part == "gate_up" {
+                (2 * inter, hs, true)
+            } else {
+                (hs, inter, false)
+            };
+            let tname = format!("{exp_prefix}.{eid}.{part}");
+            let n_words = (rows / 16) * (cols / 16) * cs.words_per_tile;
+            let streams: Vec<u8> = (0..n_words)
+                .flat_map(|w| {
+                    ((l * 1000 + eid * 100 + w) as u32)
+                        .wrapping_mul(0x9E37_79B9)
+                        .to_le_bytes()
+                })
+                .collect();
+            let s_row: Vec<u8> = (0..rows)
+                .flat_map(|r| (0.02f32 + 0.001 * (r % 7) as f32).to_le_bytes())
+                .collect();
+            let st_key = format!("{tname}.streams");
+            let sr_key = format!("{tname}.s_row");
+            owned.push((st_key.clone(), "U32".into(), vec![n_words as u64], streams.clone()));
+            owned.push((sr_key.clone(), "F32".into(), vec![rows as u64], s_row.clone()));
+            let (rot_in, sign_in_json) = if use_in_sign {
+                (64usize, format!("\"{in_sign_name}\""))
+            } else {
+                (1usize, "null".to_string())
+            };
+            let mut combined = Vec::with_capacity(s_row.len() + streams.len());
+            combined.extend_from_slice(&s_row);
+            combined.extend_from_slice(&streams);
+            let part_sha = sha256_hex(&combined);
+            let parts_json = format!("\"s_row\":\"{sr_key}\",\"streams\":\"{st_key}\"");
+            t_entries.push(format!(
+                "\"{tname}\":{{\"code\":\"{}\",\"kind\":\"packed\",\"layer\":{l},\"parts\":{{{parts_json}}},\"role\":\"expert\",\"rot_in\":{rot_in},\"rot_out\":1,\"shape\":[{rows},{cols}],\"shard\":0,\"sign_in\":{sign_in_json},\"tile_order\":\"input_major\",\"unit\":{}}}",
+                cs.name,
+                cs.default_unit
+            ));
+            ts_entries.push(format!("\"{tname}\":\"{part_sha}\""));
+        }
+
+        let refs: Vec<(&str, &str, &[u64], &[u8])> = owned
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.as_slice(), b.as_slice()))
+            .collect();
+        let (shard_bytes, data_off) = make_st_shard(&refs);
+        let shard_name = "model-00000-of-00001.safetensors";
+        fs::write(dir.join(shard_name), &shard_bytes).unwrap();
+        let shard_sha = sha256_hex(&shard_bytes);
+
+        let tensors_json = format!("{{{}}}", t_entries.join(","));
+        let ts_json = format!("{{{}}}", ts_entries.join(","));
+        let tensors_val = parse_json(tensors_json.as_bytes()).unwrap();
+        let ts_val = parse_json(ts_json.as_bytes()).unwrap();
+        let weights_sha = compute_weights_sha256_v2(&tensors_val, &ts_val).unwrap();
+        let zero_sig = "0".repeat(64);
+        let mk_manifest = |sig: &str| {
+            format!(
+                "{{\"format\":\"FITQ\",\"meta\":{{\"a8_block_size\":128,\"names\":{{\"embedding\":\"model.embed_tokens.weight\",\"experts\":\"{experts_name}\",\"head\":\"lm_head.weight\",\"layers\":\"{layers_prefix}\"}},\"partial\":null,\"shards\":[{{\"bytes\":{},\"data_offset\":{data_off},\"file\":\"{shard_name}\",\"sha256\":\"{shard_sha}\"}}],\"signature\":\"{sig}\",\"tensor_sha256\":{ts_json},\"weights_sha256\":\"{weights_sha}\"}},\"tensors\":{tensors_json},\"tile_order\":\"input_major\",\"version\":2}}",
+                shard_bytes.len()
+            )
+        };
+        let sig = sha256_hex(mk_manifest(&zero_sig).as_bytes());
+        fs::write(dir.join("fitq_manifest.json"), mk_manifest(&sig).as_bytes()).unwrap();
+    }
+
+    fn write_synth_gqa_moe_base(path: &Path, cfg: &Qwen35Config, use_3d_legacy: bool) {
+        let mut wr = AegonWriter::create(path, ArchId::GqaDense, &cfg.to_json_bytes(), b"").unwrap();
+        let hs = cfg.hidden_size;
+        let moe = cfg.moe.as_ref().unwrap();
+        let dummy_f32 = |n: usize, v: f32| -> Vec<u8> {
+            (0..n).flat_map(|_| v.to_le_bytes()).collect()
+        };
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &dummy_f32(hs, 1.0))
+            .unwrap();
+        wr.add_tensor("token_embd.weight", DType::F32, &[cfg.vocab_size as u64, hs as u64], &dummy_f32(cfg.vocab_size * hs, 0.1))
+            .unwrap();
+        for l in 0..cfg.num_hidden_layers {
+            let p = format!("blk.{l}");
+            wr.add_tensor(&format!("{p}.attn_norm.weight"), DType::F32, &[hs as u64], &dummy_f32(hs, 1.0))
+                .unwrap();
+            if l < moe.first_moe_layer {
+                wr.add_tensor(&format!("{p}.ffn_gate.weight"), DType::F32, &[cfg.intermediate_size as u64, hs as u64], &dummy_f32(cfg.intermediate_size * hs, 0.2))
+                    .unwrap();
+            } else {
+                wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[moe.num_experts as u64, hs as u64], &dummy_f32(moe.num_experts * hs, 0.05))
+                    .unwrap();
+                wr.add_tensor(&format!("{p}.exp_probs_b.bias"), DType::F32, &[moe.num_experts as u64], &dummy_f32(moe.num_experts, 0.01))
+                    .unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_shexp.weight"), DType::F32, &[moe.shared_intermediate as u64, hs as u64], &dummy_f32(moe.shared_intermediate * hs, 0.03))
+                    .unwrap();
+                if use_3d_legacy {
+                    wr.add_tensor(&format!("{p}.ffn_gate_exps.weight"), DType::F32, &[moe.num_experts as u64, moe.expert_intermediate as u64, hs as u64], &dummy_f32(moe.num_experts * moe.expert_intermediate * hs, 0.0))
+                        .unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_up_exps.weight"), DType::F32, &[moe.num_experts as u64, moe.expert_intermediate as u64, hs as u64], &dummy_f32(moe.num_experts * moe.expert_intermediate * hs, 0.0))
+                        .unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_down_exps.weight"), DType::F32, &[moe.num_experts as u64, hs as u64, moe.expert_intermediate as u64], &dummy_f32(moe.num_experts * hs * moe.expert_intermediate, 0.0))
+                        .unwrap();
+                } else {
+                    let stride = aegon_core::format::ExpertDType::Q2G64
+                        .record_bytes(hs, moe.expert_intermediate);
+                    wr.add_tensor(
+                        &format!("{p}.exps_q2g64"),
+                        DType::Q2G64,
+                        &[moe.num_experts as u64, stride as u64],
+                        &vec![0u8; moe.num_experts * stride],
+                    )
+                    .unwrap();
+                    let map_bytes: Vec<u8> = (0..moe.num_experts)
+                        .flat_map(|e| (e as u16).to_le_bytes())
+                        .collect();
+                    wr.add_tensor(
+                        &format!("{p}.exps_map"),
+                        DType::U16,
+                        &[moe.num_experts as u64],
+                        &map_bytes,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        wr.finish().unwrap();
+    }
+
+    #[test]
+    fn pack_moe_fitq_gqa_dense_preserves_layer0_and_packs_moe_layers() {
+        let cfg = test_gqa_moe_cfg(3, 1, 2);
+        let pid = std::process::id();
+        for (tag, layers_pfx, exp_name, use_3d) in [
+            ("template_minicpm", "model.layers.", "model.layers.{l}.mlp.experts.", false),
+            ("template_qwen4", "model.language_model.layers.", "model.language_model.layers.{l}.mlp.experts.", true),
+            ("relative_mlp", "model.layers.", "mlp.experts", false),
+        ] {
+            let base = env::temp_dir().join(format!("aegon_gqa_moe_base_{tag}_{pid}.aegon"));
+            let ckpt_dir = env::temp_dir().join(format!("aegon_gqa_moe_ckpt_{tag}_{pid}"));
+            let out = env::temp_dir().join(format!("aegon_gqa_moe_out_{tag}_{pid}.aegon"));
+            let ov_dir = env::temp_dir().join(format!("aegon_gqa_moe_ov_{tag}_{pid}"));
+            write_synth_gqa_moe_base(&base, &cfg, use_3d);
+            write_fitq_moe_ckpt(&ckpt_dir, layers_pfx, exp_name, &[1, 2], 2, 64, 64);
+
+            let _ = fs::remove_dir_all(&ov_dir);
+            fs::create_dir_all(&ov_dir).unwrap();
+            let ov_bytes: Vec<u8> = (0..64).flat_map(|_| 1.5f32.to_le_bytes()).collect();
+            fs::write(ov_dir.join("out_norm.bin"), &ov_bytes).unwrap();
+            fs::write(
+                ov_dir.join("index.json"),
+                "[{\"name\":\"output_norm.weight\",\"dtype\":\"F32\",\"shape\":[64],\"flags\":0,\"file\":\"out_norm.bin\"}]",
+            )
+            .unwrap();
+
+            let report = pack_moe_fitq(
+                &base,
+                &ckpt_dir,
+                &out,
+                Some(&ov_dir),
+                EngramDTypeMode::Q4,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(report.fitq_layers, 2, "{tag}");
+            assert_eq!(report.overlay_tensors, 1, "{tag}");
+
+            let ws = WeightSource::open(&out).unwrap();
+            assert!(!ws.has_fitq_experts(0), "{tag}: layer 0 dense must not have exps_fitq");
+            assert!(ws.has_tensor("blk.0.ffn_gate.weight"), "{tag}: layer 0 dense MLP lost");
+            for l in [1usize, 2] {
+                assert!(ws.has_fitq_experts(l), "{tag}: layer {l} missing exps_fitq");
+                assert_eq!(ws.fitq_expert_count(l).unwrap(), 2);
+                assert!(ws.has_tensor(&format!("blk.{l}.ffn_gate_inp.weight")));
+                assert!(ws.has_tensor(&format!("blk.{l}.exp_probs_b.bias")));
+                assert!(ws.has_tensor(&format!("blk.{l}.ffn_gate_shexp.weight")));
+                assert!(!ws.has_tensor(&format!("blk.{l}.exps_q2g64")));
+                assert!(!ws.has_tensor(&format!("blk.{l}.exps_map")));
+                assert!(!ws.has_tensor(&format!("blk.{l}.ffn_gate_exps.weight")));
+                for eid in 0..2 {
+                    let loc = ws.fitq_expert_location(l, eid).unwrap();
+                    assert!(loc.aligned_4k);
+                    assert_eq!(loc.file_offset % EXPERT_ALIGN, 0);
+                    let hdr = ws.fitq_expert_header(l, eid).unwrap();
+                    hdr.validate_against_dims(64, 64).unwrap();
+                }
+            }
+            assert_eq!(ws.read_f32_vec("output_norm.weight").unwrap(), vec![1.5f32; 64]);
+
+            let _ = fs::remove_file(&base);
+            let _ = fs::remove_file(&out);
+            let _ = fs::remove_dir_all(&ckpt_dir);
+            let _ = fs::remove_dir_all(&ov_dir);
+        }
+    }
+
+    #[test]
+    fn pack_moe_fitq_rejects_invalid_gqa_dense_cases() {
+        let pid = std::process::id();
+        let cfg = test_gqa_moe_cfg(3, 1, 2);
+        let base = env::temp_dir().join(format!("aegon_gqa_moe_rej_base_{pid}.aegon"));
+        let ckpt_dense_l0 = env::temp_dir().join(format!("aegon_gqa_moe_rej_l0_{pid}"));
+        let out = env::temp_dir().join(format!("aegon_gqa_moe_rej_out_{pid}.aegon"));
+        write_synth_gqa_moe_base(&base, &cfg, false);
+        write_fitq_moe_ckpt(&ckpt_dense_l0, "model.layers.", "model.layers.{l}.mlp.experts.", &[0, 1], 2, 64, 64);
+
+        assert!(
+            pack_moe_fitq(&base, &ckpt_dense_l0, &out, None, EngramDTypeMode::Q8, false, false, true)
+                .unwrap_err()
+                .contains("--engram-dtype")
+        );
+        assert!(
+            pack_moe_fitq(&base, &ckpt_dense_l0, &out, None, EngramDTypeMode::Bf16, false, false, true)
+                .unwrap_err()
+                .contains("--engram-dtype")
+        );
+        assert!(
+            pack_moe_fitq(&base, &ckpt_dense_l0, &out, None, EngramDTypeMode::Q4, false, false, true)
+                .unwrap_err()
+                .contains("dense layer 0")
+        );
+
+        let mut dense_cfg = cfg.clone();
+        dense_cfg.moe = None;
+        let dense_base = env::temp_dir().join(format!("aegon_gqa_non_moe_base_{pid}.aegon"));
+        let mut wr = AegonWriter::create(&dense_base, ArchId::GqaDense, &dense_cfg.to_json_bytes(), b"").unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[64], &vec![0u8; 256]).unwrap();
+        wr.finish().unwrap();
+        assert!(
+            pack_moe_fitq(&dense_base, &ckpt_dense_l0, &out, None, EngramDTypeMode::Q4, false, false, true)
+                .unwrap_err()
+                .contains("no MoE config")
+        );
+
+        let bad_arch_base = env::temp_dir().join(format!("aegon_bad_arch_base_{pid}.aegon"));
+        let mut wr2 = AegonWriter::create(&bad_arch_base, ArchId::Gemma4Text, b"{}", b"").unwrap();
+        wr2.add_tensor("output_norm.weight", DType::F32, &[64], &vec![0u8; 256]).unwrap();
+        wr2.finish().unwrap();
+        assert!(
+            pack_moe_fitq(&bad_arch_base, &ckpt_dense_l0, &out, None, EngramDTypeMode::Q4, false, false, true)
+                .unwrap_err()
+                .contains("unsupported arch_id")
+        );
+
+        let _ = fs::remove_file(&base);
+        let _ = fs::remove_file(&dense_base);
+        let _ = fs::remove_file(&bad_arch_base);
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&ckpt_dense_l0);
+    }
+
+    #[test]
+    fn pack_moe_fitq_rejects_dense_eid1_partial_layer_and_missing_moe_layer() {
+        let pid = std::process::id();
+        let cfg = test_gqa_moe_cfg(3, 1, 2);
+        let base = env::temp_dir().join(format!("aegon_gqa_moe_m4_base_{pid}.aegon"));
+        let out = env::temp_dir().join(format!("aegon_gqa_moe_m4_out_{pid}.aegon"));
+        write_synth_gqa_moe_base(&base, &cfg, false);
+
+        let ckpt_dense_e1 = env::temp_dir().join(format!("aegon_gqa_moe_m4_de1_{pid}"));
+        write_fitq_moe_ckpt_selected(
+            &ckpt_dense_e1,
+            "model.layers.",
+            "model.layers.{l}.mlp.experts.",
+            &[
+                (0, 1, "gate_up"),
+                (1, 0, "gate_up"),
+                (1, 0, "down"),
+                (1, 1, "gate_up"),
+                (1, 1, "down"),
+                (2, 0, "gate_up"),
+                (2, 0, "down"),
+                (2, 1, "gate_up"),
+                (2, 1, "down"),
+            ],
+            64,
+            64,
+        );
+        let err_e1 = pack_moe_fitq(&base, &ckpt_dense_e1, &out, None, EngramDTypeMode::Q4, false, false, true)
+            .unwrap_err();
+        assert!(err_e1.contains("expert 1") && err_e1.contains("dense layer 0"), "unexpected: {err_e1}");
+
+        let ckpt_partial_l2 = env::temp_dir().join(format!("aegon_gqa_moe_m4_pl2_{pid}"));
+        write_fitq_moe_ckpt_selected(
+            &ckpt_partial_l2,
+            "model.layers.",
+            "model.layers.{l}.mlp.experts.",
+            &[
+                (1, 0, "gate_up"),
+                (1, 0, "down"),
+                (1, 1, "gate_up"),
+                (1, 1, "down"),
+                (2, 1, "gate_up"),
+                (2, 1, "down"),
+            ],
+            64,
+            64,
+        );
+        let err_p = pack_moe_fitq(&base, &ckpt_partial_l2, &out, None, EngramDTypeMode::Q4, true, false, true)
+            .unwrap_err();
+        assert!(err_p.contains("partially populated") && err_p.contains("layer 2"), "unexpected: {err_p}");
+
+        let ckpt_missing_l2 = env::temp_dir().join(format!("aegon_gqa_moe_m4_ml2_{pid}"));
+        write_fitq_moe_ckpt(&ckpt_missing_l2, "model.layers.", "model.layers.{l}.mlp.experts.", &[1], 2, 64, 64);
+        let err_m = pack_moe_fitq(&base, &ckpt_missing_l2, &out, None, EngramDTypeMode::Q4, false, false, true)
+            .unwrap_err();
+        assert!(err_m.contains("missing MoE layer 2"), "unexpected: {err_m}");
+
+        let _ = fs::remove_file(&base);
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&ckpt_dense_e1);
+        let _ = fs::remove_dir_all(&ckpt_partial_l2);
+        let _ = fs::remove_dir_all(&ckpt_missing_l2);
     }
 }

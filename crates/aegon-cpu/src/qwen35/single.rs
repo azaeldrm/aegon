@@ -506,18 +506,22 @@ impl Qwen35CpuSession {
                         &mut self.router_logits,
                         &mut self.selected,
                     );
-                    prep_act_rot(
-                        &self.norm_buf[..hs],
-                        *exps_gate_up_had,
-                        &mut self.rot_buf,
-                        &mut self.act_q,
-                        &mut self.act_sc,
-                        &mut self.act_sum,
-                    );
+                    let norm_in = &self.norm_buf[..hs];
+                    let prep_had = !matches!(experts, MoeExpertsSpec::FitqPacked);
+                    if prep_had {
+                        prep_act_rot(
+                            norm_in,
+                            *exps_gate_up_had,
+                            &mut self.rot_buf,
+                            &mut self.act_q,
+                            &mut self.act_sc,
+                            &mut self.act_sum,
+                        );
+                    }
                     let exp_in_x = if *exps_gate_up_had > 0 {
                         &self.rot_buf[..hs]
                     } else {
-                        &self.norm_buf[..hs]
+                        norm_in
                     };
                     self.moe_out[..hs].fill(0.0);
                     match experts {
@@ -561,10 +565,23 @@ impl Qwen35CpuSession {
                                 &mut self.moe_out[..hs],
                             )?;
                         }
+                        MoeExpertsSpec::FitqPacked => {
+                            crate::qwen4_moe::run_fitq_moe_experts_parallel(
+                                &self.pool,
+                                &model.weights,
+                                l,
+                                &self.selected,
+                                norm_in,
+                                moe.expert_intermediate,
+                                hs,
+                                &mut self.expert_outs,
+                                &mut self.moe_out[..hs],
+                            )?;
+                        }
                     }
                     if let Some(sh) = shared {
                         let sh_inter = moe.shared_intermediate;
-                        if sh.gate_up_had != *exps_gate_up_had {
+                        if !prep_had || sh.gate_up_had != *exps_gate_up_had {
                             prep_act_rot(
                                 &self.norm_buf[..hs],
                                 sh.gate_up_had,

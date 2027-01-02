@@ -2160,3 +2160,481 @@ fn gqa_dense_fitq_mixed_codes_prefill_decode_verify() {
     assert!(max_ref_err <= 1e-5, "mixed ref err {max_ref_err} > 1e-5");
     assert!(max_seq_err <= 1e-5, "mixed seq err {max_seq_err} > 1e-5");
 }
+
+fn build_synth_fitq_expert_record(
+    hs: usize,
+    inter: usize,
+    code_name: &str,
+    gu_ri: usize,
+    gu_ro: usize,
+    dn_ri: usize,
+    dn_ro: usize,
+    seed: u64,
+) -> (Vec<u8>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    use aegon_core::fitq::{
+        FitqMatrixPackInput, decode_packed_rotated_f32, decode_signs, fitq_code_by_name,
+        pack_fitq_expert_record_from_parts, unrotate_weight_f64_to_f32,
+    };
+    let cs = fitq_code_by_name(code_name).unwrap();
+    let gen_streams = |rows: usize, cols: usize, s: u64| -> Vec<u8> {
+        let nw = (rows / 16) * (cols / 16) * cs.words_per_tile;
+        (0..nw)
+            .flat_map(|w| {
+                ((s as u32).wrapping_mul(0x9E37_79B9) ^ (w as u32).wrapping_mul(0x85EB_CA6B))
+                    .to_le_bytes()
+            })
+            .collect()
+    };
+    let to_u32 = |raw: &[u8]| -> Vec<u32> {
+        raw.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let gu_raw = gen_streams(2 * inter, hs, seed + 1);
+    let dn_raw = gen_streams(hs, inter, seed + 2);
+    let gu_sr: Vec<f32> = (0..2 * inter)
+        .map(|r| 0.015 + 0.0005 * ((r + seed as usize) % 13) as f32)
+        .collect();
+    let dn_sr: Vec<f32> = (0..hs)
+        .map(|r| 0.012 + 0.0004 * ((r + seed as usize) % 11) as f32)
+        .collect();
+    let gu_in_sw = (gu_ri > 1).then(|| vec![0x5A3C_96F0u32 ^ (seed as u32); hs.div_ceil(32)]);
+    let gu_out_sw = (gu_ro > 1).then(|| vec![0x33CC_0F55u32 ^ (seed as u32); (2 * inter).div_ceil(32)]);
+    let dn_in_sw = (dn_ri > 1).then(|| vec![0xA55A_3C69u32 ^ (seed as u32); inter.div_ceil(32)]);
+    let dn_out_sw = (dn_ro > 1).then(|| vec![0xF00F_1234u32 ^ (seed as u32); hs.div_ceil(32)]);
+
+    let gu_in = FitqMatrixPackInput {
+        code_id: cs.id,
+        rot_in: gu_ri,
+        rot_out: gu_ro,
+        unit: cs.default_unit,
+        streams_or_u8: &gu_raw,
+        s_row: &gu_sr,
+        out_signs_words: gu_out_sw.as_deref(),
+        in_signs_words: gu_in_sw.as_deref(),
+    };
+    let dn_in = FitqMatrixPackInput {
+        code_id: cs.id,
+        rot_in: dn_ri,
+        rot_out: dn_ro,
+        unit: cs.default_unit,
+        streams_or_u8: &dn_raw,
+        s_row: &dn_sr,
+        out_signs_words: dn_out_sw.as_deref(),
+        in_signs_words: dn_in_sw.as_deref(),
+    };
+    let (rec, _hdr) = pack_fitq_expert_record_from_parts(hs, inter, &gu_in, &dn_in).unwrap();
+
+    let gu_rot =
+        decode_packed_rotated_f32(cs, 2 * inter, hs, &to_u32(&gu_raw), cs.default_unit, &gu_sr)
+            .unwrap();
+    let dn_rot =
+        decode_packed_rotated_f32(cs, hs, inter, &to_u32(&dn_raw), cs.default_unit, &dn_sr)
+            .unwrap();
+    let gu_in_neg = gu_in_sw.as_deref().map(|w| decode_signs(w, hs, gu_ri).unwrap());
+    let gu_out_neg = gu_out_sw
+        .as_deref()
+        .map(|w| decode_signs(w, 2 * inter, gu_ro).unwrap());
+    let dn_in_neg = dn_in_sw
+        .as_deref()
+        .map(|w| decode_signs(w, inter, dn_ri).unwrap());
+    let dn_out_neg = dn_out_sw.as_deref().map(|w| decode_signs(w, hs, dn_ro).unwrap());
+    let g_w = unrotate_weight_f64_to_f32(
+        &gu_rot[..inter * hs],
+        inter,
+        hs,
+        gu_ri,
+        gu_in_neg.as_deref(),
+        gu_ro,
+        gu_out_neg.as_deref().map(|s| &s[..inter]),
+    )
+    .unwrap();
+    let u_w = unrotate_weight_f64_to_f32(
+        &gu_rot[inter * hs..],
+        inter,
+        hs,
+        gu_ri,
+        gu_in_neg.as_deref(),
+        gu_ro,
+        gu_out_neg.as_deref().map(|s| &s[inter..]),
+    )
+    .unwrap();
+    let d_w = unrotate_weight_f64_to_f32(
+        &dn_rot,
+        hs,
+        inter,
+        dn_ri,
+        dn_in_neg.as_deref(),
+        dn_ro,
+        dn_out_neg.as_deref(),
+    )
+    .unwrap();
+    (rec, g_w, u_w, d_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tiny_fitq_moe_aegon(
+    path: &std::path::Path,
+    hs: usize,
+    exp_inter: usize,
+    shared_inter: usize,
+    num_experts: usize,
+    top_k: usize,
+    first_moe_layer: usize,
+    num_layers: usize,
+    dense_layer_has_fitq: bool,
+    expert_specs: &[(&str, usize, usize, usize, usize)],
+) -> Vec<Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+    use aegon_core::format::{EXPERT_ALIGN, TENSOR_FLAG_EXPERT_ALIGN_4K, align_up, encode_fitq_layer_dir};
+    let vocab = 32usize;
+    let dense_inter = 64usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let hd = hs / n_heads;
+    let moe = MoeFfnConfig {
+        num_experts,
+        top_k,
+        expert_intermediate: exp_inter,
+        shared_intermediate: shared_inter,
+        first_moe_layer,
+        routed_scaling: 3.66,
+        norm_eps: 1e-20,
+    };
+    let cfg = Qwen35Config {
+        vocab_size: vocab,
+        hidden_size: hs,
+        intermediate_size: dense_inter,
+        num_hidden_layers: num_layers,
+        full_attention_interval: 1,
+        num_attention_heads: n_heads,
+        num_key_value_heads: n_kv,
+        head_dim: hd,
+        rotary_dim: hd,
+        mrope_sections: Qwen35Config::default_mrope_sections(hd),
+        rope_theta: 5_000_000.0,
+        rms_norm_eps: 1e-6,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+        qk_norm: false,
+        gated_attention: true,
+        attention_scale: Qwen35Config::default_attention_scale(hd),
+        moe: Some(moe),
+        conv_mix: None,
+    };
+    let dummy_tok = AegonTokenizer {
+        vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+        token_to_id: std::collections::HashMap::new(),
+        merges: std::collections::HashMap::new(),
+        special_tokens: Vec::new(),
+        byte_tokens: [0; 256],
+        bos_id: 0,
+        eos_id: 1,
+        is_gpt2_byte_bpe: true,
+        add_bos_default: false,
+        pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelGpt2,
+    };
+    let mut wr = AegonWriter::create(
+        path,
+        ArchId::GqaDense,
+        &cfg.to_json_bytes(),
+        &dummy_tok.to_bytes(),
+    )
+    .unwrap();
+    let make_f32_mat = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        (0..rows * cols)
+            .flat_map(|i| ((((i * 13 + seed * 19) % 31) as f32 - 15.0) * 0.015).to_le_bytes())
+            .collect()
+    };
+    wr.add_tensor(
+        "token_embd.weight",
+        DType::F32,
+        &[vocab as u64, hs as u64],
+        &make_f32_mat(vocab, hs, 1),
+    )
+    .unwrap();
+    wr.add_tensor(
+        "output.weight",
+        DType::F32,
+        &[vocab as u64, hs as u64],
+        &make_f32_mat(vocab, hs, 2),
+    )
+    .unwrap();
+    wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+        .unwrap();
+
+    let q_rows = cfg.attn_q_rows();
+    let kv_dim = n_kv * hd;
+    let q_dim = n_heads * hd;
+    let mut ref_weights = Vec::new();
+    for l in 0..num_layers {
+        let p = format!("blk.{l}");
+        wr.add_tensor(&format!("{p}.attn_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+            .unwrap();
+        wr.add_tensor(&format!("{p}.post_attention_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+            .unwrap();
+        wr.add_tensor(&format!("{p}.attn_q.weight"), DType::F32, &[q_rows as u64, hs as u64], &make_f32_mat(q_rows, hs, 10 + l))
+            .unwrap();
+        wr.add_tensor(&format!("{p}.attn_k.weight"), DType::F32, &[kv_dim as u64, hs as u64], &make_f32_mat(kv_dim, hs, 20 + l))
+            .unwrap();
+        wr.add_tensor(&format!("{p}.attn_v.weight"), DType::F32, &[kv_dim as u64, hs as u64], &make_f32_mat(kv_dim, hs, 30 + l))
+            .unwrap();
+        wr.add_tensor(&format!("{p}.attn_output.weight"), DType::F32, &[hs as u64, q_dim as u64], &make_f32_mat(hs, q_dim, 40 + l))
+            .unwrap();
+
+        let write_fitq = cfg.is_moe_layer(l) || (dense_layer_has_fitq && l == 0);
+        if !cfg.is_moe_layer(l) {
+            wr.add_tensor(&format!("{p}.ffn_gate.weight"), DType::F32, &[dense_inter as u64, hs as u64], &make_f32_mat(dense_inter, hs, 50 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.ffn_up.weight"), DType::F32, &[dense_inter as u64, hs as u64], &make_f32_mat(dense_inter, hs, 60 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.ffn_down.weight"), DType::F32, &[hs as u64, dense_inter as u64], &make_f32_mat(hs, dense_inter, 70 + l))
+                .unwrap();
+        } else {
+            let mut rw = Vec::with_capacity(num_experts * hs * 4);
+            for i in 0..num_experts * hs {
+                let v = (((i * 11 + l * 29) % 23) as f32 - 11.0) * 0.025;
+                rw.extend_from_slice(&v.to_le_bytes());
+            }
+            wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[num_experts as u64, hs as u64], &rw)
+                .unwrap();
+            let mut rb = Vec::with_capacity(num_experts * 4);
+            for e in 0..num_experts {
+                let v = ((e as f32) - (num_experts as f32) * 0.5) * 0.03;
+                rb.extend_from_slice(&v.to_le_bytes());
+            }
+            wr.add_tensor(&format!("{p}.exp_probs_b.bias"), DType::F32, &[num_experts as u64], &rb)
+                .unwrap();
+            if shared_inter > 0 {
+                wr.add_tensor(&format!("{p}.ffn_gate_shexp.weight"), DType::F32, &[shared_inter as u64, hs as u64], &make_f32_mat(shared_inter, hs, 80 + l))
+                    .unwrap();
+                wr.add_tensor(&format!("{p}.ffn_up_shexp.weight"), DType::F32, &[shared_inter as u64, hs as u64], &make_f32_mat(shared_inter, hs, 90 + l))
+                    .unwrap();
+                wr.add_tensor(&format!("{p}.ffn_down_shexp.weight"), DType::F32, &[hs as u64, shared_inter as u64], &make_f32_mat(hs, shared_inter, 100 + l))
+                    .unwrap();
+            }
+        }
+        if write_fitq {
+            let mut recs = Vec::with_capacity(num_experts);
+            let mut layer_refs = Vec::with_capacity(num_experts);
+            let dir_bytes = align_up((16 + num_experts * 16) as u64, EXPERT_ALIGN);
+            let mut cur_rel = dir_bytes;
+            let mut entries = Vec::with_capacity(num_experts);
+            for eid in 0..num_experts {
+                let (cname, gu_ri, gu_ro, dn_ri, dn_ro) = expert_specs[(l + eid) % expert_specs.len()];
+                let (rec, g_w, u_w, d_w) = build_synth_fitq_expert_record(
+                    hs,
+                    exp_inter,
+                    cname,
+                    gu_ri,
+                    gu_ro,
+                    dn_ri,
+                    dn_ro,
+                    (l * 100 + eid + 1) as u64,
+                );
+                let plen = rec.len() as u32;
+                let pad_len = align_up(rec.len() as u64, EXPERT_ALIGN) as u32;
+                entries.push((cur_rel, plen, pad_len));
+                cur_rel += pad_len as u64;
+                recs.push(rec);
+                layer_refs.push((g_w, u_w, d_w));
+            }
+            let dir = encode_fitq_layer_dir(&entries);
+            let tidx = wr
+                .begin_streaming_tensor_with_flags(
+                    &format!("{p}.exps_fitq"),
+                    DType::Fitq,
+                    &[cur_rel],
+                    TENSOR_FLAG_EXPERT_ALIGN_4K,
+                )
+                .unwrap();
+            wr.write_tensor_chunk(tidx, &dir).unwrap();
+            for (rec, &(_, _, pad_len)) in recs.iter().zip(entries.iter()) {
+                wr.write_tensor_chunk(tidx, rec).unwrap();
+                let pad = pad_len as usize - rec.len();
+                if pad > 0 {
+                    wr.write_tensor_chunk(tidx, &vec![0u8; pad]).unwrap();
+                }
+            }
+            ref_weights.push(layer_refs);
+        } else {
+            ref_weights.push(Vec::new());
+        }
+    }
+    wr.finish().unwrap();
+    ref_weights
+}
+
+#[test]
+fn gqa_dense_moe_fitq_mixed_codes_verify_batch_and_f32_ref() {
+    let hs = 64usize;
+    let inter = 64usize;
+    let num_experts = 6usize;
+    let specs: [(&str, usize, usize, usize, usize); 6] = [
+        ("fq1p5", 64, 1, 1, 1),
+        ("fq2", 64, 32, 64, 32),
+        ("fq2p5", 64, 1, 64, 1),
+        ("fq3", 1, 1, 64, 32),
+        ("fq3p5", 64, 32, 1, 32),
+        ("fq4", 64, 64, 64, 64),
+    ];
+    let path = std::env::temp_dir().join(format!(
+        "aegon_cpu_gqa_moe_fitq_{}.aegon",
+        std::process::id()
+    ));
+    let ref_weights = write_tiny_fitq_moe_aegon(&path, hs, inter, 64, num_experts, 3, 1, 3, false, &specs);
+    let ws = WeightSource::open(&path).unwrap();
+    let model = Arc::new(Qwen35CpuModel::load(ws).unwrap());
+    let _ = std::fs::remove_file(&path);
+
+    let x_in: Vec<f32> = (0..hs).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.08).collect();
+    let selected: Vec<(usize, f32)> = (0..num_experts)
+        .map(|e| (e, ((e + 1) as f32) / ((num_experts * (num_experts + 1) / 2) as f32)))
+        .collect();
+    let pool = CpuPool::new(2);
+    let mut eouts = vec![0.0f32; num_experts * hs];
+    let mut got_sum = vec![0.0f32; hs];
+    crate::qwen4_moe::run_fitq_moe_experts_parallel(
+        &pool,
+        &model.weights,
+        1,
+        &selected,
+        &x_in,
+        inter,
+        hs,
+        &mut eouts,
+        &mut got_sum,
+    )
+    .unwrap();
+
+    let matvec = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+        let mut y = vec![0.0f32; rows];
+        for r in 0..rows {
+            let mut acc = 0.0f64;
+            for c in 0..cols {
+                acc += (w[r * cols + c] as f64) * (x[c] as f64);
+            }
+            y[r] = acc as f32;
+        }
+        y
+    };
+    let mut ref_sum = vec![0.0f32; hs];
+    for &(eid, w) in &selected {
+        let (ref g_w, ref u_w, ref d_w) = ref_weights[1][eid];
+        let g = matvec(g_w, inter, hs, &x_in);
+        let u = matvec(u_w, inter, hs, &x_in);
+        let mid: Vec<f32> = g.iter().zip(u.iter()).map(|(&gv, &uv)| silu(gv) * uv).collect();
+        let d = matvec(d_w, hs, inter, &mid);
+        for i in 0..hs {
+            ref_sum[i] += w * d[i];
+        }
+    }
+    let (mut dot, mut na, mut nb, mut max_diff) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+    for i in 0..hs {
+        dot += (got_sum[i] as f64) * (ref_sum[i] as f64);
+        na += (got_sum[i] as f64) * (got_sum[i] as f64);
+        nb += (ref_sum[i] as f64) * (ref_sum[i] as f64);
+        max_diff = max_diff.max((got_sum[i] - ref_sum[i]).abs());
+    }
+    let cos = dot / (na * nb).sqrt();
+    assert!(cos > 0.9999, "fitq moe ref cos={cos} max_diff={max_diff}");
+    assert!(max_diff < 0.05, "fitq moe ref max_diff={max_diff} cos={cos}");
+
+    let prefix = [3u32, 7, 11];
+    let batch = [5u32, 9, 13, 17];
+    let mut s1 = Qwen35CpuSession::new(Arc::clone(&model), 32, 1);
+    let mut s4 = Qwen35CpuSession::new(Arc::clone(&model), 32, 4);
+    s1.prefill_tokens(&prefix).unwrap();
+    s4.prefill_tokens(&prefix).unwrap();
+    let b1: Vec<u32> = s1.logits.iter().map(|v| v.to_bits()).collect();
+    let b4: Vec<u32> = s4.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(b1, b4, "fitq moe 1-thread vs 4-thread logits must be bit-identical");
+
+    for b in 1..=4 {
+        let mut seq = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+        let mut bat = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+        seq.prefill_tokens(&prefix).unwrap();
+        bat.prefill_tokens(&prefix).unwrap();
+        let mut seq_logits = Vec::new();
+        for &tok in &batch[..b] {
+            seq.forward_token(tok, true).unwrap();
+            seq_logits.push(seq.logits.clone());
+        }
+        let mut bat_logits = Vec::new();
+        bat.forward_verify_batch(&batch[..b], &mut bat_logits).unwrap();
+        for t in 0..b {
+            let a: Vec<u32> = seq_logits[t].iter().map(|v| v.to_bits()).collect();
+            let c: Vec<u32> = bat_logits[t].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(a, c, "fitq moe B={b} row={t} verify logits mismatch");
+        }
+        if b >= 2 {
+            bat.commit_verify(b, 1).unwrap();
+            let mut seq_after = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+            seq_after.prefill_tokens(&prefix).unwrap();
+            seq_after.forward_token(batch[0], false).unwrap();
+            seq_after.forward_token(2, true).unwrap();
+            bat.forward_token(2, true).unwrap();
+            let a: Vec<u32> = seq_after.logits.iter().map(|v| v.to_bits()).collect();
+            let c: Vec<u32> = bat.logits.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(a, c, "fitq moe B={b} post-commit_verify(keep=1) mismatch");
+        }
+    }
+}
+
+#[test]
+fn gqa_dense_moe_fitq_top_k_12_and_16_and_dense_rejection() {
+    let path = std::env::temp_dir().join(format!(
+        "aegon_cpu_gqa_moe_fitq_topk_{}.aegon",
+        std::process::id()
+    ));
+    let specs: [(&str, usize, usize, usize, usize); 6] = [
+        ("fq1p5", 64, 1, 1, 1),
+        ("fq2", 64, 32, 64, 32),
+        ("fq2p5", 64, 1, 64, 1),
+        ("fq3", 1, 1, 64, 32),
+        ("fq3p5", 64, 32, 1, 32),
+        ("fq4", 64, 64, 64, 64),
+    ];
+    write_tiny_fitq_moe_aegon(&path, 64, 64, 32, 16, 16, 1, 2, false, &specs);
+
+    let run_with_k = |k: usize| -> Vec<f32> {
+        let model = aegon_core::config::with_moe_top_k(Some(k), || {
+            let ws = WeightSource::open(&path).unwrap();
+            Arc::new(Qwen35CpuModel::load(ws).unwrap())
+        });
+        assert_eq!(model.cfg.moe.as_ref().unwrap().top_k, k);
+        let mut seq = Qwen35CpuSession::new(Arc::clone(&model), 16, 2);
+        let mut bat = Qwen35CpuSession::new(Arc::clone(&model), 16, 2);
+        seq.prefill_tokens(&[1, 4]).unwrap();
+        bat.prefill_tokens(&[1, 4]).unwrap();
+        seq.forward_token(7, true).unwrap();
+        let mut bat_logits = Vec::new();
+        bat.forward_verify_batch(&[7, 9], &mut bat_logits).unwrap();
+        let a: Vec<u32> = seq.logits.iter().map(|v| v.to_bits()).collect();
+        let c: Vec<u32> = bat_logits[0].iter().map(|v| v.to_bits()).collect();
+        assert_eq!(a, c, "top_k={k} single vs verify row 0 mismatch");
+        seq.logits
+    };
+    let logits_12 = run_with_k(12);
+    let logits_16 = run_with_k(16);
+    assert!(
+        max_abs_diff_slice(&logits_12, &logits_16) > 1e-4,
+        "top_k=12 and top_k=16 should produce distinct logits"
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let bad_path = std::env::temp_dir().join(format!(
+        "aegon_cpu_gqa_moe_fitq_bad_dense_{}.aegon",
+        std::process::id()
+    ));
+    write_tiny_fitq_moe_aegon(&bad_path, 64, 64, 32, 2, 1, 1, 2, true, &specs);
+    let err = WeightSource::open(&bad_path)
+        .err()
+        .expect("dense layer with exps_fitq must be rejected");
+    assert!(err.contains("outside MoE layer range"), "unexpected error: {err}");
+    let _ = std::fs::remove_file(&bad_path);
+}

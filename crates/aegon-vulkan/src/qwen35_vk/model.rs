@@ -93,6 +93,20 @@ pub(super) enum VkFfnSpec {
         had_log2: u32,
         shared: Option<VkSharedExpert>,
     },
+    FitqMoeResident {
+        router_slab_idx: usize,
+        router_vec4: u32,
+        bias_f32: u32,
+        res: VkFitqResidentLayer,
+        shared: Option<VkSharedExpert>,
+    },
+    FitqMoeBounded {
+        router_slab_idx: usize,
+        router_vec4: u32,
+        bias_f32: u32,
+        shared_gu_in: bool,
+        shared: Option<VkSharedExpert>,
+    },
 }
 
 pub(super) struct VkQwen35Layer {
@@ -124,6 +138,7 @@ pub struct Qwen35VulkanModel {
     pub(super) any_moe_down_had: bool,
     pub(super) max_ctx: usize,
     pub(super) moe_mode: Qwen35MoeMode,
+    pub(super) is_fitq_moe: bool,
     pub(super) moe_slot_pipes: Option<MoeSlotPipelines>,
     pub(super) moe_expert_layouts: [ExpertFormatLayout; 4],
     pub(super) moe_lut_buf: Option<VkBuf>,
@@ -237,6 +252,7 @@ impl Qwen35VulkanModel {
         }
         let mem_at_load = read_system_memory_effective();
         let moe_mode = budget_plan.mode;
+        let is_fitq_moe = weights_has_fitq_moe(&weights, &cfg);
         let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
         let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
         let sc_kernel = cfg.conv_mix.as_ref().map_or(0, |m| m.conv_kernel);
@@ -576,7 +592,39 @@ impl Qwen35VulkanModel {
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
                 match moe_mode {
+                    Qwen35MoeMode::AegonResident if is_fitq_moe => {
+                        if !weights.has_fitq_experts(l) {
+                            return Err(format!("{p} expected FITQ experts in FITQ MoE model"));
+                        }
+                        let res = upload_fitq_resident_layer(
+                            &vk,
+                            &weights,
+                            l,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                            moe.num_experts,
+                            max_slab_bytes,
+                            &mut moe_slabs,
+                            &mut exp_stage,
+                        )?;
+                        (
+                            router_slab_idx,
+                            post_attn_norm_f32,
+                            router_slab_idx,
+                            post_ffn_norm_f32,
+                            VkFfnSpec::FitqMoeResident {
+                                router_slab_idx,
+                                router_vec4: router_f32 / 4,
+                                bias_f32,
+                                res,
+                                shared,
+                            },
+                        )
+                    }
                     Qwen35MoeMode::AegonResident => {
+                        if weights.has_fitq_experts(l) {
+                            return Err(format!("{p} unexpected FITQ experts in non-FITQ MoE model"));
+                        }
                         let (res, had_log2) = upload_aegon_resident_layer(
                             &vk,
                             &weights,
@@ -606,7 +654,59 @@ impl Qwen35VulkanModel {
                             },
                         )
                     }
+                    Qwen35MoeMode::AegonBounded if is_fitq_moe => {
+                        if !weights.has_fitq_experts(l) {
+                            return Err(format!("{p} expected FITQ experts in FITQ MoE model"));
+                        }
+                        let exp_cnt = weights.fitq_expert_count(l)?;
+                        if exp_cnt != moe.num_experts {
+                            return Err(format!(
+                                "{p} FITQ expert count {exp_cnt} != moe.num_experts {}",
+                                moe.num_experts
+                            ));
+                        }
+                        let mut fitq_payload_bytes = Vec::with_capacity(exp_cnt);
+                        for eid in 0..exp_cnt {
+                            let hdr = weights.fitq_expert_header(l, eid)?;
+                            validate_fitq_expert_header(
+                                l,
+                                eid,
+                                &hdr,
+                                cfg.hidden_size,
+                                moe.expert_intermediate,
+                            )?;
+                            let loc = weights.fitq_expert_location(l, eid)?;
+                            fitq_payload_bytes.push(loc.payload_len);
+                            bounded_max_expert_bytes = bounded_max_expert_bytes.max(loc.payload_len);
+                        }
+                        bounded_max_expert_bytes = bounded_max_expert_bytes
+                            .max(weights.max_expert_bytes())
+                            .max(weights.max_expert_padded_bytes());
+                        let shared_gu_in = weights.fitq_layer_shared_gu_in(l);
+                        bounded_expert_names.push(ExpertNames::fitq(
+                            fitq_payload_bytes,
+                            g_name,
+                            u_name,
+                            d_name,
+                        ));
+                        (
+                            router_slab_idx,
+                            post_attn_norm_f32,
+                            router_slab_idx,
+                            post_ffn_norm_f32,
+                            VkFfnSpec::FitqMoeBounded {
+                                router_slab_idx,
+                                router_vec4: router_f32 / 4,
+                                bias_f32,
+                                shared_gu_in,
+                                shared,
+                            },
+                        )
+                    }
                     Qwen35MoeMode::AegonBounded => {
+                        if weights.has_fitq_experts(l) {
+                            return Err(format!("{p} unexpected FITQ experts in non-FITQ MoE model"));
+                        }
                         let had_log2 = weights.layer_expert_had_log2(l);
                         validate_aegon_layer_had(
                             l,
@@ -870,33 +970,46 @@ impl Qwen35VulkanModel {
         let (moe_slot_pipes, moe_expert_layouts, moe_lut_buf, bounded_moe) =
             if moe_mode != Qwen35MoeMode::LegacyResident {
                 let moe = cfg.moe.as_ref().unwrap();
-                let pipes = MoeSlotPipelines::new(&vk)?;
-                let layouts = [
-                    ExpertFormatLayout::for_dtype(
-                        ExpertDType::Q2G64,
-                        cfg.hidden_size,
-                        moe.expert_intermediate,
-                    ),
-                    ExpertFormatLayout::for_dtype(
-                        ExpertDType::Q2G32,
-                        cfg.hidden_size,
-                        moe.expert_intermediate,
-                    ),
-                    ExpertFormatLayout::for_dtype(
-                        ExpertDType::Q3G32,
-                        cfg.hidden_size,
-                        moe.expert_intermediate,
-                    ),
-                    ExpertFormatLayout::for_dtype(
-                        ExpertDType::Q4G32,
-                        cfg.hidden_size,
-                        moe.expert_intermediate,
-                    ),
-                ];
-                let lut_buf = if moe_mode == Qwen35MoeMode::AegonResident {
-                    Some(upload_lut_words(&vk, &moe_lut_words)?)
+                let (pipes, layouts, lut_buf) = if is_fitq_moe {
+                    let zero = ExpertFormatLayout {
+                        gate_words: 0,
+                        up_words: 0,
+                        gate_hi1_words: 0,
+                        gate_sc_words: 0,
+                        down_hi1_words: 0,
+                        down_sc_words: 0,
+                    };
+                    (None, [zero; 4], None)
                 } else {
-                    None
+                    let pipes = MoeSlotPipelines::new(&vk)?;
+                    let layouts = [
+                        ExpertFormatLayout::for_dtype(
+                            ExpertDType::Q2G64,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                        ),
+                        ExpertFormatLayout::for_dtype(
+                            ExpertDType::Q2G32,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                        ),
+                        ExpertFormatLayout::for_dtype(
+                            ExpertDType::Q3G32,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                        ),
+                        ExpertFormatLayout::for_dtype(
+                            ExpertDType::Q4G32,
+                            cfg.hidden_size,
+                            moe.expert_intermediate,
+                        ),
+                    ];
+                    let lut_buf = if moe_mode == Qwen35MoeMode::AegonResident {
+                        Some(upload_lut_words(&vk, &moe_lut_words)?)
+                    } else {
+                        None
+                    };
+                    (Some(pipes), layouts, lut_buf)
                 };
                 let bdata = if moe_mode == Qwen35MoeMode::AegonBounded {
                     Some(Qwen35BoundedModelData {
@@ -911,7 +1024,7 @@ impl Qwen35VulkanModel {
                 } else {
                     None
                 };
-                (Some(pipes), layouts, lut_buf, bdata)
+                (pipes, layouts, lut_buf, bdata)
             } else {
                 let zero = ExpertFormatLayout {
                     gate_words: 0,
@@ -940,6 +1053,7 @@ impl Qwen35VulkanModel {
             any_moe_down_had,
             max_ctx,
             moe_mode,
+            is_fitq_moe,
             moe_slot_pipes,
             moe_expert_layouts,
             moe_lut_buf,

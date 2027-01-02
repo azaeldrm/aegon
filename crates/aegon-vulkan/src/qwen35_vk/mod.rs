@@ -25,11 +25,13 @@ use crate::ops::{
 };
 use crate::qwen35_moe_vk::{
     BoundedPrefillGroup, MoeSlotPipelines, Qwen35BoundedModelData, Qwen35BoundedSessionState,
-    Qwen35MoeMode, Qwen35VkMoeBudgetPlan, VkAegonResidentLayer, dispatch_aegon_resident_decode,
-    dispatch_aegon_resident_prefill, pack_decode_buckets, plan_qwen35_vk_moe_budget_live,
-    record_bounded_decode_buckets, record_bounded_prefill_groups, resolve_bounded_wave_and_run,
-    upload_aegon_resident_layer, upload_lut_words, validate_aegon_dtype_dims,
-    validate_aegon_layer_had, weights_has_aegon_moe,
+    Qwen35MoeMode, Qwen35VkMoeBudgetPlan, VkAegonResidentLayer, VkFitqResidentLayer,
+    dispatch_aegon_resident_decode, dispatch_aegon_resident_prefill, dispatch_fitq_decode_entries,
+    dispatch_fitq_prefill_groups, dispatch_fitq_weighted_reduce, pack_decode_buckets,
+    plan_qwen35_vk_moe_budget_live, record_bounded_decode_buckets, record_bounded_prefill_groups,
+    resolve_bounded_wave_and_run, upload_aegon_resident_layer, upload_fitq_resident_layer,
+    upload_lut_words, validate_aegon_dtype_dims, validate_aegon_layer_had,
+    validate_fitq_expert_header, weights_has_aegon_moe, weights_has_fitq_moe,
 };
 use crate::vk::{
     MatKind, MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf,

@@ -2324,6 +2324,35 @@ pub struct FitqNames {
     pub layers: String,
 }
 
+pub(crate) fn format_expert_tensor_name(
+    names: &FitqNames,
+    layer: usize,
+    eid: usize,
+    part: &str,
+) -> String {
+    let layers_trim = names.layers.trim_matches('.');
+    let prefix = if names.experts.contains("{l}") {
+        let expanded = names.experts.replace("{l}", &layer.to_string());
+        let trimmed = expanded.trim_matches('.');
+        if !layers_trim.is_empty()
+            && trimmed != layers_trim
+            && !trimmed.starts_with(&format!("{layers_trim}."))
+        {
+            format!("{layers_trim}.{trimmed}")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        let exp_trim = names.experts.trim_matches('.');
+        if layers_trim.is_empty() {
+            format!("{layer}.{exp_trim}")
+        } else {
+            format!("{layers_trim}.{layer}.{exp_trim}")
+        }
+    };
+    format!("{prefix}.{eid}.{part}")
+}
+
 pub struct FitqCheckpoint {
     pub names: FitqNames,
     pub a8_block_size: Option<usize>,
@@ -3085,7 +3114,7 @@ impl FitqCheckpoint {
     }
 
     pub fn expert_tensor_name(&self, layer: usize, eid: usize, part: &str) -> String {
-        format!("{}{layer}.{}.{eid}.{part}", self.names.layers, self.names.experts)
+        format_expert_tensor_name(&self.names, layer, eid, part)
     }
 
     pub fn pack_expert_record(

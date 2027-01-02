@@ -637,16 +637,19 @@ impl Qwen35CpuSession {
                         shared,
                     } => {
                         let moe = cfg.moe.as_ref().expect("MoE layer requires cfg.moe");
-                        prep_act_rot_batch(
-                            &scratch.norm[..b * hs],
-                            b,
-                            hs,
-                            *exps_gate_up_had,
-                            &mut scratch.rot,
-                            &mut scratch.act_q,
-                            &mut scratch.act_sc,
-                            &mut scratch.act_sum,
-                        );
+                        let prep_had = !matches!(experts, MoeExpertsSpec::FitqPacked);
+                        if prep_had {
+                            prep_act_rot_batch(
+                                &scratch.norm[..b * hs],
+                                b,
+                                hs,
+                                *exps_gate_up_had,
+                                &mut scratch.rot,
+                                &mut scratch.act_q,
+                                &mut scratch.act_sc,
+                                &mut scratch.act_sum,
+                            );
+                        }
                         let ng_hs = hs / 32;
                         for t in 0..b {
                             let x_norm = &scratch.norm[t * hs..(t + 1) * hs];
@@ -706,11 +709,24 @@ impl Qwen35CpuSession {
                                         out_t,
                                     )?;
                                 }
+                                MoeExpertsSpec::FitqPacked => {
+                                    crate::qwen4_moe::run_fitq_moe_experts_parallel(
+                                        &self.pool,
+                                        &model.weights,
+                                        l,
+                                        &scratch.selected,
+                                        x_norm,
+                                        moe.expert_intermediate,
+                                        hs,
+                                        &mut scratch.expert_outs,
+                                        out_t,
+                                    )?;
+                                }
                             }
                         }
                         if let Some(sh) = shared {
                             let sh_inter = moe.shared_intermediate;
-                            if sh.gate_up_had != *exps_gate_up_had {
+                            if !prep_had || sh.gate_up_had != *exps_gate_up_had {
                                 prep_act_rot_batch(
                                     &scratch.norm[..b * hs],
                                     b,

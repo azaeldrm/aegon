@@ -31,7 +31,7 @@ impl Qwen35MoeSessionState {
         };
 
         let all_aegon = !moe_data.expert_names.is_empty()
-            && moe_data.expert_names.iter().all(|en| en.is_aegon());
+            && moe_data.expert_names.iter().all(|en| en.is_aegon() || en.is_fitq);
         let already_pinned = model
             .model_pinned_bytes
             .saturating_add(model.state_total_bytes as u64)

@@ -12,16 +12,17 @@ use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
 use aegon_core::weights::WeightSource;
 
 use crate::fastrpc::FastRpc;
+#[cfg(test)]
+use crate::qwen35_dsp::HEXAGON_MAX_MAPPED_RPCMEM_BYTES;
 use crate::qwen35_dsp::{
-    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, compute_q35_moe_max_prefill_batch,
-    max_verify_batch_for_config, q35_moe_batch_fits_l2,
+    compute_q35_moe_max_prefill_batch, max_verify_batch_for_config, q35_moe_batch_fits_l2,
 };
 use crate::qwen4_moe_dsp::{
     EXPERT_CACHE_SLAB_BYTES, EXP_FMT_Q3_STRIPE, EXP_FMT_Q4_STRIPE, ExpertNames,
     ExpertSlotStorage, FastRpcSlabMapper, HexagonCacheEngine, HexagonExpertCache, MoeExpertStore,
-    PREFETCH_POOL_WORKERS, Q4_PREFILL_MAX_B, Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE,
-    Q4P_FLAG_EXP_Q4_STRIPE, Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc, Qwen4RpcSlab,
-    StepExpertItem, TwoPoolMeta, allocate_slabs_with_va_reserve,
+    PREFETCH_POOL_WORKERS, Q4_EXP_MODE_FITQ, Q4_PREFILL_MAX_B, Q4P_FLAG_EXP_DN_Q4_STRIPE,
+    Q4P_FLAG_EXP_Q3_STRIPE, Q4P_FLAG_EXP_Q4_STRIPE, Qwen4LayerDesc, Qwen4MoeStepDesc,
+    Qwen4PrefillDesc, Qwen4RpcSlab, StepExpertItem, TwoPoolMeta, allocate_slabs_with_va_reserve,
     allocate_two_pool_slabs_with_va_reserve, build_moe_step_desc, build_prefill_moe_desc,
     expert_dtype_label, plan_expert_cache_slabs_for_va,
 };
@@ -92,6 +93,59 @@ pub(crate) fn inspect_qwen35_moe_layer_experts(
     let down_name = format!("{p}.ffn_down_exps.weight");
     let hs = cfg.hidden_size;
     let exp_inter = moe.expert_intermediate;
+
+    if weights.has_fitq_experts(layer) {
+        let count = weights.fitq_expert_count(layer)?;
+        if count == 0 {
+            return Err(format!("layer {layer} has empty FITQ expert table"));
+        }
+        if count != moe.num_experts {
+            return Err(format!(
+                "layer {layer} FITQ expert count {count} != config num_experts {}",
+                moe.num_experts
+            ));
+        }
+        if hs == 0 || hs > 2048 || !hs.is_multiple_of(16) {
+            return Err(format!(
+                "Hexagon FITQ MoE experts require hidden_size in 16..=2048 (multiple of 16), got {hs}"
+            ));
+        }
+        if exp_inter == 0 || exp_inter > 2048 || !exp_inter.is_multiple_of(16) {
+            return Err(format!(
+                "Hexagon FITQ MoE experts require expert_intermediate in 16..=2048 (multiple of 16), got {exp_inter}"
+            ));
+        }
+        let mut payload_bytes = Vec::with_capacity(count);
+        for eid in 0..count {
+            let loc = weights.fitq_expert_location(layer, eid)?;
+            payload_bytes.push(loc.payload_len);
+        }
+        let shared_gu_in = weights.fitq_layer_shared_gu_in(layer);
+        return Ok(ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: false,
+            is_aegon_3d: false,
+            is_fitq: true,
+            fitq_shared_gu_in: shared_gu_in,
+            fitq_payload_bytes: Some(payload_bytes),
+            aegon_homo_dtype: None,
+            aegon_mixed_dtypes: None,
+            exp_fmt: Q4_EXP_MODE_FITQ,
+            down_fmt: Q4_EXP_MODE_FITQ,
+            hs,
+            inter: exp_inter,
+            exps_had_log2: 0,
+            gate: gate_name,
+            up: up_name,
+            down: down_name,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+            gate_bytes: 0,
+            up_bytes: 0,
+            down_bytes: 0,
+        });
+    }
 
     if weights.has_aegon_experts(layer) {
         let dtypes = weights.layer_expert_dtypes(layer)?;
@@ -371,7 +425,7 @@ pub(crate) fn build_qwen35_moe_step_desc(
     total_top_k: usize,
     items: &[StepExpertItem],
 ) -> Qwen4MoeStepDesc {
-    if en.is_aegon() {
+    if en.is_aegon() || en.is_fitq {
         build_moe_step_desc(en, hs, 1, inter, total_top_k, items)
     } else {
         let mut s = Qwen4MoeStepDesc {
@@ -411,7 +465,7 @@ pub(crate) fn build_qwen35_prefill_moe_desc(
     n_groups: usize,
     extra_flags: u32,
 ) -> Qwen4PrefillDesc {
-    if en.is_aegon() {
+    if en.is_aegon() || en.is_fitq {
         build_prefill_moe_desc(en, batch, hs, 1, inter, top_k, n_groups, extra_flags)
     } else {
         let fmt_flags = (if en.exp_fmt == EXP_FMT_Q3_STRIPE {
@@ -514,6 +568,7 @@ impl Qwen35BudgetEnv {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn plan_qwen35_moe_cache_with(
     cfg: &Qwen35Config,
     moe: &MoeFfnConfig,
@@ -549,7 +604,8 @@ pub(crate) fn plan_qwen35_moe_cache_with_window(
     let first_moe = moe.first_moe_layer.min(cfg.num_hidden_layers);
     let n_moe_layers = cfg.num_hidden_layers.saturating_sub(first_moe);
     let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-    let all_aegon = !expert_names.is_empty() && expert_names.iter().all(|en| en.is_aegon());
+    let all_aegon = !expert_names.is_empty()
+        && expert_names.iter().all(|en| en.is_aegon() || en.is_fitq);
     let max_verify_b = max_verify_batch_for_config(cfg);
 
     if !all_aegon {
@@ -1006,6 +1062,62 @@ pub(crate) fn build_qwen35_aegon_expert_cache(
                 cfg.num_hidden_layers,
                 expert_names,
             );
+            if expert_names.iter().any(|en| en.is_fitq) {
+                let mut full_names = Vec::with_capacity(cfg.num_hidden_layers);
+                for _ in 0..first_moe {
+                    full_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        is_aegon_q2g64: false,
+                        is_aegon_3d: false,
+                        is_fitq: false,
+                        fitq_shared_gu_in: false,
+                        fitq_payload_bytes: None,
+                        aegon_homo_dtype: None,
+                        aegon_mixed_dtypes: None,
+                        exp_fmt: 0,
+                        down_fmt: 0,
+                        hs: cfg.hidden_size,
+                        inter: moe.expert_intermediate,
+                        exps_had_log2: 0,
+                        gate: String::new(),
+                        up: String::new(),
+                        down: String::new(),
+                        gate_is_q4k: false,
+                        up_is_q4k: false,
+                        down_is_q4k: false,
+                        gate_bytes: 0,
+                        up_bytes: 0,
+                        down_bytes: 0,
+                    });
+                }
+                for en in expert_names {
+                    full_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        is_aegon_q2g64: false,
+                        is_aegon_3d: false,
+                        is_fitq: en.is_fitq,
+                        fitq_shared_gu_in: en.fitq_shared_gu_in,
+                        fitq_payload_bytes: en.fitq_payload_bytes.clone(),
+                        aegon_homo_dtype: None,
+                        aegon_mixed_dtypes: None,
+                        exp_fmt: en.exp_fmt,
+                        down_fmt: en.down_fmt,
+                        hs: en.hs,
+                        inter: en.inter,
+                        exps_had_log2: 0,
+                        gate: String::new(),
+                        up: String::new(),
+                        down: String::new(),
+                        gate_is_q4k: false,
+                        up_is_q4k: false,
+                        down_is_q4k: false,
+                        gate_bytes: 0,
+                        up_bytes: 0,
+                        down_bytes: 0,
+                    });
+                }
+                engine.set_fitq_expert_payloads(&full_names);
+            }
             Ok(HexagonExpertCache::from_parts(
                 rpc,
                 slabs,
@@ -1370,6 +1482,339 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn minicpm5_fitq_inspect_descs_and_cache_payload_offset() {
+        use aegon_core::fitq::{
+            FitqMatrixPackInput, fitq_code_by_name, pack_fitq_expert_record_from_parts,
+        };
+        use aegon_core::format::{
+            AegonWriter, ArchId, DType, TENSOR_FLAG_EXPERT_ALIGN_4K, encode_fitq_layer_dir,
+        };
+
+        let make_sign_words = |len: usize, seed: &mut u64| -> Vec<u32> {
+            (0..len.div_ceil(32))
+                .map(|_| {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (*seed >> 32) as u32
+                })
+                .collect()
+        };
+        let make_rec = |hs: usize,
+                        inter: usize,
+                        gu_code: &str,
+                        dn_code: &str,
+                        shared_signs: Option<&[u32]>,
+                        seed: &mut u64|
+         -> Vec<u8> {
+            let gen_part = |rows: usize, cols: usize, cname: &str, in_s: Option<&[u32]>, seed: &mut u64| {
+                let spec = fitq_code_by_name(cname).unwrap();
+                let nw = (rows / 16) * (cols / 16) * spec.words_per_tile;
+                let mut raw = Vec::with_capacity(nw * 4);
+                for _ in 0..nw {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    raw.extend_from_slice(&((*seed >> 32) as u32).to_le_bytes());
+                }
+                let sr: Vec<f32> = (0..rows)
+                    .map(|i| 0.005 + (i % 7) as f32 * 0.0007)
+                    .collect();
+                let own_in = if in_s.is_none() {
+                    Some(make_sign_words(cols, seed))
+                } else {
+                    None
+                };
+                let os = make_sign_words(rows, seed);
+                (spec.id, raw, sr, os, in_s.map(|s| s.to_vec()).or(own_in))
+            };
+            let (gu_id, gu_raw, gu_sr, gu_os, gu_is) =
+                gen_part(2 * inter, hs, gu_code, shared_signs, seed);
+            let (dn_id, dn_raw, dn_sr, dn_os, dn_is) =
+                gen_part(hs, inter, dn_code, None, seed);
+            pack_fitq_expert_record_from_parts(
+                hs,
+                inter,
+                &FitqMatrixPackInput {
+                    code_id: gu_id,
+                    rot_in: 128,
+                    rot_out: 128,
+                    unit: 0.0625,
+                    streams_or_u8: &gu_raw,
+                    s_row: &gu_sr,
+                    out_signs_words: Some(&gu_os),
+                    in_signs_words: gu_is.as_deref(),
+                },
+                &FitqMatrixPackInput {
+                    code_id: dn_id,
+                    rot_in: 128,
+                    rot_out: 128,
+                    unit: 0.0625,
+                    streams_or_u8: &dn_raw,
+                    s_row: &dn_sr,
+                    out_signs_words: Some(&dn_os),
+                    in_signs_words: dn_is.as_deref(),
+                },
+            )
+            .unwrap()
+            .0
+        };
+
+        let hs = 512usize;
+        let inter = 512usize;
+        let n_exp = 16usize;
+        let codes = ["fq1p5", "fq2", "fq2p5", "fq3", "fq3p5", "fq4"];
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_minicpm5_fitq_inspect_{}.aegon",
+            std::process::id()
+        ));
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let shared_signs = make_sign_words(hs, &mut seed);
+        let mut wr = AegonWriter::create(&tmp_path, ArchId::GqaDense, b"{}", b"").unwrap();
+        wr.add_tensor("blk.0.attn_norm.weight", DType::F32, &[4], &[0u8; 16])
+            .unwrap();
+
+        let mut expected_lens = vec![Vec::new(); 3];
+        for l in 1..3 {
+            let mut blobs = Vec::with_capacity(n_exp);
+            let mut dir_entries = Vec::with_capacity(n_exp);
+            let dir_raw = aegon_core::format::FITQ_LAYER_DIR_HEADER_BYTES
+                + n_exp * aegon_core::format::FITQ_LAYER_DIR_ENTRY_BYTES;
+            let mut cur_off = align_up(dir_raw as u64, 4096);
+            for e in 0..n_exp {
+                let gu_c = codes[(e + l) % codes.len()];
+                let dn_c = codes[(e * 2 + l) % codes.len()];
+                let s = if l == 1 {
+                    Some(shared_signs.as_slice())
+                } else {
+                    None
+                };
+                let rec = make_rec(hs, inter, gu_c, dn_c, s, &mut seed);
+                let plen = rec.len();
+                let padded = align_up(plen as u64, 4096) as usize;
+                expected_lens[l].push(plen);
+                dir_entries.push((cur_off, plen as u32, padded as u32));
+                cur_off += padded as u64;
+                blobs.push((rec, padded));
+            }
+            let dir_buf = encode_fitq_layer_dir(&dir_entries);
+            let mut tdata = Vec::with_capacity(cur_off as usize);
+            tdata.extend_from_slice(&dir_buf);
+            for (rec, padded) in blobs {
+                let plen = rec.len();
+                tdata.extend_from_slice(&rec);
+                tdata.resize(tdata.len() + (padded - plen), 0);
+            }
+            wr.add_tensor_with_flags(
+                &format!("blk.{l}.exps_fitq"),
+                DType::Fitq,
+                &[tdata.len() as u64],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &tdata,
+            )
+            .unwrap();
+        }
+        wr.finish().unwrap();
+
+        let ws = WeightSource::open(&tmp_path).unwrap();
+        let mut cfg = minicpm5_test_cfg();
+        cfg.hidden_size = hs;
+        cfg.num_hidden_layers = 3;
+        cfg.moe = Some(MoeFfnConfig {
+            num_experts: n_exp,
+            top_k: 12,
+            expert_intermediate: inter,
+            shared_intermediate: 512,
+            first_moe_layer: 1,
+            routed_scaling: 3.66,
+            norm_eps: 1e-20,
+        });
+        let moe = cfg.moe.as_ref().unwrap();
+        let en1 = inspect_qwen35_moe_layer_experts(&ws, &cfg, moe, 1).unwrap();
+        let en2 = inspect_qwen35_moe_layer_experts(&ws, &cfg, moe, 2).unwrap();
+        assert!(en1.is_fitq && en1.fitq_shared_gu_in);
+        assert!(en2.is_fitq && !en2.fitq_shared_gu_in);
+        assert_eq!(en1.exp_fmt, Q4_EXP_MODE_FITQ);
+        assert_eq!(en1.fitq_payload_bytes.as_deref(), Some(expected_lens[1].as_slice()));
+        assert_eq!(en2.fitq_payload_bytes.as_deref(), Some(expected_lens[2].as_slice()));
+        assert!(analyze_qwen35_expert_size_classes(&cfg, moe, &[en1, en2]).is_none());
+
+        let en1 = inspect_qwen35_moe_layer_experts(&ws, &cfg, moe, 1).unwrap();
+        let en2 = inspect_qwen35_moe_layer_experts(&ws, &cfg, moe, 2).unwrap();
+        for &tk in &[12usize, 16usize] {
+            let items: Vec<StepExpertItem> = (0..tk)
+                .map(|k| StepExpertItem {
+                    dsp_va: 0x2000_0000 + (k as u32) * 0x10_0000,
+                    weight: 0.1,
+                    slot_k: k as u8,
+                    dtype: None,
+                })
+                .collect();
+            let sd = build_qwen35_moe_step_desc(&en1, hs, inter, tk, &items);
+            assert_eq!(sd.gate_is_q4k, Q4_EXP_MODE_FITQ);
+            assert_eq!(sd.top_k, tk as u32);
+            assert_eq!(sd.total_top_k, tk as u32);
+            assert_eq!(sd.exps_had_log2, 0);
+            let pd1 = build_qwen35_prefill_moe_desc(&en1, 4, hs, inter, tk, 3, 1);
+            assert_ne!(pd1.flags & crate::qwen4_moe_dsp::Q4P_FLAG_FITQ, 0);
+            assert_ne!(pd1.flags & crate::qwen4_moe_dsp::Q4P_FLAG_FITQ_SHARED_GU, 0);
+            assert_eq!(pd1.top_k, tk as u32);
+            let pd2 = build_qwen35_prefill_moe_desc(&en2, 4, hs, inter, tk, 3, 1);
+            assert_ne!(pd2.flags & crate::qwen4_moe_dsp::Q4P_FLAG_FITQ, 0);
+            assert_eq!(pd2.flags & crate::qwen4_moe_dsp::Q4P_FLAG_FITQ_SHARED_GU, 0);
+        }
+
+        let max_exp = en1.max_payload_bytes().max(en2.max_payload_bytes());
+        let env = Qwen35BudgetEnv {
+            mem_avail: Some(8 * 1024 * 1024 * 1024),
+            mem_total: Some(12 * 1024 * 1024 * 1024),
+            margin_bytes: mem_guard::DEFAULT_MEM_MARGIN_BYTES,
+            explicit_cache_bytes: None,
+            pinned_ceiling_env_mb: None,
+            large_pct_override: None,
+            speculative_wanted: true,
+            va_reserve_override_mb: None,
+            clamp_explicit_to_ceiling: true,
+        };
+        let plan = plan_qwen35_moe_cache_with_window(
+            &cfg,
+            moe,
+            &[en1, en2],
+            max_exp,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            env,
+            HEXAGON_MAX_MAPPED_RPCMEM_BYTES,
+        );
+        assert!(plan.all_aegon);
+        assert!(matches!(plan.geometry, Qwen35MoeCacheGeometry::SinglePool { .. }));
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn minicpm5_15b_fitq_tiers_budget_across_v75_v68_and_phone_ram() {
+        let cfg = minicpm5_test_cfg();
+        let moe = cfg.moe.as_ref().unwrap();
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let tiers: [(&str, usize, u64); 3] = [
+            ("S_4.3GB", 830 * 1024, 755 * mib),
+            ("M_5.3GB", 1070 * 1024, 755 * mib),
+            ("L_6.9GB", 1450 * 1024, 755 * mib),
+        ];
+        let v75_moe_win = crate::qwen35_dsp::hexagon_window_bytes_for_arch(true, Some(0x75));
+        let v68_win = crate::qwen35_dsp::hexagon_window_bytes_for_arch(true, Some(0x68));
+        assert_eq!(v75_moe_win, HEXAGON_MAX_MAPPED_RPCMEM_BYTES);
+        assert_eq!(crate::qwen35_dsp::HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, 3084 * mib);
+        assert_eq!(v68_win, 1536 * mib);
+
+        let lm_head_bytes = 150 * mib;
+        let ram_profiles: [(u64, u64); 4] = [
+            (6 * gib, 3 * gib),
+            (8 * gib, 4 * gib),
+            (12 * gib, 7 * gib),
+            (16 * gib, 10 * gib),
+        ];
+        for (tier_name, rec_bytes, static_with_lm) in tiers {
+            let names: Vec<ExpertNames> = (0..27)
+                .map(|_| ExpertNames {
+                    is_aegon_q2g32: false,
+                    is_aegon_q2g64: false,
+                    is_aegon_3d: false,
+                    is_fitq: true,
+                    fitq_shared_gu_in: true,
+                    fitq_payload_bytes: Some(vec![rec_bytes; 160]),
+                    aegon_homo_dtype: None,
+                    aegon_mixed_dtypes: None,
+                    exp_fmt: Q4_EXP_MODE_FITQ,
+                    down_fmt: Q4_EXP_MODE_FITQ,
+                    hs: 2048,
+                    inter: 512,
+                    exps_had_log2: 0,
+                    gate: String::new(),
+                    up: String::new(),
+                    down: String::new(),
+                    gate_is_q4k: false,
+                    up_is_q4k: false,
+                    down_is_q4k: false,
+                    gate_bytes: 0,
+                    up_bytes: 0,
+                    down_bytes: 0,
+                })
+                .collect();
+            let (_, stride, min_cache, _) =
+                crate::qwen35_dsp::qwen35_moe_min_cache_bytes(&cfg, moe, rec_bytes);
+            assert_eq!(stride, HexagonExpertCache::slot_stride_for(rec_bytes) as u64);
+            let va_reserve = 64 * mib;
+            for &(mem_total, mem_avail) in &ram_profiles {
+                let env = Qwen35BudgetEnv {
+                    mem_avail: Some(mem_avail),
+                    mem_total: Some(mem_total),
+                    margin_bytes: mem_guard::DEFAULT_MEM_MARGIN_BYTES,
+                    explicit_cache_bytes: None,
+                    pinned_ceiling_env_mb: None,
+                    large_pct_override: None,
+                    speculative_wanted: true,
+                    va_reserve_override_mb: None,
+                    clamp_explicit_to_ceiling: true,
+                };
+                let p75 = plan_qwen35_moe_cache_with_window(
+                    &cfg,
+                    moe,
+                    &names,
+                    rec_bytes,
+                    static_with_lm,
+                    static_with_lm,
+                    env,
+                    v75_moe_win,
+                );
+                assert!(
+                    static_with_lm + p75.planned_cache_bytes + p75.va_reserve_bytes as u64
+                        <= v75_moe_win,
+                    "{tier_name} v75 {}GB overflow",
+                    mem_total / gib
+                );
+                assert!(matches!(p75.geometry, Qwen35MoeCacheGeometry::SinglePool { .. }));
+                let slots_75 = match p75.geometry {
+                    Qwen35MoeCacheGeometry::SinglePool { target_slots, .. } => target_slots,
+                    _ => unreachable!(),
+                };
+                assert!(slots_75 >= 32, "{tier_name} v75 {}GB slots={slots_75}", mem_total / gib);
+
+                let use_dsp_lm_68 = crate::qwen35_dsp::qwen35_moe_should_use_dsp_lm_head(
+                    static_with_lm - lm_head_bytes,
+                    lm_head_bytes,
+                    min_cache,
+                    va_reserve,
+                    v68_win,
+                );
+                let static_68 = if use_dsp_lm_68 {
+                    static_with_lm
+                } else {
+                    static_with_lm - lm_head_bytes
+                };
+                let p68 = plan_qwen35_moe_cache_with_window(
+                    &cfg,
+                    moe,
+                    &names,
+                    rec_bytes,
+                    static_68,
+                    static_68,
+                    env,
+                    v68_win,
+                );
+                assert!(
+                    static_68 + p68.planned_cache_bytes + p68.va_reserve_bytes as u64 <= v68_win,
+                    "{tier_name} v68 {}GB overflow",
+                    mem_total / gib
+                );
+                let slots_68 = match p68.geometry {
+                    Qwen35MoeCacheGeometry::SinglePool { target_slots, .. } => target_slots,
+                    _ => unreachable!(),
+                };
+                assert!(slots_68 >= 32, "{tier_name} v68 {}GB slots={slots_68}", mem_total / gib);
+                assert!(slots_68 <= slots_75);
+            }
+        }
+    }
+
     #[test]
     fn minicpm5_two_pool_page_cache_t2_byte_exact_and_mincore_fallback() {
         let _backend = aegon_core::moe_ram_tier::ScopedRamTierBackendOverride::new(
