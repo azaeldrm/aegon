@@ -684,3 +684,199 @@ pub(super) fn predict_batch_lookahead_with_probs(
         out_candidates.push((eid, votes[eid as usize].1));
     }
 }
+
+pub(super) fn predict_batch_lookahead_with_probs_pool(
+    pool: &CpuPool,
+    mixed_in_b: &[f32],
+    batch: usize,
+    hs: usize,
+    router: &RouterI8,
+    num_experts: usize,
+    top_k: usize,
+    max_candidates: usize,
+    out_candidates: &mut Vec<(u32, f32)>,
+    scratch: &mut Vec<i16>,
+) {
+    if batch < 8 || pool.num_threads() <= 1 || hs == 0 || num_experts == 0 || top_k == 0 || max_candidates == 0 {
+        predict_batch_lookahead_with_probs(
+            mixed_in_b,
+            batch,
+            hs,
+            router,
+            num_experts,
+            top_k,
+            max_candidates,
+            out_candidates,
+            scratch,
+        );
+        return;
+    }
+
+    out_candidates.clear();
+    let k = top_k.min(16).min(num_experts);
+    let n_thr = pool.num_threads();
+    let mut per_thread_votes: Vec<Vec<(u32, f32)>> =
+        (0..n_thr).map(|_| vec![(0u32, 0.0f32); num_experts]).collect();
+    let votes_ptrs: Vec<*mut (u32, f32)> =
+        per_thread_votes.iter_mut().map(|v| v.as_mut_ptr()).collect();
+
+    struct LookaheadCtx<'a> {
+        mixed_in_b: &'a [f32],
+        batch: usize,
+        hs: usize,
+        router: &'a RouterI8,
+        num_experts: usize,
+        k: usize,
+        votes_ptrs: &'a [*mut (u32, f32)],
+    }
+
+    fn worker(tid: usize, nt: usize, ctx_ptr: usize) {
+        // SAFETY: `ctx_ptr` points to `LookaheadCtx` on the caller stack for `dispatch`.
+        let ctx = unsafe { &*(ctx_ptr as *const LookaheadCtx<'_>) };
+        let chunk = ctx.batch.div_ceil(nt);
+        let t0 = tid * chunk;
+        let t1 = (t0 + chunk).min(ctx.batch);
+        if t0 >= t1 {
+            return;
+        }
+        // SAFETY: each `tid` exclusively owns `votes_ptrs[tid]` of length `ctx.num_experts`.
+        let votes = unsafe { std::slice::from_raw_parts_mut(ctx.votes_ptrs[tid], ctx.num_experts) };
+        let mut tok_top = [0u32; 16];
+        let mut tok_probs = [0.0f32; 16];
+        let mut local_scratch = Vec::with_capacity(ctx.hs);
+        for t in t0..t1 {
+            let n = ctx.router.predict_with_probs(
+                &ctx.mixed_in_b[t * ctx.hs..(t + 1) * ctx.hs],
+                &mut tok_top[..ctx.k],
+                &mut tok_probs[..ctx.k],
+                &mut local_scratch,
+            );
+            for i in 0..n {
+                let entry = &mut votes[tok_top[i] as usize];
+                entry.0 += 1;
+                if tok_probs[i] > entry.1 {
+                    entry.1 = tok_probs[i];
+                }
+            }
+        }
+    }
+
+    let ctx = LookaheadCtx {
+        mixed_in_b,
+        batch,
+        hs,
+        router,
+        num_experts,
+        k,
+        votes_ptrs: &votes_ptrs,
+    };
+    pool.dispatch(&ctx, worker);
+
+    let (first, rest) = per_thread_votes.split_at_mut(1);
+    let merged = &mut first[0];
+    for other in rest {
+        for (dst, src) in merged.iter_mut().zip(other.iter()) {
+            if src.0 > 0 {
+                dst.0 += src.0;
+                if src.1 > dst.1 {
+                    dst.1 = src.1;
+                }
+            }
+        }
+    }
+
+    let mut seen: Vec<u32> = Vec::with_capacity((batch * k).min(num_experts));
+    for (eid, &(cnt, _)) in merged.iter().enumerate() {
+        if cnt > 0 {
+            seen.push(eid as u32);
+        }
+    }
+    seen.sort_unstable_by(|&a, &b| {
+        let va = merged[a as usize];
+        let vb = merged[b as usize];
+        vb.0.cmp(&va.0)
+            .then_with(|| vb.1.total_cmp(&va.1))
+            .then_with(|| a.cmp(&b))
+    });
+    let take = seen.len().min(max_candidates);
+    for &eid in &seen[..take] {
+        out_candidates.push((eid, merged[eid as usize].1));
+    }
+}
+
+#[cfg(test)]
+mod lookahead_pool_tests {
+    use super::*;
+
+    fn make_router(num_experts: usize, hs: usize, seed: u64) -> RouterI8 {
+        let mut w = vec![0.0f32; num_experts * hs];
+        let mut x = seed;
+        for v in &mut w {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *v = ((x % 2001) as f32 - 1000.0) * 0.001;
+        }
+        RouterI8::new(&w, num_experts)
+    }
+
+    fn make_mixed(batch: usize, hs: usize, seed: u64) -> Vec<f32> {
+        let mut v = vec![0.0f32; batch * hs];
+        let mut x = seed;
+        for val in &mut v {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *val = ((x % 4001) as f32 - 2000.0) * 0.001;
+        }
+        v
+    }
+
+    #[test]
+    fn predict_batch_lookahead_pool_matches_serial_exact() {
+        let pool = CpuPool::new(4);
+        let num_experts = 64usize;
+        let hs = 128usize;
+        let top_k = 8usize;
+        let router = make_router(num_experts, hs, 0x9e37_79b9_7f4a_7c15);
+
+        for &batch in &[1usize, 7, 32, 128] {
+            let mixed = make_mixed(batch, hs, 0xbf58_476d_1ce4_e5b9 ^ batch as u64);
+            let max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
+            let mut out_serial = Vec::new();
+            let mut out_pool = Vec::new();
+            let mut scratch_s = Vec::new();
+            let mut scratch_p = Vec::new();
+
+            predict_batch_lookahead_with_probs(
+                &mixed,
+                batch,
+                hs,
+                &router,
+                num_experts,
+                top_k,
+                max_cand,
+                &mut out_serial,
+                &mut scratch_s,
+            );
+            predict_batch_lookahead_with_probs_pool(
+                &pool,
+                &mixed,
+                batch,
+                hs,
+                &router,
+                num_experts,
+                top_k,
+                max_cand,
+                &mut out_pool,
+                &mut scratch_p,
+            );
+
+            assert_eq!(out_pool.len(), out_serial.len(), "batch={batch}");
+            for (i, (&(ep, pp), &(es, ps))) in out_pool.iter().zip(out_serial.iter()).enumerate() {
+                assert_eq!(ep, es, "batch={batch} idx={i} eid mismatch");
+                assert_eq!(pp.to_bits(), ps.to_bits(), "batch={batch} idx={i} prob mismatch");
+            }
+        }
+    }
+}

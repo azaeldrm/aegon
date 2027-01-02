@@ -310,7 +310,9 @@ impl HexagonCacheEngine {
         let Some(ref t2) = self.ram_tier else {
             return;
         };
-        let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
+        if misses.is_empty() {
+            return;
+        }
         let len_for_new = |key: ExpertKey| -> usize {
             if let Some(Some(fb)) = self.layer_fitq_payload_bytes.get(key.layer as usize)
                 && let Some(&len) = fb.get(key.expert as usize)
@@ -325,21 +327,43 @@ impl HexagonCacheEngine {
             default_payload_bytes
         };
 
-        for &(ci, slot, eid) in misses {
-            let new_key = ExpertKey::new(layer, eid);
-            if !t2.contains(new_key) {
-                continue;
+        let mut ev_sorted: Vec<EvictedSlot> = Vec::new();
+        if evictions.len() > 8 {
+            ev_sorted.extend_from_slice(evictions);
+            ev_sorted.sort_unstable_by_key(|ev| ev.slot);
+        }
+        let find_ev = |slot: usize| -> Option<EvictedSlot> {
+            if !ev_sorted.is_empty() {
+                ev_sorted
+                    .binary_search_by_key(&slot, |ev| ev.slot)
+                    .ok()
+                    .map(|idx| ev_sorted[idx])
+            } else {
+                evictions.iter().copied().find(|ev| ev.slot == slot)
             }
+        };
+
+        let m_len = misses.len();
+        if m_len == 1 {
+            let (ci, slot, eid) = misses[0];
+            let new_key = ExpertKey::new(layer, eid);
             let new_len = len_for_new(new_key);
             let slot_stride = storage[slot].stride;
-            debug_assert!(new_len <= slot_stride, "T2 promote new_len {new_len} > slot stride {slot_stride}");
+            debug_assert!(
+                new_len <= slot_stride,
+                "T2 promote new_len {new_len} > slot stride {slot_stride}"
+            );
             if new_len > slot_stride {
-                continue;
+                return;
             }
+            // SAFETY: caller guarantees `storage[slot].ptr` is exclusively owned for `slot_stride` bytes.
             let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, slot_stride) };
             let hit = if let Some(ev) = find_ev(slot) {
                 let old_len = self.payload_len_for_key(ev.key);
-                debug_assert!(old_len <= slot_stride, "T2 demote old_len {old_len} > slot stride {slot_stride}");
+                debug_assert!(
+                    old_len <= slot_stride,
+                    "T2 demote old_len {old_len} > slot stride {slot_stride}"
+                );
                 if old_len > slot_stride {
                     try_promote_from_ram_tier(
                         Some(t2.as_ref()),
@@ -374,56 +398,75 @@ impl HexagonCacheEngine {
                 }
                 filled[ci] = true;
             }
+            return;
         }
+        let mut ci_map: Vec<usize> = Vec::with_capacity(m_len);
+        let mut old_items: Vec<Option<(ExpertKey, u8, usize)>> = Vec::with_capacity(m_len);
+        let mut new_keys: Vec<ExpertKey> = Vec::with_capacity(m_len);
+        let mut new_lens: Vec<usize> = Vec::with_capacity(m_len);
+        let mut t1_ptrs: Vec<*mut u8> = Vec::with_capacity(m_len);
+        let mut t1_strides: Vec<usize> = Vec::with_capacity(m_len);
 
         for &(ci, slot, eid) in misses {
-            if filled[ci] {
-                continue;
-            }
             let new_key = ExpertKey::new(layer, eid);
             let new_len = len_for_new(new_key);
             let slot_stride = storage[slot].stride;
-            debug_assert!(new_len <= slot_stride, "T2 promote new_len {new_len} > slot stride {slot_stride}");
+            debug_assert!(
+                new_len <= slot_stride,
+                "T2 promote new_len {new_len} > slot stride {slot_stride}"
+            );
             if new_len > slot_stride {
                 continue;
             }
-            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, slot_stride) };
-            let hit = if let Some(ev) = find_ev(slot) {
+            let old_item = find_ev(slot).and_then(|ev| {
                 let old_len = self.payload_len_for_key(ev.key);
-                debug_assert!(old_len <= slot_stride, "T2 demote old_len {old_len} > slot stride {slot_stride}");
-                if old_len > slot_stride {
-                    try_promote_from_ram_tier(
-                        Some(t2.as_ref()),
-                        new_key,
-                        &mut slot_buf[..new_len],
-                        false,
-                    )
+                debug_assert!(
+                    old_len <= slot_stride,
+                    "T2 demote old_len {old_len} > slot stride {slot_stride}"
+                );
+                if old_len <= slot_stride {
+                    Some((ev.key, ev.freq, old_len))
                 } else {
-                    swap_or_demote_ram_tier(
-                        Some(t2.as_ref()),
-                        ev.key,
-                        ev.freq,
-                        old_len,
-                        new_key,
-                        new_len,
-                        slot_buf,
-                        false,
-                    )
+                    None
                 }
-            } else {
-                try_promote_from_ram_tier(
-                    Some(t2.as_ref()),
-                    new_key,
-                    &mut slot_buf[..new_len],
-                    false,
-                )
-            };
-            if hit {
-                self.zero_hvx_tail(storage, slot, new_len);
-                if self.prefetch_pool.clean_dcache() {
-                    cache_write_back(storage[slot].ptr, (new_len + 128).min(slot_stride));
+            });
+            ci_map.push(ci);
+            old_items.push(old_item);
+            new_keys.push(new_key);
+            new_lens.push(new_len);
+            t1_ptrs.push(storage[slot].ptr);
+            t1_strides.push(slot_stride);
+        }
+
+        if ci_map.is_empty() {
+            return;
+        }
+        let mut hits = vec![false; ci_map.len()];
+        let clean_dcache = self.prefetch_pool.clean_dcache();
+        aegon_core::moe_prefetch::resolve_ram_tier_batch(
+            Some(t2.as_ref()),
+            &old_items,
+            &new_keys,
+            &new_lens,
+            &t1_ptrs,
+            &t1_strides,
+            &mut hits,
+            |t1_ptr, new_len, slot_stride| {
+                let tail_end = (new_len + 128).min(slot_stride);
+                if new_len < tail_end {
+                    // SAFETY: `t1_ptr` is exclusively owned for this slot and `tail_end <= slot_stride`.
+                    unsafe {
+                        std::ptr::write_bytes(t1_ptr.add(new_len), 0, tail_end - new_len);
+                    }
                 }
-                filled[ci] = true;
+                if clean_dcache {
+                    cache_write_back(t1_ptr, tail_end);
+                }
+            },
+        );
+        for (idx, &is_hit) in hits.iter().enumerate() {
+            if is_hit {
+                filled[ci_map[idx]] = true;
             }
         }
     }

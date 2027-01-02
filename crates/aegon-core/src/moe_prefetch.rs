@@ -1589,6 +1589,35 @@ pub fn swap_or_demote_ram_tier(
     hit
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn resolve_ram_tier_batch<F>(
+    ram_tier: Option<&MoeRamTier>,
+    old_items: &[Option<(ExpertKey, u8, usize)>],
+    new_keys: &[ExpertKey],
+    new_lens: &[usize],
+    t1_ptrs: &[*mut u8],
+    t1_strides: &[usize],
+    hits_out: &mut [bool],
+    on_hit: F,
+) -> usize
+where
+    F: Fn(*mut u8, usize, usize) + Sync,
+{
+    let Some(t2) = ram_tier else {
+        hits_out.fill(false);
+        return 0;
+    };
+    let prof = moe_prof::on().then(Instant::now);
+    let hits = t2.resolve_batch(old_items, new_keys, new_lens, t1_ptrs, t1_strides, hits_out, on_hit);
+    if hits > 0
+        && let Some(t) = prof
+    {
+        moe_prof::DEMAND_RAM.add(t);
+    }
+    hits
+}
+
 pub struct DirectReadReq {
     pub file: DirectExpertFile,
     pub offset: u64,
