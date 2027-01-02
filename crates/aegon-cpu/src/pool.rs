@@ -10,6 +10,7 @@ struct Job {
 
 struct Shared {
     n_threads: usize,
+    dispatch_lock: Mutex<()>,
     job: Mutex<Job>,
     cv: Condvar,
     done: AtomicUsize,
@@ -29,6 +30,7 @@ impl CpuPool {
         let n = num_threads.max(1);
         let shared = Arc::new(Shared {
             n_threads: n,
+            dispatch_lock: Mutex::new(()),
             job: Mutex::new(Job {
                 func: noop_job,
                 ctx_ptr: 0,
@@ -81,6 +83,7 @@ impl CpuPool {
             func(0, 1, ptr);
             return;
         }
+        let _dispatch_guard = self.shared.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.done.store(0, Ordering::Release);
         {
             let mut g = self.shared.job.lock().unwrap();
@@ -207,6 +210,35 @@ mod tests {
             pool.dispatch(&(), job);
         }
         assert_eq!(HITS.load(Ordering::Relaxed), 2000 | 2000 << 16 | 2000 << 32);
+    }
+
+    #[test]
+    fn pool_serializes_concurrent_dispatch_callers() {
+        struct Ctx {
+            tag: usize,
+            sum: AtomicUsize,
+        }
+        fn job(tid: usize, _n: usize, ctx_ptr: usize) {
+            // SAFETY: `ctx_ptr` points to a live `Ctx` on the dispatching thread's stack.
+            let ctx = unsafe { &*(ctx_ptr as *const Ctx) };
+            ctx.sum.fetch_add(ctx.tag + tid, Ordering::Relaxed);
+        }
+        let pool = Arc::new(CpuPool::new(4));
+        let mut handles = Vec::new();
+        for c in 0..4usize {
+            let p = Arc::clone(&pool);
+            handles.push(std::thread::spawn(move || {
+                let tag = (c + 1) * 100;
+                for _ in 0..500 {
+                    let ctx = Ctx { tag, sum: AtomicUsize::new(0) };
+                    p.dispatch(&ctx, job);
+                    assert_eq!(ctx.sum.load(Ordering::Relaxed), 4 * tag + 6);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     #[test]
