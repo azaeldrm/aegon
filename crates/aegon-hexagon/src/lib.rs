@@ -392,6 +392,36 @@ pub fn should_try_dsp_lm_head(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn should_map_optional_dsp_lm_head(
+    mandatory_bytes: u64,
+    lm_head_bytes: u64,
+    va_reserve_bytes: u64,
+    state_kv_bytes: u64,
+    legacy_2k_fp_state_kv_bytes: u64,
+    window_bytes: u64,
+    mem_available_bytes: Option<u64>,
+    margin_bytes: u64,
+) -> bool {
+    if !should_try_dsp_lm_head_with_window(
+        mandatory_bytes,
+        lm_head_bytes,
+        va_reserve_bytes,
+        state_kv_bytes,
+        legacy_2k_fp_state_kv_bytes,
+        window_bytes,
+    ) {
+        return false;
+    }
+    match mem_available_bytes {
+        None => true,
+        Some(avail) => {
+            mandatory_bytes.saturating_add(lm_head_bytes) <= avail.saturating_sub(margin_bytes)
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn max_ctx_ceiling(weights: &WeightSource, fmt: KvFormat) -> usize {
     let fmt_cap = hex_kv_max_ctx_cap(fmt);
     let model_cap = model_max_position(weights).unwrap_or(HEXAGON_MAX_CTX_Q8);

@@ -133,6 +133,54 @@ static inline HVX_Vector Q6_Vw_vasl_VwR(HVX_Vector a, int32_t r) {
     return out;
 }
 
+static inline HVX_Vector Q6_Vw_vasl_VwVw(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        uint32_t wa, wb;
+        memcpy(&wa, a.b + w * 4, 4);
+        memcpy(&wb, b.b + w * 4, 4);
+        uint32_t s = wb & 31u;
+        uint32_t res = wa << s;
+        memcpy(out.b + w * 4, &res, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vabs_Vw(HVX_Vector a) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t wa;
+        memcpy(&wa, a.b + w * 4, 4);
+        uint32_t u = (uint32_t)wa;
+        uint32_t res = (wa < 0) ? (uint32_t)(0u - u) : u;
+        memcpy(out.b + w * 4, &res, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vuw_vcl0_Vuw(HVX_Vector a) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        uint32_t wa;
+        memcpy(&wa, a.b + w * 4, 4);
+        uint32_t cnt = (wa == 0u) ? 32u : (uint32_t)__builtin_clz(wa);
+        memcpy(out.b + w * 4, &cnt, 4);
+    }
+    return out;
+}
+
+static inline HVX_VectorPred Q6_Q_vcmp_eq_VwVw(HVX_Vector a, HVX_Vector b) {
+    HVX_VectorPred q;
+    for (int w = 0; w < 32; w++) {
+        uint32_t wa, wb;
+        memcpy(&wa, a.b + w * 4, 4);
+        memcpy(&wb, b.b + w * 4, 4);
+        uint8_t m = (wa == wb) ? 0xffu : 0x00u;
+        memset(q.b + w * 4, m, 4);
+    }
+    return q;
+}
+
 static inline HVX_Vector Q6_Vw_vasr_VwR(HVX_Vector a, int32_t r) {
     HVX_Vector out;
     uint32_t s = (uint32_t)(r & 31);

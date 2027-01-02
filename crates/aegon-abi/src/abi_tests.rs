@@ -727,8 +727,12 @@ fn abi_verify_model_and_get_model_info() {
     let _ = std::fs::remove_file(&corrupt_path);
 }
 
+static LOG_TEST_MU: Mutex<()> = Mutex::new(());
+
 #[test]
 fn abi_log_set_receives_diagnostics_and_clears_cleanly() {
+    let _log_lock = LOG_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+    let logs = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
     struct LogResetGuard;
     impl Drop for LogResetGuard {
         fn drop(&mut self) {
@@ -737,8 +741,6 @@ fn abi_log_set_receives_diagnostics_and_clears_cleanly() {
         }
     }
     let _guard = LogResetGuard;
-
-    let logs = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
     unsafe extern "C" fn capture_log(level: i32, line: *const c_char, user: *mut c_void) {
         // SAFETY: `user` points to `Mutex<Vec<(i32, String)>>` alive until `aegon_log_set(None, null)`.
         let dst = unsafe { &*(user as *const Mutex<Vec<(i32, String)>>) };
@@ -2548,6 +2550,7 @@ fn empty_prompt_resume_transient_busy_error_preserves_last_token_emitted() {
 
 #[test]
 fn skip_routes_planner_and_spy_execution_semantics() {
+    let _log_lock = LOG_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
     let bit_auto = 1 << (AegonRoute::Auto as i32);
     let bit_npu = 1 << (AegonRoute::Npu as i32);
     let bit_gpu = 1 << (AegonRoute::Gpu as i32);
@@ -2922,4 +2925,56 @@ fn skip_routes_gpu_forces_cpu_vision_device_under_auto_only() {
         resolve_vision_device(AegonRoute::Auto, bit_gpu, VisionDevice::Cpu),
         VisionDevice::Cpu
     ));
+}
+
+#[test]
+fn execute_load_plan_auto_logs_skip_and_fallback_warnings() {
+    let _log_lock = LOG_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+    let logs = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
+    struct LogResetGuard;
+    impl Drop for LogResetGuard {
+        fn drop(&mut self) {
+            // SAFETY: clears process-wide log callback to NULL.
+            unsafe { aegon_log_set(None, std::ptr::null_mut()) };
+        }
+    }
+    let _guard = LogResetGuard;
+    unsafe extern "C" fn capture_log(level: i32, line: *const c_char, user: *mut c_void) {
+        // SAFETY: `user` points to `Mutex<Vec<(i32, String)>>` alive until `_guard` drops.
+        let dst = unsafe { &*(user as *const Mutex<Vec<(i32, String)>>) };
+        // SAFETY: `line` is a valid NUL-terminated string for this call.
+        let s = unsafe { CStr::from_ptr(line) }.to_string_lossy().into_owned();
+        dst.lock().unwrap().push((level, s));
+    }
+    // SAFETY: `logs` outlives the callback because `_guard` resets it before return.
+    unsafe { aegon_log_set(Some(capture_log), Arc::as_ptr(&logs) as *mut c_void) };
+
+    let res = execute_load_plan(
+        AegonRoute::Auto,
+        0,
+        false,
+        || Err("v68 window too small".to_string()),
+        || Err("pinned memory exceeded".to_string()),
+        || Ok("cpu-model"),
+    );
+    assert_eq!(res, Ok(("cpu-model", AegonRoute::Cpu, None)));
+
+    let got = logs.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            (
+                AegonLogLevel::Warn as i32,
+                "auto route: skipping npu: v68 window too small".to_string()
+            ),
+            (
+                AegonLogLevel::Warn as i32,
+                "auto route: skipping gpu: pinned memory exceeded".to_string()
+            ),
+            (
+                AegonLogLevel::Warn as i32,
+                "auto route: fell back to cpu".to_string()
+            ),
+        ]
+    );
 }

@@ -19,7 +19,7 @@ use crate::{
 
 use super::budget::{
     DORY2_LAYERS_PER_SLAB, check_dory2_hexagon_memory_fit, dory2_max_hexagon_ctx,
-    planned_dory2_hexagon_bytes_with_format, validate_dory2_hexagon_weights,
+    validate_dory2_hexagon_weights,
 };
 use super::desc::{
     DORY2_LAYER_ATTN, DORY2_LAYER_GDP, DORY2_LAYER_MLP, DORY2_VL_FLAG_HAS_COND, DSP_METHOD_DORY2,
@@ -311,6 +311,8 @@ fn merge_dory2_qkv_had(
 
 impl Dory2HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let initial_mem_avail = aegon_core::mem_guard::read_mem_available_bytes();
+        let initial_mem_margin = aegon_core::mem_guard::mem_margin_bytes();
         let kv_format = hex_kv_format_from_env()?;
         let cfg = weights.load_dory2_config()?;
         validate_dory2_hexagon_weights(&cfg, &weights)?;
@@ -321,30 +323,57 @@ impl Dory2HexagonModel {
                 "dory2 hexagon: requested max_ctx={max_ctx} exceeds limit {max_fit} for default loops={default_loops}, PerLoop, kv_format={kv_format:?}"
             ));
         }
-        let planned = planned_dory2_hexagon_bytes_with_format(
-            &weights,
+        let wb = super::budget::dory2_weight_budget_from_weights(&weights, &cfg)?;
+        let st = Dory2HexStateLayout::from_config(
+            &cfg,
             max_ctx,
             default_loops,
             Dory2KvMode::PerLoop,
             kv_format,
+        );
+        let mandatory = super::budget::dory2_mandatory_mapped_bytes(&wb, st.total_bytes);
+        let va_reserve = super::budget::dory2_va_reserve_bytes(&cfg);
+        let pre_try_dsp_lm = super::budget::dory2_should_try_dsp_lm_head(
+            mandatory,
+            wb.lm_head_size as u64,
+            va_reserve,
+            crate::HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
+            initial_mem_avail,
+            initial_mem_margin,
+        );
+        let planned =
+            mandatory.saturating_add(if pre_try_dsp_lm { wb.lm_head_size as u64 } else { 0 });
+        aegon_core::mem_guard::check_pinned_memory_decision(
+            planned,
+            initial_mem_avail,
+            initial_mem_margin,
+            Some("try --backend cpu"),
         )?;
-        aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let backend: Arc<dyn Dory2DspBackend> = Arc::new(FastRpcDory2Backend::open(dsp_dir)?);
         let window_bytes = crate::hexagon_window_bytes_for_arch(false, backend.dsp_arch());
-        let va_reserve = super::budget::dory2_va_reserve_bytes(&cfg);
-        let required = planned.saturating_add(va_reserve);
+        let try_dsp_lm = super::budget::dory2_should_try_dsp_lm_head(
+            mandatory,
+            wb.lm_head_size as u64,
+            va_reserve,
+            window_bytes,
+            initial_mem_avail,
+            initial_mem_margin,
+        );
+        let planned_for_window =
+            mandatory.saturating_add(if try_dsp_lm { wb.lm_head_size as u64 } else { 0 });
+        let required = planned_for_window.saturating_add(va_reserve);
         if required > window_bytes {
             let gib = 1024.0 * 1024.0 * 1024.0;
             return Err(format!(
                 "dory2 hexagon: model requires {:.2} GiB of mapped rpcmem ({:.2} GiB weights+state + {:.2} GiB VA reserve), \
                  exceeding the ~{:.2} GiB 32-bit CDSP address window; use the Vulkan or CPU backend for this model",
                 required as f64 / gib,
-                planned as f64 / gib,
+                planned_for_window as f64 / gib,
                 va_reserve as f64 / gib,
                 window_bytes as f64 / gib,
             ));
         }
-        Self::load_with_backend(weights, max_ctx, kv_format, backend)
+        Self::load_with_backend_opts(weights, max_ctx, kv_format, backend, try_dsp_lm)
     }
 
     pub fn load_with_backend(
@@ -352,6 +381,16 @@ impl Dory2HexagonModel {
         max_ctx: usize,
         kv_format: KvFormat,
         backend: Arc<dyn Dory2DspBackend>,
+    ) -> Result<Self, String> {
+        Self::load_with_backend_opts(weights, max_ctx, kv_format, backend, true)
+    }
+
+    fn load_with_backend_opts(
+        weights: WeightSource,
+        max_ctx: usize,
+        kv_format: KvFormat,
+        backend: Arc<dyn Dory2DspBackend>,
+        try_dsp_lm: bool,
     ) -> Result<Self, String> {
         let cfg = weights.load_dory2_config()?;
         validate_dory2_hexagon_weights(&cfg, &weights)?;
@@ -859,38 +898,42 @@ impl Dory2HexagonModel {
         let lm_alloc = align_up(lm_raw as u64, 4096) as usize;
         let lm_striped = stripe_on && should_stripe_mat(MAT_DTYPE_Q4_G32, vocab, hs);
         let lm_sc_off = q4_g32_scales_offset(vocab, hs) as u32;
-        let lm_head = match backend.alloc_mapped(lm_alloc) {
-            Ok((lm_ptr, lm_va)) => {
-                // SAFETY: `lm_ptr` points to a uniquely owned writable mapping of `lm_alloc` bytes.
-                let lm_buf = unsafe { std::slice::from_raw_parts_mut(lm_ptr, lm_raw) };
-                if lm_alloc > lm_raw {
-                    // SAFETY: `lm_ptr` owns `lm_alloc` bytes and `lm_raw < lm_alloc`.
-                    unsafe { std::ptr::write_bytes(lm_ptr.add(lm_raw), 0, lm_alloc - lm_raw) };
-                }
-                let res = (|| -> Result<(), String> {
-                    weights.write_matrix_as_q4_soa("output.weight", lm_buf)?;
-                    if lm_striped {
-                        q4_stripe_rearrange_in_place(lm_buf, vocab, hs);
+        let lm_head = if try_dsp_lm {
+            match backend.alloc_mapped(lm_alloc) {
+                Ok((lm_ptr, lm_va)) => {
+                    // SAFETY: `lm_ptr` points to a uniquely owned writable mapping of `lm_alloc` bytes.
+                    let lm_buf = unsafe { std::slice::from_raw_parts_mut(lm_ptr, lm_raw) };
+                    if lm_alloc > lm_raw {
+                        // SAFETY: `lm_ptr` owns `lm_alloc` bytes and `lm_raw < lm_alloc`.
+                        unsafe { std::ptr::write_bytes(lm_ptr.add(lm_raw), 0, lm_alloc - lm_raw) };
                     }
-                    backend.sync_to_device(lm_ptr, lm_alloc)
-                })();
-                match res {
-                    Ok(()) => Some(MappedBuf {
-                        ptr: lm_ptr,
-                        size: lm_alloc,
-                        dsp_va: lm_va,
-                    }),
-                    Err(e) => {
-                        backend.free_mapped(lm_ptr, lm_va, lm_alloc);
-                        backend.free_mapped(seam.ptr, seam.dsp_va, seam.size);
-                        for s in slabs {
-                            backend.free_mapped(s.ptr, s.dsp_va, s.size);
+                    let res = (|| -> Result<(), String> {
+                        weights.write_matrix_as_q4_soa("output.weight", lm_buf)?;
+                        if lm_striped {
+                            q4_stripe_rearrange_in_place(lm_buf, vocab, hs);
                         }
-                        return Err(e);
+                        backend.sync_to_device(lm_ptr, lm_alloc)
+                    })();
+                    match res {
+                        Ok(()) => Some(MappedBuf {
+                            ptr: lm_ptr,
+                            size: lm_alloc,
+                            dsp_va: lm_va,
+                        }),
+                        Err(e) => {
+                            backend.free_mapped(lm_ptr, lm_va, lm_alloc);
+                            backend.free_mapped(seam.ptr, seam.dsp_va, seam.size);
+                            for s in slabs {
+                                backend.free_mapped(s.ptr, s.dsp_va, s.size);
+                            }
+                            return Err(e);
+                        }
                     }
                 }
+                Err(_) => None,
             }
-            Err(_) => None,
+        } else {
+            None
         };
 
         let lm_bytes = lm_head.as_ref().map_or(0u64, |b| b.size as u64);

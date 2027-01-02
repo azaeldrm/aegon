@@ -6,15 +6,37 @@ use std::time::Instant;
 use aegon_core::chat::ChatTemplate;
 
 use aegon::{
-    AegonGenerateParams, AegonImage, AegonOptions, AegonResult, AegonRoute, AegonSessionOpts,
-    AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus, AegonVisionStats,
-    aegon_generate_params_init, aegon_last_error, aegon_load, aegon_options_init,
-    aegon_session_create, aegon_session_destroy, aegon_session_generate,
-    aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
-    aegon_session_max_context, aegon_session_opts_init, aegon_session_set_draft_model,
-    aegon_session_set_loops, aegon_unload, parse_ppm, read_proc_self_memory_kib,
-    session_prewarm_wait_pending, session_wait_prewarm,
+    AegonGenerateParams, AegonImage, AegonLogLevel, AegonModelInfo, AegonOptions, AegonResult,
+    AegonRoute, AegonSessionOpts, AegonSpecStats, AegonSpeculativeMode, AegonStats, AegonStatus,
+    AegonVisionStats, aegon_generate_params_init, aegon_get_model_info, aegon_last_error,
+    aegon_load, aegon_log_set, aegon_options_init, aegon_session_create, aegon_session_destroy,
+    aegon_session_generate, aegon_session_get_spec_stats, aegon_session_get_stats,
+    aegon_session_get_vision_stats, aegon_session_max_context, aegon_session_opts_init,
+    aegon_session_set_draft_model, aegon_session_set_loops, aegon_unload, parse_ppm,
+    read_proc_self_memory_kib, session_prewarm_wait_pending, session_wait_prewarm,
 };
+
+unsafe extern "C" fn log_cb(level: i32, line: *const c_char, _ud: *mut c_void) {
+    if line.is_null() {
+        return;
+    }
+    // SAFETY: `line` is a valid NUL-terminated string for the duration of the callback.
+    let msg = unsafe { CStr::from_ptr(line) }.to_string_lossy();
+    if level == AegonLogLevel::Warn as i32 {
+        eprintln!("aegon: warning: {msg}");
+    } else if level >= 2 {
+        eprintln!("aegon: error: {msg}");
+    }
+}
+
+fn route_display_name(route: AegonRoute) -> &'static str {
+    match route {
+        AegonRoute::Auto => "auto",
+        AegonRoute::Npu => "npu",
+        AegonRoute::Gpu => "gpu",
+        AegonRoute::Cpu => "cpu",
+    }
+}
 
 unsafe extern "C" fn print_cb(
     _tok: i32,
@@ -233,6 +255,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eng_opts.max_context_len = max_ctx;
     eng_opts.speculative_mode = AegonSpeculativeMode::Default as u32;
 
+    // SAFETY: `log_cb` does not dereference `_ud` and stays valid for the process lifetime.
+    unsafe { aegon_log_set(Some(log_cb), std::ptr::null_mut()) };
+
     let t_load = Instant::now();
     let mut engine = std::ptr::null_mut();
     let st = unsafe { aegon_load(&eng_opts, &mut engine) };
@@ -240,6 +265,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("aegon_load failed: {}", last_err()).into());
     }
     eprintln!("Loaded {model_path} in {:.1} ms", t_load.elapsed().as_secs_f64() * 1e3);
+
+    let mut info = AegonModelInfo {
+        struct_size: std::mem::size_of::<AegonModelInfo>(),
+        id: std::ptr::null(),
+        name: std::ptr::null(),
+        family: std::ptr::null(),
+        license: std::ptr::null(),
+        memory_bytes: 0,
+        route: AegonRoute::Auto,
+        max_context_len: 0,
+        vocab_size: 0,
+        has_vision: 0,
+        is_moe: 0,
+        max_loops: 0,
+        vtcm_bytes: 0,
+    };
+    // SAFETY: `engine` is live and `info.struct_size` is initialized.
+    if unsafe { aegon_get_model_info(engine, &mut info) } == AegonStatus::Ok {
+        eprintln!("Active route: {}", route_display_name(info.route));
+    }
 
     let mut sess_opts = AegonSessionOpts::default();
     unsafe { aegon_session_opts_init(&mut sess_opts, std::mem::size_of::<AegonSessionOpts>()) };

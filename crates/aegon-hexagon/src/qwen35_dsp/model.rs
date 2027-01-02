@@ -571,6 +571,7 @@ impl Qwen35HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let kv_format = hex_kv_format_from_env()?;
         let mem_avail_at_load = aegon_core::mem_guard::read_mem_available_bytes();
+        let mem_margin_at_load = aegon_core::mem_guard::mem_margin_bytes();
         let cfg = weights.load_qwen35_runtime_config()?;
         validate_qwen35_hexagon_config(&cfg)?;
         validate_qwen35_hexagon_norm_quant_tails(&cfg, &weights)?;
@@ -1535,13 +1536,15 @@ impl Qwen35HexagonModel {
                     let state_kv = (state_total_bytes as u64).saturating_add(snap_total_bytes);
                     let legacy_state_kv =
                         (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
-                    crate::should_try_dsp_lm_head_with_window(
+                    crate::should_map_optional_dsp_lm_head(
                         mandatory,
                         alloc_sz as u64,
                         va_reserve,
                         state_kv,
                         legacy_state_kv,
                         window_bytes,
+                        mem_avail_at_load,
+                        mem_margin_at_load,
                     )
                 };
                 if try_dsp_lm

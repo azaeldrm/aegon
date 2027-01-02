@@ -392,12 +392,15 @@ pub fn planned_qwen35_hexagon_budget_report_with_format(
         );
         let state_kv = (state_total_bytes as u64).saturating_add(snap_total_bytes);
         let legacy_state_kv = (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
-        if crate::should_try_dsp_lm_head(
+        if crate::should_map_optional_dsp_lm_head(
             base,
             wb.lm_head_size as u64,
             va_reserve,
             state_kv,
             legacy_state_kv,
+            HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
+            aegon_core::mem_guard::read_mem_available_bytes(),
+            aegon_core::mem_guard::mem_margin_bytes(),
         ) {
             wb.lm_head_size
         } else {

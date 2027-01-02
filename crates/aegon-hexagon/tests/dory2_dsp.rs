@@ -2045,6 +2045,7 @@ fn dory2_dense_fitq_va_budget_and_cols_256_validation() {
         .expect_err("Dory2 Hexagon validator must reject FITQ with non-zero had_log2 at cols=256");
     assert!(bad_had_err.contains("had_log2"), "unexpected err: {bad_had_err}");
 
+    let _mu = DORY2_MEM_OVERRIDE_MU.lock().unwrap_or_else(|e| e.into_inner());
     let planned_fitq = planned_dory2_hexagon_bytes_with_format(
         &ws_fitq,
         256,
@@ -2076,4 +2077,55 @@ fn dory2_dense_fitq_va_budget_and_cols_256_validation() {
     assert_eq!(legacy_win, HEXAGON_LEGACY_MAPPED_RPCMEM_BYTES);
     assert!(planned_fitq <= legacy_win);
     assert!(planned_fitq <= v75_win);
+}
+
+static DORY2_MEM_OVERRIDE_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn dory2_planned_budget_drops_optional_lm_head_under_tight_ram() {
+    let _mu = DORY2_MEM_OVERRIDE_MU.lock().unwrap_or_else(|e| e.into_inner());
+    use aegon_core::mem_guard::{
+        ScopedMemAvailableOverride, ScopedMemTotalOverride, mem_margin_bytes,
+    };
+    let pack = build_tiny_hvx_pack();
+    let ws = WeightSource::open(&pack.path).unwrap();
+    let lm_bytes = aegon_core::format::align_up(
+        ws.q4_soa_size_bytes("output.weight").unwrap() as u64,
+        4096,
+    );
+    assert!(lm_bytes > 0);
+
+    let full_planned = {
+        let _tot = ScopedMemTotalOverride::new(Some(12 * 1024 * 1024 * 1024));
+        let _avail = ScopedMemAvailableOverride::new(Some(8 * 1024 * 1024 * 1024));
+        planned_dory2_hexagon_bytes_with_format(
+            &ws,
+            64,
+            2,
+            Dory2KvMode::PerLoop,
+            KvFormat::Q8G32,
+        )
+        .unwrap()
+    };
+    let mandatory = full_planned - lm_bytes;
+
+    let tight_planned = {
+        let _tot = ScopedMemTotalOverride::new(Some(5_493_860 * 1024));
+        let margin = mem_margin_bytes();
+        let tight_avail = margin + mandatory + (lm_bytes / 2);
+        let _avail = ScopedMemAvailableOverride::new(Some(tight_avail));
+        planned_dory2_hexagon_bytes_with_format(
+            &ws,
+            64,
+            2,
+            Dory2KvMode::PerLoop,
+            KvFormat::Q8G32,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        tight_planned, mandatory,
+        "tight RAM must drop optional DSP lm_head from Dory2 planned bytes"
+    );
+    assert!(tight_planned < full_planned);
 }

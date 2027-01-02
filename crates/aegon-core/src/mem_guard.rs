@@ -68,7 +68,7 @@ pub const fn default_mem_margin_bytes_for_total(mem_total_bytes: Option<u64>) ->
     let Some(total) = mem_total_bytes else {
         return DEFAULT_MEM_MARGIN_BYTES;
     };
-    let scaled_mib = (total / (1024 * 1024)).saturating_mul(18) / 100;
+    let scaled_mib = (total / (1024 * 1024)).saturating_mul(14) / 100;
     let clamped_mib = if scaled_mib < MIN_DEFAULT_MEM_MARGIN_MB {
         MIN_DEFAULT_MEM_MARGIN_MB
     } else if scaled_mib > DEFAULT_MEM_MARGIN_MB {
@@ -351,9 +351,11 @@ pub fn check_pinned_memory(planned_bytes: u64, hint: Option<&str>) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
+    static MEM_OVERRIDE_TEST_MU: Mutex<()> = Mutex::new(());
 
     #[test]
     fn parse_meminfo_reads_mem_available() {
@@ -433,11 +435,11 @@ Cached:         1800000 kB
         );
         assert_eq!(
             default_mem_margin_bytes_for_total(Some(5_493_860 * 1024)),
-            965 * MIB
+            768 * MIB
         );
         assert_eq!(
             default_mem_margin_bytes_for_total(Some(7577 * MIB)),
-            1363 * MIB
+            1060 * MIB
         );
         assert_eq!(
             default_mem_margin_bytes_for_total(Some(11_468 * MIB)),
@@ -452,11 +454,11 @@ Cached:         1800000 kB
     #[test]
     fn parse_margin_bytes_for_total_prefers_env_override() {
         let s21_fe = Some(5_493_860 * 1024);
-        assert_eq!(parse_margin_bytes_for_total(None, s21_fe), 965 * MIB);
-        assert_eq!(parse_margin_bytes_for_total(Some(""), s21_fe), 965 * MIB);
+        assert_eq!(parse_margin_bytes_for_total(None, s21_fe), 768 * MIB);
+        assert_eq!(parse_margin_bytes_for_total(Some(""), s21_fe), 768 * MIB);
         assert_eq!(
             parse_margin_bytes_for_total(Some("bogus"), s21_fe),
-            965 * MIB
+            768 * MIB
         );
         assert_eq!(parse_margin_bytes_for_total(Some("0"), s21_fe), 0);
         assert_eq!(
@@ -471,12 +473,23 @@ Cached:         1800000 kB
 
     #[test]
     fn check_pinned_memory_scales_for_6gb_phone_overrides() {
+        let _mu = MEM_OVERRIDE_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
         let _tot = ScopedMemTotalOverride::new(Some(5_493_860 * 1024));
         let _avail = ScopedMemAvailableOverride::new(Some(2 * GIB));
         assert_eq!(read_mem_total_bytes(), Some(5_493_860 * 1024));
-        assert_eq!(mem_margin_bytes(), 965 * MIB);
+        assert_eq!(mem_margin_bytes(), 768 * MIB);
         assert!(check_pinned_memory(GIB, Some("try --backend cpu")).is_ok());
         assert!(check_pinned_memory(2 * GIB, Some("try --backend cpu")).is_err());
+    }
+
+    #[test]
+    fn check_pinned_memory_s21_fe_cold_idle_budget() {
+        let _mu = MEM_OVERRIDE_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+        let _tot = ScopedMemTotalOverride::new(Some(5_493_860 * 1024));
+        let _avail = ScopedMemAvailableOverride::new(Some((21 * GIB) / 10));
+        assert_eq!(mem_margin_bytes(), 768 * MIB);
+        assert!(check_pinned_memory((131 * GIB) / 100, Some("try --backend cpu")).is_ok());
+        assert!(check_pinned_memory((160 * GIB) / 100, Some("try --backend cpu")).is_err());
     }
 
     #[test]
@@ -520,6 +533,7 @@ Cached:         1800000 kB
 
     #[test]
     fn decision_allows_when_meminfo_missing() {
+        let _mu = MEM_OVERRIDE_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
         assert!(check_pinned_memory_decision(100 * GIB, None, DEFAULT_MEM_MARGIN_BYTES, None).is_ok());
         let _g = ScopedMemAvailableOverride::new(None);
         assert!(check_pinned_memory(100 * GIB, Some("try --backend cpu")).is_ok());

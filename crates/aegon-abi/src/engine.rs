@@ -247,20 +247,39 @@ where
     for &cand in &candidates {
         match cand {
             AegonRoute::Npu => match load_npu() {
-                Ok((m, ctx)) => return Ok((m, AegonRoute::Npu, Some(ctx))),
+                Ok((m, ctx)) => {
+                    if !errors.is_empty() {
+                        aegon_log(AegonLogLevel::Warn, "auto route: fell back to npu");
+                    }
+                    return Ok((m, AegonRoute::Npu, Some(ctx)));
+                }
                 Err(e) => {
                     if classify_npu_error(&e) == NpuAcquireErrorKind::Busy {
                         return Err((AegonStatus::ErrNpuBusy, e));
                     }
+                    aegon_log(AegonLogLevel::Warn, &format!("auto route: skipping npu: {e}"));
                     errors.push(("npu", npu_load_err_status(&e), e));
                 }
             },
             AegonRoute::Gpu => match load_gpu() {
-                Ok((m, ctx)) => return Ok((m, AegonRoute::Gpu, Some(ctx))),
-                Err(e) => errors.push(("gpu", gpu_load_err_status(&e), e)),
+                Ok((m, ctx)) => {
+                    if !errors.is_empty() {
+                        aegon_log(AegonLogLevel::Warn, "auto route: fell back to gpu");
+                    }
+                    return Ok((m, AegonRoute::Gpu, Some(ctx)));
+                }
+                Err(e) => {
+                    aegon_log(AegonLogLevel::Warn, &format!("auto route: skipping gpu: {e}"));
+                    errors.push(("gpu", gpu_load_err_status(&e), e));
+                }
             },
             AegonRoute::Cpu => match load_cpu() {
-                Ok(m) => return Ok((m, AegonRoute::Cpu, None)),
+                Ok(m) => {
+                    if !errors.is_empty() {
+                        aegon_log(AegonLogLevel::Warn, "auto route: fell back to cpu");
+                    }
+                    return Ok((m, AegonRoute::Cpu, None));
+                }
                 Err(e) => errors.push(("cpu", AegonStatus::ErrModelInvalid, e)),
             },
             AegonRoute::Auto => unreachable!(),
@@ -351,14 +370,8 @@ fn load_vulkan_model(
             }
             ModelArch::Qwen4Moe => Qwen4MoeVulkanModel::load(weights, vk_max_ctx)
                 .map(|m| (ModelInner::Qwen4MoeVulkan(Arc::new(m)), vk_max_ctx)),
-            ModelArch::Dory2 => {
-                if aegon_vulkan::vk_device_shares_system_ram() {
-                    let planned = aegon_vulkan::planned_dory2_vulkan_bytes(&weights, vk_max_ctx)?;
-                    aegon_core::mem_guard::check_pinned_memory(planned, None)?;
-                }
-                Dory2VulkanModel::load(weights, vk_max_ctx)
-                    .map(|m| (ModelInner::Dory2Vulkan(Arc::new(m)), vk_max_ctx))
-            }
+            ModelArch::Dory2 => Dory2VulkanModel::load(weights, vk_max_ctx)
+                .map(|m| (ModelInner::Dory2Vulkan(Arc::new(m)), vk_max_ctx)),
         })
     })
 }

@@ -205,7 +205,7 @@ pub(crate) struct Dory2WeightBudget {
     pub vlayers_max_bytes: usize,
 }
 
-fn dory2_weight_budget_from_weights(
+pub(crate) fn dory2_weight_budget_from_weights(
     weights: &WeightSource,
     cfg: &Dory2Config,
 ) -> Result<Dory2WeightBudget, String> {
@@ -413,12 +413,42 @@ pub(crate) fn dory2_va_reserve_bytes(cfg: &Dory2Config) -> u64 {
     )
 }
 
-fn dory2_static_mapped_bytes(wb: &Dory2WeightBudget, state_bytes: usize) -> u64 {
+pub(crate) fn dory2_mandatory_mapped_bytes(wb: &Dory2WeightBudget, state_bytes: usize) -> u64 {
     wb.total_slab_bytes
         .saturating_add(wb.seam_size as u64)
-        .saturating_add(wb.lm_head_size as u64)
         .saturating_add(wb.vlayers_max_bytes as u64)
         .saturating_add(state_bytes as u64)
+}
+
+fn dory2_static_mapped_bytes(wb: &Dory2WeightBudget, state_bytes: usize) -> u64 {
+    dory2_mandatory_mapped_bytes(wb, state_bytes).saturating_add(wb.lm_head_size as u64)
+}
+
+#[inline]
+pub fn dory2_should_try_dsp_lm_head(
+    mandatory_bytes: u64,
+    lm_head_bytes: u64,
+    va_reserve_bytes: u64,
+    window_bytes: u64,
+    mem_available_bytes: Option<u64>,
+    margin_bytes: u64,
+) -> bool {
+    if lm_head_bytes == 0 {
+        return false;
+    }
+    let fits_window = mandatory_bytes
+        .saturating_add(lm_head_bytes)
+        .saturating_add(va_reserve_bytes)
+        <= window_bytes;
+    if !fits_window {
+        return false;
+    }
+    match mem_available_bytes {
+        None => true,
+        Some(avail) => {
+            mandatory_bytes.saturating_add(lm_head_bytes) <= avail.saturating_sub(margin_bytes)
+        }
+    }
 }
 
 pub fn planned_dory2_hexagon_bytes_from_config(
@@ -451,7 +481,17 @@ pub fn planned_dory2_hexagon_bytes_with_format(
     }
     let wb = dory2_weight_budget_from_weights(weights, &cfg)?;
     let st = Dory2HexStateLayout::from_config(&cfg, max_ctx, loops, kv_mode, fmt);
-    Ok(dory2_static_mapped_bytes(&wb, st.total_bytes))
+    let mandatory = dory2_mandatory_mapped_bytes(&wb, st.total_bytes);
+    let va_reserve = dory2_va_reserve_bytes(&cfg);
+    let use_dsp_lm = dory2_should_try_dsp_lm_head(
+        mandatory,
+        wb.lm_head_size as u64,
+        va_reserve,
+        HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
+        aegon_core::mem_guard::read_mem_available_bytes(),
+        aegon_core::mem_guard::mem_margin_bytes(),
+    );
+    Ok(mandatory.saturating_add(if use_dsp_lm { wb.lm_head_size as u64 } else { 0 }))
 }
 
 pub fn planned_dory2_hexagon_bytes(
