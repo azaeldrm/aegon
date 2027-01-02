@@ -14,13 +14,18 @@ pub fn analyze_fitq_size_classes(
         return None;
     }
     let total = num_layers.checked_mul(num_experts)?;
-    let mut strides = Vec::with_capacity(total);
+    let mut moe_strides = Vec::with_capacity(total);
+    let mut moe_layer_indices = Vec::with_capacity(num_layers);
     let mut min_stride = usize::MAX;
     let mut max_stride = 0usize;
-    for payloads in layer_payload_bytes {
+    for (l, payloads) in layer_payload_bytes.iter().enumerate() {
+        if payloads.is_empty() {
+            continue;
+        }
         if payloads.len() != num_experts {
             return None;
         }
+        moe_layer_indices.push(l);
         for &p in *payloads {
             if p == 0 {
                 return None;
@@ -28,16 +33,26 @@ pub fn analyze_fitq_size_classes(
             let s = crate::format::align_up(p.saturating_add(tail_pad_bytes) as u64, 4096) as usize;
             min_stride = min_stride.min(s);
             max_stride = max_stride.max(s);
-            strides.push(s);
+            moe_strides.push(s);
         }
     }
-    if min_stride == max_stride {
+    if moe_layer_indices.is_empty() || min_stride == max_stride {
         return None;
     }
-    let (info, key_classes) =
-        bucket_expert_strides(&strides, num_layers, num_experts, MAX_MULTI_POOL_CLASSES);
+    let (info, compact_kc) = bucket_expert_strides(
+        &moe_strides,
+        moe_layer_indices.len(),
+        num_experts,
+        MAX_MULTI_POOL_CLASSES,
+    );
     if info.slot_strides.len() < 2 {
         return None;
+    }
+    let mut key_classes = vec![0u8; total];
+    for (ci, &l) in moe_layer_indices.iter().enumerate() {
+        let src = &compact_kc[ci * num_experts..(ci + 1) * num_experts];
+        let dst = &mut key_classes[l * num_experts..(l + 1) * num_experts];
+        dst.copy_from_slice(src);
     }
     Some((info, key_classes))
 }

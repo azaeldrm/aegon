@@ -432,18 +432,23 @@ pub fn planned_gemma4_hexagon_bytes_with_format(
     let mandatory = slabs_bytes
         .saturating_add(aux_static_bytes)
         .saturating_add(kv_total_bytes as u64);
-    let use_dsp_lm = crate::should_try_dsp_lm_head(
+    let use_dsp_lm = crate::should_map_optional_dsp_lm_head(
         mandatory,
         lm_head_bytes,
         va_reserve,
         kv_total_bytes as u64,
         legacy_2k_fp_kv as u64,
+        HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
+        aegon_core::mem_guard::read_mem_available_bytes(),
+        aegon_core::mem_guard::mem_margin_bytes(),
     );
     Ok(mandatory.saturating_add(if use_dsp_lm { lm_head_bytes } else { 0 }))
 }
 
 impl Gemma4HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let initial_mem_avail = aegon_core::mem_guard::read_mem_available_bytes();
+        let initial_mem_margin = aegon_core::mem_guard::mem_margin_bytes();
         let kv_format = hex_kv_format_from_env()?;
         let cfg = weights.load_gemma4_config()?;
         if max_ctx == 0 {
@@ -819,13 +824,15 @@ impl Gemma4HexagonModel {
                 let mandatory = slabs_est
                     .saturating_add(aux_est)
                     .saturating_add(kv_total_bytes as u64);
-                let try_dsp_lm = crate::should_try_dsp_lm_head_with_window(
+                let try_dsp_lm = crate::should_map_optional_dsp_lm_head(
                     mandatory,
                     alloc_sz as u64,
                     va_reserve,
                     kv_total_bytes as u64,
                     legacy_2k_fp_kv as u64,
                     window_bytes,
+                    initial_mem_avail,
+                    initial_mem_margin,
                 );
                 if try_dsp_lm
                 && let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz)

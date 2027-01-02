@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aegon_core::config::Qwen35Config;
+use aegon_core::fitq::FitqExpertHeader;
 use aegon_core::format::{DATA_ALIGN, ExpertDType, align_up};
 use aegon_core::moe_cache::{
     ExpertAssignment, GroupStatus, GroupedPlan, MIN_EXPERT_CACHE_SLOTS, PinnedBudgetInput,
@@ -13,8 +14,8 @@ use aegon_core::moe_prefetch::PrefetchStatus;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::pool::CpuPool;
 
-use crate::ops::{MoeReducePush, SlabBuilder};
-use crate::vk::{VkBuf, VkContext, VkPipelineObj};
+use crate::ops::{ActMulPush, HcOpsPush, MoeReducePush, SlabBuilder};
+use crate::vk::{FitqFwhtPush, FitqGemmPush, VkBuf, VkContext, VkPipelineObj};
 use crate::vk_expert_cache::{
     ExpertFormatLayout, ExpertNames, MissJob, PendingSlotInfo, StagingCopy, VK_EXPERT_SLAB_BYTES,
     VK_PREFETCH_STG_SLOTS, VkExpertCache, lookahead_env_enabled,
@@ -190,12 +191,110 @@ pub struct Qwen35VkMoeBudgetPlan {
 }
 
 pub(crate) fn weights_has_aegon_moe(weights: &WeightSource, cfg: &Qwen35Config) -> bool {
-    let Some(_) = &cfg.moe else {
+    if cfg.moe.is_none() {
         return false;
-    };
+    }
     (0..cfg.num_hidden_layers)
         .find(|&l| cfg.is_moe_layer(l))
         .is_some_and(|l| weights.has_aegon_experts(l))
+}
+
+pub(crate) fn weights_has_fitq_moe(weights: &WeightSource, cfg: &Qwen35Config) -> bool {
+    if cfg.moe.is_none() {
+        return false;
+    }
+    (0..cfg.num_hidden_layers)
+        .find(|&l| cfg.is_moe_layer(l))
+        .is_some_and(|l| weights.has_fitq_experts(l))
+}
+
+fn validate_fitq_rot(
+    l: usize,
+    eid: usize,
+    label: &str,
+    rot: u32,
+    vec_len: usize,
+) -> Result<(), String> {
+    if rot == 1 {
+        return Ok(());
+    }
+    if !rot.is_power_of_two() || !(2..=2048).contains(&rot) {
+        return Err(format!(
+            "blk.{l} FITQ expert {eid} unsupported {label}={rot} (expected 1 or power of 2 in 2..=2048)"
+        ));
+    }
+    if !vec_len.is_multiple_of(rot as usize) {
+        return Err(format!(
+            "blk.{l} FITQ expert {eid} {label}={rot} does not divide vector len {vec_len}"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_fitq_expert_header(
+    l: usize,
+    eid: usize,
+    hdr: &FitqExpertHeader,
+    hs: usize,
+    exp_inter: usize,
+) -> Result<(), String> {
+    if !hs.is_multiple_of(16) || !exp_inter.is_multiple_of(16) {
+        return Err(format!(
+            "blk.{l} FITQ experts require hs/exp_inter multiples of 16 (got hs={hs} exp_inter={exp_inter})"
+        ));
+    }
+    if hdr.hs as usize != hs || hdr.inter as usize != exp_inter {
+        return Err(format!(
+            "blk.{l} FITQ expert {eid} header dims {}x{} != config {hs}x{exp_inter}",
+            hdr.hs, hdr.inter
+        ));
+    }
+    if hdr.gu_code_id > 15 || hdr.dn_code_id > 15 {
+        return Err(format!(
+            "blk.{l} FITQ expert {eid} unsupported code_id (gu={}, dn={})",
+            hdr.gu_code_id, hdr.dn_code_id
+        ));
+    }
+    validate_fitq_rot(l, eid, "gu_rot_in", hdr.gu_rot_in, hs)?;
+    validate_fitq_rot(l, eid, "gu_rot_out", hdr.gu_rot_out, exp_inter)?;
+    validate_fitq_rot(l, eid, "dn_rot_in", hdr.dn_rot_in, exp_inter)?;
+    validate_fitq_rot(l, eid, "dn_rot_out", hdr.dn_rot_out, hs)?;
+    Ok(())
+}
+
+pub(crate) fn estimate_fitq_moe_resident_bytes(
+    weights: &WeightSource,
+    cfg: &Qwen35Config,
+) -> Result<(u64, usize, usize), String> {
+    let moe = cfg.moe.as_ref().ok_or("missing moe config")?;
+    let mut total = 0u64;
+    let mut max_exp = weights
+        .max_expert_bytes()
+        .max(weights.max_expert_padded_bytes());
+    let mut num_moe_layers = 0usize;
+
+    for l in 0..cfg.num_hidden_layers {
+        if !cfg.is_moe_layer(l) {
+            continue;
+        }
+        if !weights.has_fitq_experts(l) {
+            return Err(format!("blk.{l} expected FITQ experts in FITQ MoE model"));
+        }
+        num_moe_layers += 1;
+        let cnt = weights.fitq_expert_count(l)?;
+        if cnt != moe.num_experts {
+            return Err(format!(
+                "blk.{l} FITQ expert count {cnt} != moe.num_experts {}",
+                moe.num_experts
+            ));
+        }
+        for eid in 0..cnt {
+            let loc = weights.fitq_expert_location(l, eid)?;
+            max_exp = max_exp.max(loc.payload_len);
+            total = total.saturating_add(align_up(loc.payload_len as u64, DATA_ALIGN));
+        }
+    }
+    Ok((total, max_exp, num_moe_layers * moe.num_experts))
 }
 
 pub fn plan_qwen35_vk_moe_budget_with(
@@ -441,7 +540,9 @@ pub(crate) fn plan_qwen35_vk_moe_budget_live(
             None,
         ));
     };
-    if !weights_has_aegon_moe(weights, cfg) {
+    let is_fitq = weights_has_fitq_moe(weights, cfg);
+    let is_aegon = weights_has_aegon_moe(weights, cfg);
+    if !is_fitq && !is_aegon {
         return Ok(plan_qwen35_vk_moe_budget_with(
             false,
             is_uma,
@@ -458,8 +559,12 @@ pub(crate) fn plan_qwen35_vk_moe_budget_live(
             None,
         ));
     }
-    let (all_resident_bytes, max_exp, total_experts, _) =
-        estimate_aegon_moe_resident_bytes(weights, cfg)?;
+    let (all_resident_bytes, max_exp, total_experts) = if is_fitq {
+        estimate_fitq_moe_resident_bytes(weights, cfg)?
+    } else {
+        let (bytes, mx, tot, _) = estimate_aegon_moe_resident_bytes(weights, cfg)?;
+        (bytes, mx, tot)
+    };
     let explicit_mb = aegon_core::mem_guard::explicit_moe_cache_bytes()
         .map(|b| ((b / (1024 * 1024)) as usize).max(1));
     let pinned_ceil_mb = std::env::var("AEGON_PINNED_CEILING_MB")
@@ -633,6 +738,646 @@ pub(crate) fn validate_aegon_dtype_dims(
             dt.gate_bytes(hs, exp_inter)
         ));
     }
+    Ok(())
+}
+
+pub(crate) struct VkFitqResidentEntry {
+    pub moe_slab_idx: usize,
+    pub byte_off: usize,
+    pub header: FitqExpertHeader,
+}
+
+pub(crate) struct VkFitqResidentLayer {
+    pub shared_gu_in: bool,
+    pub experts: Vec<VkFitqResidentEntry>,
+}
+
+pub(crate) fn upload_fitq_resident_layer(
+    vk: &VkContext,
+    weights: &WeightSource,
+    l: usize,
+    hs: usize,
+    exp_inter: usize,
+    num_experts: usize,
+    max_slab_bytes: usize,
+    moe_slabs: &mut Vec<VkBuf>,
+    exp_stage: &mut Vec<u8>,
+) -> Result<VkFitqResidentLayer, String> {
+    let exp_cnt = weights.fitq_expert_count(l)?;
+    if exp_cnt != num_experts {
+        return Err(format!(
+            "blk.{l} FITQ expert count {exp_cnt} != num_experts {num_experts}"
+        ));
+    }
+    let mut experts = Vec::with_capacity(exp_cnt);
+    let mut cur_slab_bytes = 0usize;
+    let mut pending: Vec<(usize, FitqExpertHeader, usize, usize)> = Vec::new();
+    let flush = |pending: &mut Vec<(usize, FitqExpertHeader, usize, usize)>,
+                 cur_slab_bytes: &mut usize,
+                 moe_slabs: &mut Vec<VkBuf>,
+                 experts: &mut Vec<VkFitqResidentEntry>,
+                 exp_stage: &mut Vec<u8>|
+     -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let upload_bytes = align_up(*cur_slab_bytes as u64, 256).max(256) as usize;
+        exp_stage.resize(upload_bytes, 0);
+        if upload_bytes > *cur_slab_bytes {
+            exp_stage[*cur_slab_bytes..upload_bytes].fill(0);
+        }
+        for &(eid, _, byte_off, len) in pending.iter() {
+            let blob = weights.fitq_expert_bytes(l, eid)?;
+            if blob.len() != len {
+                return Err(format!(
+                    "blk.{l} FITQ expert {eid} len {} != expected {len}",
+                    blob.len()
+                ));
+            }
+            exp_stage[byte_off..byte_off + len].copy_from_slice(blob);
+        }
+        let buf = vk.upload_device_buffer(&exp_stage[..upload_bytes])?;
+        let moe_slab_idx = moe_slabs.len();
+        moe_slabs.push(buf);
+        for (eid, header, byte_off, _) in pending.drain(..) {
+            debug_assert_eq!(experts.len(), eid);
+            experts.push(VkFitqResidentEntry {
+                moe_slab_idx,
+                byte_off,
+                header,
+            });
+        }
+        *cur_slab_bytes = 0;
+        Ok(())
+    };
+
+    for eid in 0..exp_cnt {
+        let hdr = weights.fitq_expert_header(l, eid)?;
+        validate_fitq_expert_header(l, eid, &hdr, hs, exp_inter)?;
+        let loc = weights.fitq_expert_location(l, eid)?;
+        let stride = align_up(loc.payload_len as u64, DATA_ALIGN) as usize;
+        if stride > max_slab_bytes {
+            return Err(format!(
+                "blk.{l} single FITQ expert {eid} ({stride} B) exceeds max slab ({max_slab_bytes} B)"
+            ));
+        }
+        if !pending.is_empty() && cur_slab_bytes + stride > max_slab_bytes {
+            flush(
+                &mut pending,
+                &mut cur_slab_bytes,
+                moe_slabs,
+                &mut experts,
+                exp_stage,
+            )?;
+        }
+        let byte_off = cur_slab_bytes;
+        cur_slab_bytes += stride;
+        pending.push((eid, hdr, byte_off, loc.payload_len));
+    }
+    flush(
+        &mut pending,
+        &mut cur_slab_bytes,
+        moe_slabs,
+        &mut experts,
+        exp_stage,
+    )?;
+
+    Ok(VkFitqResidentLayer {
+        shared_gu_in: weights.fitq_layer_shared_gu_in(l),
+        experts,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_fitq_decode_entries(
+    vk: &VkContext,
+    slabs: &[VkBuf],
+    act_buf: &VkBuf,
+    entries: &[(u32, usize, usize, FitqExpertHeader)],
+    shared_gu_in: bool,
+    hs_u: u32,
+    exp_inter_u: u32,
+    top_k_u: u32,
+    b_u: u32,
+    off_norm: u32,
+    off_rot: u32,
+    off_fitq_in_rot: u32,
+    off_fitq_gu: u32,
+    off_moe_mid: u32,
+    off_moe_out: u32,
+    fitq_chunk_cap: usize,
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let chunk_cap = fitq_chunk_cap.max(1);
+    let can_share_rot = shared_gu_in
+        && entries[0].3.gu_rot_in > 1
+        && entries.iter().all(|e| e.3.gu_rot_in == entries[0].3.gu_rot_in);
+    if can_share_rot {
+        let (_, slab_idx0, byte_off0, hdr0) = entries[0];
+        let base_w0 = (byte_off0 / 4) as u32;
+        let nb = (b_u * (hs_u / hdr0.gu_rot_in)).min(65535);
+        vk.dispatch(
+            &vk.p_fitq_fwht,
+            &[act_buf, act_buf, &slabs[slab_idx0], act_buf],
+            &FitqFwhtPush {
+                total_blocks: b_u * (hs_u / hdr0.gu_rot_in),
+                block_size: hdr0.gu_rot_in,
+                vec_len: hs_u,
+                x_f32_off: off_norm,
+                y_f32_off: off_rot,
+                signs_word_off: base_w0 + hdr0.gu_in_signs_off_w,
+                idx_off: 0xFFFF_FFFF,
+                mode: 1,
+                batch: b_u,
+            },
+            nb,
+            1,
+            1,
+        )?;
+        vk.barrier();
+    }
+
+    for chunk in entries.chunks(chunk_cap) {
+        if !can_share_rot {
+            let mut any_in_rot = false;
+            for (ci, &(slot_idx, slab_idx, byte_off, hdr)) in chunk.iter().enumerate() {
+                if hdr.gu_rot_in > 1 {
+                    any_in_rot = true;
+                    let tok = slot_idx / top_k_u;
+                    let base_w = (byte_off / 4) as u32;
+                    let nb = hs_u / hdr.gu_rot_in;
+                    vk.dispatch(
+                        &vk.p_fitq_fwht,
+                        &[act_buf, act_buf, &slabs[slab_idx], act_buf],
+                        &FitqFwhtPush {
+                            total_blocks: nb,
+                            block_size: hdr.gu_rot_in,
+                            vec_len: hs_u,
+                            x_f32_off: off_norm + tok * hs_u,
+                            y_f32_off: off_fitq_in_rot + (ci as u32) * hs_u,
+                            signs_word_off: base_w + hdr.gu_in_signs_off_w,
+                            idx_off: 0xFFFF_FFFF,
+                            mode: 1,
+                            batch: 1,
+                        },
+                        nb.min(65535),
+                        1,
+                        1,
+                    )?;
+                }
+            }
+            if any_in_rot {
+                vk.barrier();
+            }
+        }
+
+        let gu_rows = 2 * exp_inter_u;
+        let gu_gx = gu_rows.div_ceil(16);
+        for (ci, &(slot_idx, slab_idx, byte_off, hdr)) in chunk.iter().enumerate() {
+            let tok = slot_idx / top_k_u;
+            let base_w = (byte_off / 4) as u32;
+            let x_gu_off = if hdr.gu_rot_in == 1 {
+                off_norm + tok * hs_u
+            } else if can_share_rot {
+                off_rot + tok * hs_u
+            } else {
+                off_fitq_in_rot + (ci as u32) * hs_u
+            };
+            vk.dispatch(
+                &vk.p_fitq_gemm,
+                &[&slabs[slab_idx], act_buf, act_buf],
+                &FitqGemmPush {
+                    rows: gu_rows,
+                    cols: hs_u,
+                    streams_word_off: base_w + hdr.gu_streams_off_w,
+                    srow_word_off: base_w + hdr.gu_srow_off_w,
+                    code_id: hdr.gu_code_id,
+                    unit_bits: hdr.gu_unit_bits,
+                    x_f32_off: x_gu_off,
+                    y_f32_off: off_fitq_gu + (ci as u32) * gu_rows,
+                    batch: 1,
+                    y_row_stride: gu_rows,
+                    x_row_stride: hs_u,
+                },
+                gu_gx,
+                1,
+                1,
+            )?;
+        }
+        vk.barrier();
+
+        let mut any_gu_out_rot = false;
+        for (ci, &(_, slab_idx, byte_off, hdr)) in chunk.iter().enumerate() {
+            if hdr.gu_rot_out > 1 {
+                any_gu_out_rot = true;
+                let base_w = (byte_off / 4) as u32;
+                let gu_off = off_fitq_gu + (ci as u32) * gu_rows;
+                let nb = gu_rows / hdr.gu_rot_out;
+                vk.dispatch(
+                    &vk.p_fitq_fwht,
+                    &[act_buf, act_buf, &slabs[slab_idx], act_buf],
+                    &FitqFwhtPush {
+                        total_blocks: nb,
+                        block_size: hdr.gu_rot_out,
+                        vec_len: gu_rows,
+                        x_f32_off: gu_off,
+                        y_f32_off: gu_off,
+                        signs_word_off: base_w + hdr.gu_out_signs_off_w,
+                        idx_off: 0xFFFF_FFFF,
+                        mode: 2,
+                        batch: 1,
+                    },
+                    nb.min(65535),
+                    1,
+                    1,
+                )?;
+            }
+        }
+        if any_gu_out_rot {
+            vk.barrier();
+        }
+
+        let act_gx = exp_inter_u.div_ceil(64);
+        for (ci, &(slot_idx, _, _, _)) in chunk.iter().enumerate() {
+            let gu_off = off_fitq_gu + (ci as u32) * gu_rows;
+            vk.dispatch(
+                &vk.p_act_mul,
+                &[act_buf, act_buf, act_buf],
+                &ActMulPush {
+                    count: exp_inter_u,
+                    a_off: gu_off,
+                    b_off: gu_off + exp_inter_u,
+                    d_off: off_moe_mid + slot_idx * exp_inter_u,
+                    mode: 0,
+                    alpha: 1.0,
+                    b_stride: 0,
+                },
+                act_gx,
+                1,
+                1,
+            )?;
+        }
+        vk.barrier();
+
+        let mut any_dn_in_rot = false;
+        for &(slot_idx, slab_idx, byte_off, hdr) in chunk {
+            if hdr.dn_rot_in > 1 {
+                any_dn_in_rot = true;
+                let base_w = (byte_off / 4) as u32;
+                let act_off = off_moe_mid + slot_idx * exp_inter_u;
+                let nb = exp_inter_u / hdr.dn_rot_in;
+                vk.dispatch(
+                    &vk.p_fitq_fwht,
+                    &[act_buf, act_buf, &slabs[slab_idx], act_buf],
+                    &FitqFwhtPush {
+                        total_blocks: nb,
+                        block_size: hdr.dn_rot_in,
+                        vec_len: exp_inter_u,
+                        x_f32_off: act_off,
+                        y_f32_off: act_off,
+                        signs_word_off: base_w + hdr.dn_in_signs_off_w,
+                        idx_off: 0xFFFF_FFFF,
+                        mode: 1,
+                        batch: 1,
+                    },
+                    nb.min(65535),
+                    1,
+                    1,
+                )?;
+            }
+        }
+        if any_dn_in_rot {
+            vk.barrier();
+        }
+
+        let dn_gx = hs_u.div_ceil(16);
+        let mut any_dn_out_rot = false;
+        for &(slot_idx, slab_idx, byte_off, hdr) in chunk {
+            let base_w = (byte_off / 4) as u32;
+            vk.dispatch(
+                &vk.p_fitq_gemm,
+                &[&slabs[slab_idx], act_buf, act_buf],
+                &FitqGemmPush {
+                    rows: hs_u,
+                    cols: exp_inter_u,
+                    streams_word_off: base_w + hdr.dn_streams_off_w,
+                    srow_word_off: base_w + hdr.dn_srow_off_w,
+                    code_id: hdr.dn_code_id,
+                    unit_bits: hdr.dn_unit_bits,
+                    x_f32_off: off_moe_mid + slot_idx * exp_inter_u,
+                    y_f32_off: off_moe_out + slot_idx * hs_u,
+                    batch: 1,
+                    y_row_stride: hs_u,
+                    x_row_stride: exp_inter_u,
+                },
+                dn_gx,
+                1,
+                1,
+            )?;
+            if hdr.dn_rot_out > 1 {
+                any_dn_out_rot = true;
+            }
+        }
+        if any_dn_out_rot {
+            vk.barrier();
+            for &(slot_idx, slab_idx, byte_off, hdr) in chunk {
+                if hdr.dn_rot_out > 1 {
+                    let base_w = (byte_off / 4) as u32;
+                    let down_off = off_moe_out + slot_idx * hs_u;
+                    let nb = hs_u / hdr.dn_rot_out;
+                    vk.dispatch(
+                        &vk.p_fitq_fwht,
+                        &[act_buf, act_buf, &slabs[slab_idx], act_buf],
+                        &FitqFwhtPush {
+                            total_blocks: nb,
+                            block_size: hdr.dn_rot_out,
+                            vec_len: hs_u,
+                            x_f32_off: down_off,
+                            y_f32_off: down_off,
+                            signs_word_off: base_w + hdr.dn_out_signs_off_w,
+                            idx_off: 0xFFFF_FFFF,
+                            mode: 2,
+                            batch: 1,
+                        },
+                        nb.min(65535),
+                        1,
+                        1,
+                    )?;
+                }
+            }
+        }
+        vk.barrier();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_fitq_prefill_groups(
+    vk: &VkContext,
+    slabs: &[VkBuf],
+    act_buf: &VkBuf,
+    groups: &[(usize, usize, FitqExpertHeader, Vec<u32>)],
+    hs_u: u32,
+    exp_inter_u: u32,
+    top_k_u: u32,
+    off_norm: u32,
+    off_fitq_in_rot: u32,
+    off_fitq_gu: u32,
+    off_moe_mid: u32,
+    off_moe_out: u32,
+    fitq_chunk_cap: usize,
+) -> Result<(), String> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let chunk_cap = fitq_chunk_cap.max(1);
+    let gu_rows = 2 * exp_inter_u;
+    let gu_gx = gu_rows.div_ceil(16);
+    let act_gx = exp_inter_u.div_ceil(64);
+    let dn_gx = hs_u.div_ceil(16);
+    let hs_bytes = hs_u as usize * 4;
+
+    for &(slab_idx, byte_off, hdr, ref slots) in groups {
+        let eslab = &slabs[slab_idx];
+        let base_w = (byte_off / 4) as u32;
+        for chunk in slots.chunks(chunk_cap) {
+            let cm = chunk.len() as u32;
+            vk.barrier_transfer();
+            for (r, &slot_idx) in chunk.iter().enumerate() {
+                let tok = slot_idx / top_k_u;
+                vk.cmd_copy(
+                    act_buf,
+                    (off_norm + tok * hs_u) as usize * 4,
+                    act_buf,
+                    (off_fitq_in_rot + (r as u32) * hs_u) as usize * 4,
+                    hs_bytes,
+                );
+            }
+            vk.barrier_transfer();
+
+            if hdr.gu_rot_in > 1 {
+                let nb = cm * (hs_u / hdr.gu_rot_in);
+                vk.dispatch(
+                    &vk.p_fitq_fwht,
+                    &[act_buf, act_buf, eslab, act_buf],
+                    &FitqFwhtPush {
+                        total_blocks: nb,
+                        block_size: hdr.gu_rot_in,
+                        vec_len: hs_u,
+                        x_f32_off: off_fitq_in_rot,
+                        y_f32_off: off_fitq_in_rot,
+                        signs_word_off: base_w + hdr.gu_in_signs_off_w,
+                        idx_off: 0xFFFF_FFFF,
+                        mode: 1,
+                        batch: cm,
+                    },
+                    nb.min(65535),
+                    1,
+                    1,
+                )?;
+                vk.barrier();
+            }
+
+            vk.dispatch(
+                &vk.p_fitq_gemm,
+                &[eslab, act_buf, act_buf],
+                &FitqGemmPush {
+                    rows: gu_rows,
+                    cols: hs_u,
+                    streams_word_off: base_w + hdr.gu_streams_off_w,
+                    srow_word_off: base_w + hdr.gu_srow_off_w,
+                    code_id: hdr.gu_code_id,
+                    unit_bits: hdr.gu_unit_bits,
+                    x_f32_off: off_fitq_in_rot,
+                    y_f32_off: off_fitq_gu,
+                    batch: cm,
+                    y_row_stride: gu_rows,
+                    x_row_stride: hs_u,
+                },
+                gu_gx,
+                cm,
+                1,
+            )?;
+            vk.barrier();
+
+            if hdr.gu_rot_out > 1 {
+                let nb = cm * (gu_rows / hdr.gu_rot_out);
+                vk.dispatch(
+                    &vk.p_fitq_fwht,
+                    &[act_buf, act_buf, eslab, act_buf],
+                    &FitqFwhtPush {
+                        total_blocks: nb,
+                        block_size: hdr.gu_rot_out,
+                        vec_len: gu_rows,
+                        x_f32_off: off_fitq_gu,
+                        y_f32_off: off_fitq_gu,
+                        signs_word_off: base_w + hdr.gu_out_signs_off_w,
+                        idx_off: 0xFFFF_FFFF,
+                        mode: 2,
+                        batch: cm,
+                    },
+                    nb.min(65535),
+                    1,
+                    1,
+                )?;
+                vk.barrier();
+            }
+
+            for r in 0..cm {
+                let gu_off = off_fitq_gu + r * gu_rows;
+                vk.dispatch(
+                    &vk.p_act_mul,
+                    &[act_buf, act_buf, act_buf],
+                    &ActMulPush {
+                        count: exp_inter_u,
+                        a_off: gu_off,
+                        b_off: gu_off + exp_inter_u,
+                        d_off: off_moe_mid + r * exp_inter_u,
+                        mode: 0,
+                        alpha: 1.0,
+                        b_stride: 0,
+                    },
+                    act_gx,
+                    1,
+                    1,
+                )?;
+            }
+            vk.barrier();
+
+            if hdr.dn_rot_in > 1 {
+                let nb = cm * (exp_inter_u / hdr.dn_rot_in);
+                vk.dispatch(
+                    &vk.p_fitq_fwht,
+                    &[act_buf, act_buf, eslab, act_buf],
+                    &FitqFwhtPush {
+                        total_blocks: nb,
+                        block_size: hdr.dn_rot_in,
+                        vec_len: exp_inter_u,
+                        x_f32_off: off_moe_mid,
+                        y_f32_off: off_moe_mid,
+                        signs_word_off: base_w + hdr.dn_in_signs_off_w,
+                        idx_off: 0xFFFF_FFFF,
+                        mode: 1,
+                        batch: cm,
+                    },
+                    nb.min(65535),
+                    1,
+                    1,
+                )?;
+                vk.barrier();
+            }
+
+            vk.dispatch(
+                &vk.p_fitq_gemm,
+                &[eslab, act_buf, act_buf],
+                &FitqGemmPush {
+                    rows: hs_u,
+                    cols: exp_inter_u,
+                    streams_word_off: base_w + hdr.dn_streams_off_w,
+                    srow_word_off: base_w + hdr.dn_srow_off_w,
+                    code_id: hdr.dn_code_id,
+                    unit_bits: hdr.dn_unit_bits,
+                    x_f32_off: off_moe_mid,
+                    y_f32_off: off_fitq_in_rot,
+                    batch: cm,
+                    y_row_stride: hs_u,
+                    x_row_stride: exp_inter_u,
+                },
+                dn_gx,
+                cm,
+                1,
+            )?;
+
+            if hdr.dn_rot_out > 1 {
+                vk.barrier();
+                let nb = cm * (hs_u / hdr.dn_rot_out);
+                vk.dispatch(
+                    &vk.p_fitq_fwht,
+                    &[act_buf, act_buf, eslab, act_buf],
+                    &FitqFwhtPush {
+                        total_blocks: nb,
+                        block_size: hdr.dn_rot_out,
+                        vec_len: hs_u,
+                        x_f32_off: off_fitq_in_rot,
+                        y_f32_off: off_fitq_in_rot,
+                        signs_word_off: base_w + hdr.dn_out_signs_off_w,
+                        idx_off: 0xFFFF_FFFF,
+                        mode: 2,
+                        batch: cm,
+                    },
+                    nb.min(65535),
+                    1,
+                    1,
+                )?;
+            }
+
+            vk.barrier_transfer();
+            for (r, &slot_idx) in chunk.iter().enumerate() {
+                vk.cmd_copy(
+                    act_buf,
+                    (off_fitq_in_rot + (r as u32) * hs_u) as usize * 4,
+                    act_buf,
+                    (off_moe_out + slot_idx * hs_u) as usize * 4,
+                    hs_bytes,
+                );
+            }
+        }
+    }
+    vk.barrier_transfer();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_fitq_weighted_reduce(
+    vk: &VkContext,
+    act_buf: &VkBuf,
+    moe_meta: &VkBuf,
+    hs_u: u32,
+    top_k_u: u32,
+    b_u: u32,
+    moe_w_f32: u32,
+    off_fitq_w: u32,
+    off_moe_out: u32,
+    has_shared: bool,
+    off_o: u32,
+) -> Result<(), String> {
+    vk.barrier_transfer();
+    vk.cmd_copy(
+        moe_meta,
+        moe_w_f32 as usize * 4,
+        act_buf,
+        off_fitq_w as usize * 4,
+        (b_u * top_k_u) as usize * 4,
+    );
+    if !has_shared {
+        vk.cmd_fill_zero(act_buf, off_o as usize * 4, (b_u * hs_u) as usize * 4);
+    }
+    vk.barrier_transfer();
+    let alpha = if has_shared { 1.0 } else { 0.0 };
+    let gx = hs_u.div_ceil(64);
+    for tok in 0..b_u {
+        vk.dispatch(
+            &vk.p_hc_ops,
+            &[act_buf],
+            &HcOpsPush {
+                mode: 4,
+                hs: hs_u,
+                hc: 0,
+                lr: top_k_u,
+                a_off: off_o + tok * hs_u,
+                b_off: off_moe_out + tok * top_k_u * hs_u,
+                c_off: off_fitq_w + tok * top_k_u,
+                d_off: 0,
+                alpha,
+            },
+            gx,
+            1,
+            1,
+        )?;
+    }
+    vk.barrier();
     Ok(())
 }
 
@@ -1668,11 +2413,19 @@ where
         let mut pending_infos: Vec<PendingSlotInfo> = Vec::new();
         let mut pf_stg_copies: Vec<StagingCopy> = Vec::new();
 
+        let entry_dt = |eid: usize| -> ExpertDType {
+            if en.is_fitq() {
+                ExpertDType::Q4G32
+            } else {
+                en.dtype_of(eid)
+            }
+        };
+
         for &gi in &grouped_plan.hit_groups {
             let grp = &grouped_plan.groups[gi];
             let eid = grp.expert as usize;
             let (slab_idx, byte_off) = bstate.expert_cache.slot_locs[grp.slot];
-            hit_ready.push((slab_idx, byte_off, eid, en.dtype_of(eid)));
+            hit_ready.push((slab_idx, byte_off, eid, entry_dt(eid)));
         }
 
         for &gi in &grouped_plan.pending_groups {
@@ -1697,7 +2450,7 @@ where
                     bstate.expert_cache.active_pf_slots.swap_remove(pos);
                 }
                 bstate.expert_cache.cache.prefetch_complete(grp.slot);
-                hit_ready.push((slab_idx, byte_off, eid, en.dtype_of(eid)));
+                hit_ready.push((slab_idx, byte_off, eid, entry_dt(eid)));
             } else {
                 pending_infos.push(PendingSlotInfo {
                     slot: grp.slot,
@@ -1705,7 +2458,7 @@ where
                     slab_idx,
                     byte_off,
                 });
-                pending_ready.push((slab_idx, byte_off, eid, en.dtype_of(eid)));
+                pending_ready.push((slab_idx, byte_off, eid, entry_dt(eid)));
             }
         }
 
@@ -1750,7 +2503,7 @@ where
                 let grp = &grouped_plan.groups[gi];
                 let eid = grp.expert as usize;
                 let (slab_idx, byte_off) = bstate.expert_cache.slot_locs[grp.slot];
-                hit_ready.push((slab_idx, byte_off, eid, en.dtype_of(eid)));
+                hit_ready.push((slab_idx, byte_off, eid, entry_dt(eid)));
             }
             on_ready_chunk(
                 vk,
@@ -1854,7 +2607,7 @@ where
                 let grp = &grouped_plan.groups[gi];
                 let eid = grp.expert as usize;
                 let (slab_idx, byte_off) = bstate.expert_cache.slot_locs[grp.slot];
-                chunk_ready.push((slab_idx, byte_off, eid, en.dtype_of(eid)));
+                chunk_ready.push((slab_idx, byte_off, eid, entry_dt(eid)));
             }
 
             on_ready_chunk(

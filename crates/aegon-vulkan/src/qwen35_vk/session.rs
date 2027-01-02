@@ -74,6 +74,11 @@ pub struct Qwen35VulkanSession {
     pub(super) off_moe_out: u32,
     pub(super) moe_ids_u32: u32,
     pub(super) moe_w_f32: u32,
+    pub(super) off_fitq_w: u32,
+    pub(super) off_fitq_in_rot: u32,
+    pub(super) off_fitq_gu: u32,
+    pub(super) fitq_chunk_cap: usize,
+    pub(super) fitq_ids_io: Option<VkBuf>,
     pub(super) off_dn_replay: u32,
     pub(super) dn_replay_qkv_stride: u32,
     pub(super) dn_replay_ab_stride: u32,
@@ -193,7 +198,7 @@ impl Qwen35VulkanSession {
         let max_rot = hs.max(mlp_inter).max(q_dim).max(inner).max(16);
         let off_rot = cur; cur = align16(cur + (vmax * max_rot) as u32);
 
-        let (moe_meta_buf, off_router_logits, off_moe_mid, off_moe_mid_rot, off_moe_out, moe_ids_u32, moe_w_f32) =
+        let (moe_meta_buf, off_router_logits, off_moe_mid, off_moe_mid_rot, off_moe_out, moe_ids_u32, moe_w_f32, off_fitq_w, off_fitq_in_rot, off_fitq_gu, fitq_chunk_cap) =
             if let Some(moe) = &cfg.moe {
                 let r_off = cur;
                 cur = align16(cur + (vmax * moe.num_experts) as u32);
@@ -208,13 +213,25 @@ impl Qwen35VulkanSession {
                 };
                 let out_off = cur;
                 cur = align16(cur + (vmax * moe.top_k * hs) as u32);
+                let (fw, fir, fgu, fcap) = if model.is_fitq_moe {
+                    let cap = moe.top_k.max(16);
+                    let w_o = cur;
+                    cur = align16(cur + (vmax * moe.top_k) as u32);
+                    let ir_o = cur;
+                    cur = align16(cur + (cap * hs) as u32);
+                    let gu_o = cur;
+                    cur = align16(cur + (cap * 2 * moe.expert_intermediate) as u32);
+                    (w_o, ir_o, gu_o, cap)
+                } else {
+                    (0, 0, 0, 0)
+                };
                 let ids_off = 0u32;
                 let w_off = align16((vmax * moe.top_k) as u32);
                 let meta_words = align16(w_off + (vmax * moe.top_k) as u32).max(64);
                 let buf = model.vk.alloc_buffer(meta_words as usize * 4, false)?;
-                (Some(buf), r_off, mid_off, mid_rot_off, out_off, ids_off, w_off)
+                (Some(buf), r_off, mid_off, mid_rot_off, out_off, ids_off, w_off, fw, fir, fgu, fcap)
             } else {
-                (None, 0, 0, 0, 0, 0, 0)
+                (None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             };
 
         let dn_layers = model.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::DeltaNet { .. })).count();
@@ -240,6 +257,12 @@ impl Qwen35VulkanSession {
         let logits_dev_buf = model.vk.alloc_buffer(vmax * cfg.vocab_size * 4, false)?;
         let argmax_val_buf = model.vk.alloc_buffer(vmax * 256 * 4, false)?;
         let argmax_idx_buf = model.vk.alloc_buffer(vmax * 256 * 4, false)?;
+        let fitq_ids_io = if model.is_fitq_moe && model.moe_mode == Qwen35MoeMode::AegonResident {
+            let top_k = cfg.moe.as_ref().map_or(1, |m| m.top_k);
+            Some(model.vk.alloc_buffer((vmax * top_k).max(64) * 4, true)?)
+        } else {
+            None
+        };
 
         let bounded_moe = if let Some(bdata) = model.bounded_moe.as_ref() {
             let moe_meta_bytes = moe_meta_buf.as_ref().map_or(0, |b| b.size) as u64;
@@ -278,6 +301,9 @@ impl Qwen35VulkanSession {
                     model.vk.free_buffer(logits_dev_buf);
                     model.vk.free_buffer(argmax_val_buf);
                     model.vk.free_buffer(argmax_idx_buf);
+                    if let Some(fi) = fitq_ids_io {
+                        model.vk.free_buffer(fi);
+                    }
                     return Err(e);
                 }
             }
@@ -323,6 +349,11 @@ impl Qwen35VulkanSession {
             off_moe_out,
             moe_ids_u32,
             moe_w_f32,
+            off_fitq_w,
+            off_fitq_in_rot,
+            off_fitq_gu,
+            fitq_chunk_cap,
+            fitq_ids_io,
             off_dn_replay,
             dn_replay_qkv_stride,
             dn_replay_ab_stride,
@@ -745,6 +776,7 @@ impl Drop for Qwen35VulkanSession {
         if b5.buffer != 0 { vk.free_buffer(b5); }
         if b6.buffer != 0 { vk.free_buffer(b6); }
         if let Some(b) = self.moe_meta_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = self.fitq_ids_io.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_snap_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.aux_verify_dev.take() { vk.free_buffer(b); }

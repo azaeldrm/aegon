@@ -458,6 +458,8 @@ fn hmx_fitq_tile_expander_and_granite_gemm_host_sim() {
     );
     assert!(stdout.contains("PASS tile_expand bit-exact"), "{stdout}");
     assert!(stdout.contains("PASS hvx_dense_gemv_all_codes (15 codes)"), "{stdout}");
+    assert!(stdout.contains("PASS v68_int32_to_f32_and_a8_quant"), "{stdout}");
+    assert!(stdout.contains("PASS hvx_dense_gemv_non512_rows"), "{stdout}");
     assert!(stdout.contains("PASS runtime_fail_fallback"), "{stdout}");
     assert!(stdout.contains("ALL PASSED"), "{stdout}");
 }

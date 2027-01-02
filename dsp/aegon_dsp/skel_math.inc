@@ -130,23 +130,48 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_splat_f32(float f) {
     return Q6_V_vsplat_R(u.i);
 }
 
+static __attribute__((always_inline)) inline HVX_Vector aegon_vsf_from_vw_v68_emu(HVX_Vector w) {
+    HVX_Vector sign = Q6_V_vand_VV(w, Q6_V_vsplat_R((int32_t)0x80000000u));
+    HVX_Vector abs_w = Q6_Vw_vabs_Vw(w);
+    HVX_Vector lz = Q6_Vuw_vcl0_Vuw(abs_w);
+    HVX_Vector norm = Q6_Vw_vasl_VwVw(abs_w, lz);
+    HVX_Vector mant24 = Q6_Vuw_vlsr_VuwR(norm, 8);
+    HVX_Vector rem = Q6_V_vand_VV(norm, Q6_V_vsplat_R(0xFF));
+    HVX_Vector lsb = Q6_V_vand_VV(mant24, Q6_V_vsplat_R(1));
+    HVX_Vector round_up = Q6_Vuw_vlsr_VuwR(
+        Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(rem, Q6_V_vsplat_R(0x7F)), lsb),
+        8
+    );
+    HVX_Vector mant_r = Q6_Vw_vadd_VwVw(mant24, round_up);
+    HVX_Vector exp_m1 = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(157), lz);
+    HVX_Vector bits = Q6_V_vor_VV(
+        sign,
+        Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(exp_m1, 23), mant_r)
+    );
+    HVX_VectorPred p_zero = Q6_Q_vcmp_eq_VwVw(w, Q6_V_vzero());
+    return Q6_V_vmux_QVV(p_zero, Q6_V_vzero(), bits);
+}
+
+static __attribute__((always_inline)) inline HVX_Vector aegon_vsf_from_vw_s22_v68_emu(HVX_Vector w) {
+    HVX_Vector sign = Q6_V_vand_VV(w, Q6_V_vsplat_R((int32_t)0x80000000u));
+    HVX_Vector abs_w = Q6_Vw_vabs_Vw(w);
+    HVX_Vector lz = Q6_Vuw_vcl0_Vuw(abs_w);
+    HVX_Vector norm = Q6_Vw_vasl_VwVw(abs_w, lz);
+    HVX_Vector mant24 = Q6_Vuw_vlsr_VuwR(norm, 8);
+    HVX_Vector exp_m1 = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(157), lz);
+    HVX_Vector bits = Q6_V_vor_VV(
+        sign,
+        Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(exp_m1, 23), mant24)
+    );
+    HVX_VectorPred p_zero = Q6_Q_vcmp_eq_VwVw(w, Q6_V_vzero());
+    return Q6_V_vmux_QVV(p_zero, Q6_V_vzero(), bits);
+}
+
 static __attribute__((always_inline)) inline HVX_Vector aegon_vsf_from_vw(HVX_Vector w) {
 #if !defined(__hexagon__) || __HVX_ARCH__ >= 73
     return Q6_Vsf_equals_Vw(w);
 #else
-    HVX_Vector lo16 = Q6_V_vand_VV(w, Q6_V_vsplat_R(0x0000FFFF));
-    HVX_Vector hi16 = Q6_Vw_vasr_VwR(w, 16);
-    HVX_Vector hi_u = Q6_V_vxor_VV(
-        Q6_V_vand_VV(hi16, Q6_V_vsplat_R(0x0000FFFF)),
-        Q6_V_vsplat_R(0x00008000)
-    );
-    HVX_Vector c_lo = Q6_V_vsplat_R(0x4B000000);
-    HVX_Vector c_hi_base = Q6_V_vsplat_R(0x53000000);
-    HVX_Vector c_hi_bias = Q6_V_vsplat_R(0x53008000);
-    HVX_Vector f_lo = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_V_vor_VV(c_lo, lo16), c_lo));
-    HVX_Vector f_hi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_V_vor_VV(c_hi_base, hi_u), c_hi_bias));
-    __asm__("" : "+v"(f_lo), "+v"(f_hi));
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(f_hi, f_lo));
+    return aegon_vsf_from_vw_v68_emu(w);
 #endif
 }
 
@@ -154,8 +179,7 @@ static __attribute__((always_inline)) inline HVX_Vector aegon_vsf_from_vw_s22(HV
 #if !defined(__hexagon__) || __HVX_ARCH__ >= 73
     return Q6_Vsf_equals_Vw(w);
 #else
-    HVX_Vector c = Q6_V_vsplat_R(0x4B400000);
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(Q6_Vw_vadd_VwVw(w, c), c));
+    return aegon_vsf_from_vw_s22_v68_emu(w);
 #endif
 }
 

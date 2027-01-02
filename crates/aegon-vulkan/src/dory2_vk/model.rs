@@ -529,8 +529,12 @@ impl Dory2VulkanModel {
     }
 
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
+        if vk_device_shares_system_ram() {
+            let planned = planned_dory2_vulkan_bytes(&weights, max_ctx)?;
+            aegon_core::mem_guard::check_pinned_memory(planned, None)?;
+        }
         let vk = Arc::new(VkContext::new()?);
-        Self::load_with_vk(weights, max_ctx, vk)
+        Self::load_with_vk_checked(weights, max_ctx, vk, false)
     }
 
     pub fn load_with_vk(
@@ -538,12 +542,21 @@ impl Dory2VulkanModel {
         max_ctx: usize,
         vk: Arc<VkContext>,
     ) -> Result<Self, String> {
+        Self::load_with_vk_checked(weights, max_ctx, vk, true)
+    }
+
+    fn load_with_vk_checked(
+        weights: WeightSource,
+        max_ctx: usize,
+        vk: Arc<VkContext>,
+        check_mem: bool,
+    ) -> Result<Self, String> {
         let cfg = weights.load_dory2_config()?;
         validate_dory2_vk_config(&cfg)?;
         if max_ctx == 0 {
             return Err("dory2 max_ctx must be > 0".into());
         }
-        if vk_device_shares_system_ram() {
+        if check_mem && vk_device_shares_system_ram() {
             let planned = planned_dory2_vulkan_bytes(&weights, max_ctx)?;
             aegon_core::mem_guard::check_pinned_memory(planned, None)?;
         }

@@ -310,11 +310,20 @@ pub(crate) fn analyze_vk_fitq_size_classes(
         return None;
     }
     let mut slices: Vec<&[usize]> = Vec::with_capacity(expert_names.len());
+    let mut saw_any_moe = false;
     for en in expert_names {
-        if !en.has_experts || !en.is_fitq() || en.fitq_payload_bytes.len() != num_experts {
+        if !en.has_experts {
+            slices.push(&[]);
+            continue;
+        }
+        saw_any_moe = true;
+        if !en.is_fitq() || en.fitq_payload_bytes.len() != num_experts {
             return None;
         }
         slices.push(&en.fitq_payload_bytes);
+    }
+    if !saw_any_moe {
+        return None;
     }
     analyze_fitq_size_classes(&slices, num_experts, 0)
 }
@@ -3057,6 +3066,22 @@ mod tests {
             ),
         ];
         assert!(analyze_vk_fitq_size_classes(&mixed, 8).is_none());
+
+        let dense_l0 = ExpertNames::dense_placeholder();
+        let l1_p = vec![3000usize, 7000, 11000, 15000];
+        let l2_p = vec![15000usize, 11000, 7000, 3000];
+        let first_moe_1 = vec![
+            dense_l0,
+            ExpertNames::fitq(l1_p, String::new(), String::new(), String::new()),
+            ExpertNames::fitq(l2_p, String::new(), String::new(), String::new()),
+        ];
+        let (info_f1, kc_f1) = analyze_vk_fitq_size_classes(&first_moe_1, 4).unwrap();
+        assert_eq!(info_f1.slot_strides, vec![4096, 8192, 12288, 16384]);
+        assert_eq!(info_f1.total_experts, vec![2, 2, 2, 2]);
+        assert_eq!(info_f1.max_layer_experts, vec![1, 1, 1, 1]);
+        assert_eq!(kc_f1.len(), 12);
+        assert_eq!(&kc_f1[4..8], &[0, 1, 2, 3]);
+        assert_eq!(&kc_f1[8..12], &[3, 2, 1, 0]);
     }
 
     #[test]

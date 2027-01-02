@@ -1480,4 +1480,111 @@ int remote_handle64_close(uint64_t h) {
             state,
             v68_win,
         ));
+
+        let mib = 1024 * 1024u64;
+        let qwen4b_mand = 1341 * mib;
+        let qwen4b_lm = 341 * mib;
+        let s21_avail = Some(2150 * mib);
+        let s21_margin = 768 * mib;
+        assert!(!crate::should_map_optional_dsp_lm_head(
+            qwen4b_mand,
+            qwen4b_lm,
+            reserve,
+            state,
+            state,
+            v75_win,
+            s21_avail,
+            s21_margin,
+        ));
+        assert!(crate::should_map_optional_dsp_lm_head(
+            qwen4b_mand,
+            qwen4b_lm,
+            reserve,
+            state,
+            state,
+            v75_win,
+            Some(6 * 1024 * mib),
+            1536 * mib,
+        ));
+        assert!(!crate::should_map_optional_dsp_lm_head(
+            qwen4b_mand,
+            qwen4b_lm,
+            reserve,
+            state,
+            state,
+            v68_win,
+            Some(6 * 1024 * mib),
+            1536 * mib,
+        ));
+        assert!(crate::should_map_optional_dsp_lm_head(
+            760 * mib,
+            216 * mib,
+            reserve,
+            state,
+            state,
+            v68_win,
+            s21_avail,
+            s21_margin,
+        ));
+        assert!(crate::should_map_optional_dsp_lm_head(
+            qwen4b_mand,
+            qwen4b_lm,
+            reserve,
+            state,
+            state,
+            v75_win,
+            None,
+            s21_margin,
+        ));
+
+        let moe_base = 1000 * mib;
+        let moe_lm = 340 * mib;
+        let moe_min_cache = 256 * mib;
+        let moe_v75_win = hexagon_window_bytes_for_arch(true, Some(0x75));
+        let moe_v68_win = hexagon_window_bytes_for_arch(true, Some(0x68));
+        assert!(qwen35_moe_should_map_optional_dsp_lm_head(
+            moe_base,
+            moe_lm,
+            moe_min_cache,
+            reserve,
+            moe_v75_win,
+            Some(6 * 1024 * mib),
+            1536 * mib,
+        ));
+        assert!(!qwen35_moe_should_map_optional_dsp_lm_head(
+            moe_base,
+            moe_lm,
+            moe_min_cache,
+            reserve,
+            moe_v75_win,
+            Some(2000 * mib),
+            s21_margin,
+        ));
+        assert!(!qwen35_moe_should_map_optional_dsp_lm_head(
+            moe_base,
+            moe_lm,
+            moe_min_cache,
+            reserve,
+            moe_v68_win,
+            Some(6 * 1024 * mib),
+            1536 * mib,
+        ));
+        assert!(qwen35_moe_should_map_optional_dsp_lm_head(
+            moe_base,
+            moe_lm,
+            moe_min_cache,
+            reserve,
+            moe_v75_win,
+            None,
+            s21_margin,
+        ));
+        assert!(!qwen35_moe_should_map_optional_dsp_lm_head(
+            moe_base,
+            0,
+            moe_min_cache,
+            reserve,
+            moe_v75_win,
+            Some(6 * 1024 * mib),
+            1536 * mib,
+        ));
     }

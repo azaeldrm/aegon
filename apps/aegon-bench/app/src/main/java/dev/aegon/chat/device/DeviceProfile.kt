@@ -16,7 +16,17 @@ data class DeviceProfile(
     get() = name.removePrefix("Galaxy ")
 
   companion object {
-    private val HEXAGON_V75_SOCS = setOf("SM8650")
+    private val HEXAGON_NPU_SOCS = setOf(
+      "SM8350",
+      "SM8450",
+      "SM8475",
+      "SM8550",
+      "SM8635",
+      "SM8650",
+      "SM8735",
+      "SM8750",
+      "SM8850",
+    )
     private val RAM_SIZES_GIB = listOf(2, 3, 4, 6, 8, 12, 16, 18, 24, 32)
     private const val GIB = 1024.0 * 1024.0 * 1024.0
 
@@ -41,7 +51,7 @@ data class DeviceProfile(
     fun chipLabel(socModel: String?): String? {
       val soc = socModel?.trim()?.uppercase(Locale.US).orEmpty()
       return when {
-        HEXAGON_V75_SOCS.any { soc.startsWith(it) } -> "Hexagon NPU"
+        HEXAGON_NPU_SOCS.any { soc.startsWith(it) } -> "Hexagon NPU"
         soc.isEmpty() || soc == Build.UNKNOWN.uppercase(Locale.US) -> null
         else -> soc
       }
