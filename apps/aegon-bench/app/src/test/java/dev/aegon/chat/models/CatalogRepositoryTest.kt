@@ -71,7 +71,7 @@ class CatalogRepositoryTest {
     )
     assertFalse(repo.loadCache())
     val state = repo.state.value
-    assertEquals(16, state.presets.size)
+    assertEquals(19, state.presets.size)
     assertFalse(state.isSyncing)
     assertFalse(state.hasSyncedSuccessfully)
     assertNull(state.lastSyncedMs)
@@ -169,7 +169,7 @@ class CatalogRepositoryTest {
       ioDispatcher = Dispatchers.Unconfined,
     )
     assertFalse(repo.loadCache())
-    assertEquals(16, repo.state.value.presets.size)
+    assertEquals(19, repo.state.value.presets.size)
     assertFalse(repo.state.value.hasSyncedSuccessfully)
     assertNull(repo.state.value.lastSyncedMs)
   }
@@ -192,7 +192,7 @@ class CatalogRepositoryTest {
 
     assertFalse(repo.refresh(force = true))
     val state = repo.state.value
-    assertEquals(16, state.presets.size)
+    assertEquals(19, state.presets.size)
     assertFalse(state.isSyncing)
     assertFalse(state.hasSyncedSuccessfully)
     assertNull(state.lastSyncedMs)
@@ -341,12 +341,12 @@ class CatalogRepositoryTest {
   @Test
   fun cacheRoundTripPreservesXsTierAndFormerFileNames() = runTest {
     val xsSlug = "AegonInfer/aegon-xs-6gb-0000"
-    val xsRepo = "AegonInfer/Qwen3.5-4B-XS-aegon"
+    val xsRepo = "AegonInfer/Qwen3.5-9B-XS-aegon"
     val manifest = """{
       "backends":["hexagon","vulkan"],
-      "former_file_names":["Qwen3.5-4B-S.aegon","../bad.aegon","Qwen3.5-4B-old.aegon"],
+      "former_file_names":["Qwen3.5-9B-S.aegon","../bad.aegon","Qwen3.5-9B-old.aegon"],
       "files":[
-        {"path":"Qwen3.5-4B-XS.aegon","kind":"model","profile":"fitq","bytes":2170000000,"sha256":"${sha('e')}"}
+        {"path":"Qwen3.5-9B-XS.aegon","kind":"model","profile":"fitq","bytes":2170000000,"sha256":"${sha('e')}"}
       ]
     }"""
     val client = HuggingFaceCatalogClient(
@@ -382,7 +382,7 @@ class CatalogRepositoryTest {
     assertTrue(reloaded.loadCache())
     val xs = reloaded.state.value.presets.single()
     assertEquals(ModelTier.XS, xs.tier)
-    assertEquals(listOf("Qwen3.5-4B-S.aegon", "Qwen3.5-4B-old.aegon"), xs.formerFileNames)
+    assertEquals(listOf("Qwen3.5-9B-S.aegon", "Qwen3.5-9B-old.aegon"), xs.formerFileNames)
   }
 
   @Test

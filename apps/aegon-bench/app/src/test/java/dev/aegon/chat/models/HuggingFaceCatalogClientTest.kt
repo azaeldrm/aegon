@@ -29,15 +29,19 @@ class HuggingFaceCatalogClientTest {
   private fun sha(ch: Char): String = ch.toString().repeat(64)
 
   private fun collectionsPayload(
+    xsSlug: String? = null,
     sSlug: String = S_SLUG,
     mSlug: String = M_SLUG,
     lSlug: String = L_SLUG,
     extra: String = "",
   ): String = buildString {
     append('[')
-    append("""{"slug":"$sSlug","title":"Aegon S · 6–8 GB phones","items":[{"type":"model","id":"AegonInfer/LFM3-1.7B-S-aegon"}]},""")
-    append("""{"slug":"$mSlug","title":"Aegon M · 12 GB phones","items":[{"type":"model","id":"AegonInfer/Gemma-4-E2B-M-aegon"}]},""")
-    append("""{"slug":"$lSlug","title":"Aegon L · Flagship 12–16 GB+","items":[{"type":"model","id":"AegonInfer/Gemma-4-E4B-L-aegon"}]}""")
+    if (xsSlug != null) {
+      append("""{"slug":"$xsSlug","title":"Aegon XS — 6 GB Phones","items":[{"type":"model","id":"AegonInfer/LFM3-1.7B-XS-aegon"}]},""")
+    }
+    append("""{"slug":"$sSlug","title":"Aegon S — 8 GB Phones","items":[{"type":"model","id":"AegonInfer/Granite-4.2-3B-S-aegon"}]},""")
+    append("""{"slug":"$mSlug","title":"Aegon M — 12 GB Phones","items":[{"type":"model","id":"AegonInfer/Gemma-4-E2B-M-aegon"}]},""")
+    append("""{"slug":"$lSlug","title":"Aegon L — 16 GB+ Flagships","items":[{"type":"model","id":"AegonInfer/Gemma-4-E4B-L-aegon"}]}""")
     if (extra.isNotEmpty()) {
       append(',')
       append(extra)
@@ -57,21 +61,30 @@ class HuggingFaceCatalogClientTest {
     return """{"slug":"$slug","items":[$items]}"""
   }
 
-  private fun defaultTierRoutes(): MutableMap<String, CatalogHttpResponse> = mutableMapOf(
-    HuggingFaceCatalogClient.COLLECTIONS_URL to CatalogHttpResponse(200, collectionsPayload()),
-    "https://huggingface.co/api/collections/$S_SLUG" to CatalogHttpResponse(
-      200,
-      collectionItemsPayload(S_SLUG, S_REPOS),
-    ),
-    "https://huggingface.co/api/collections/$M_SLUG" to CatalogHttpResponse(
-      200,
-      collectionItemsPayload(M_SLUG, M_REPOS),
-    ),
-    "https://huggingface.co/api/collections/$L_SLUG" to CatalogHttpResponse(
-      200,
-      collectionItemsPayload(L_SLUG, L_REPOS),
-    ),
-  )
+  private fun defaultTierRoutes(includeXs: Boolean = true): MutableMap<String, CatalogHttpResponse> = buildMap {
+    put(
+      HuggingFaceCatalogClient.COLLECTIONS_URL,
+      CatalogHttpResponse(200, collectionsPayload(xsSlug = if (includeXs) XS_SLUG else null)),
+    )
+    if (includeXs) {
+      put(
+        "https://huggingface.co/api/collections/$XS_SLUG",
+        CatalogHttpResponse(200, collectionItemsPayload(XS_SLUG, XS_REPOS)),
+      )
+    }
+    put(
+      "https://huggingface.co/api/collections/$S_SLUG",
+      CatalogHttpResponse(200, collectionItemsPayload(S_SLUG, S_REPOS)),
+    )
+    put(
+      "https://huggingface.co/api/collections/$M_SLUG",
+      CatalogHttpResponse(200, collectionItemsPayload(M_SLUG, M_REPOS)),
+    )
+    put(
+      "https://huggingface.co/api/collections/$L_SLUG",
+      CatalogHttpResponse(200, collectionItemsPayload(L_SLUG, L_REPOS)),
+    )
+  }.toMutableMap()
 
   private fun newModelManifest(
     fileName: String,
@@ -124,14 +137,16 @@ class HuggingFaceCatalogClientTest {
     assertTrue(result is CatalogFetchResult.Success)
     val models = (result as CatalogFetchResult.Success).models
 
-    assertEquals(16, models.size)
-    assertEquals(7, models.count { it.tier == ModelTier.S })
+    assertEquals(19, models.size)
+    assertEquals(6, models.count { it.tier == ModelTier.XS })
+    assertEquals(3, models.count { it.tier == ModelTier.S })
     assertEquals(6, models.count { it.tier == ModelTier.M })
-    assertEquals(3, models.count { it.tier == ModelTier.L })
+    assertEquals(4, models.count { it.tier == ModelTier.L })
+    assertTrue(http.requestedUrls.contains("https://huggingface.co/api/collections/$XS_SLUG"))
     assertTrue(http.requestedUrls.contains("https://huggingface.co/api/collections/$S_SLUG"))
     assertTrue(http.requestedUrls.contains("https://huggingface.co/api/collections/$M_SLUG"))
     assertTrue(http.requestedUrls.contains("https://huggingface.co/api/collections/$L_SLUG"))
-    assertEquals(4, http.requestedUrls.size)
+    assertEquals(5, http.requestedUrls.size)
   }
 
   @Test
@@ -145,8 +160,8 @@ class HuggingFaceCatalogClientTest {
       {"type":"dataset","id":"AegonInfer/SomeDataset","position":0},
       {"type":"model","id":"OtherOrg/Gemma-4-E2B-S-aegon","position":1},
       {"type":"model","id":"AegonInfer/../escape","position":2},
-      {"type":"model","id":"AegonInfer/LFM3-1.7B-S-aegon","position":3},
-      {"type":"model","id":"AegonInfer/LFM3-1.7B-S-aegon","position":4}
+      {"type":"model","id":"AegonInfer/Granite-4.2-3B-S-aegon","position":3},
+      {"type":"model","id":"AegonInfer/Granite-4.2-3B-S-aegon","position":4}
     ]}"""
     val http = FakeCatalogHttpClient { url ->
       when (url) {
@@ -159,7 +174,7 @@ class HuggingFaceCatalogClientTest {
     }
 
     val result = HuggingFaceCatalogClient(http).fetchLiveCatalog() as CatalogFetchResult.Success
-    assertEquals(listOf("AegonInfer/LFM3-1.7B-S-aegon"), result.models.map { it.repo })
+    assertEquals(listOf("AegonInfer/Granite-4.2-3B-S-aegon"), result.models.map { it.repo })
     assertFalse(http.requestedUrls.any { it.contains("experiments") })
     assertFalse(http.requestedUrls.any { it.contains("traversal") })
     assertFalse(http.requestedUrls.any { it.contains("OtherOrg") })
@@ -175,7 +190,7 @@ class HuggingFaceCatalogClientTest {
         HuggingFaceCatalogClient.COLLECTIONS_URL -> CatalogHttpResponse(200, collectionsPayload())
         "https://huggingface.co/api/collections/$S_SLUG" -> CatalogHttpResponse(
           200,
-          collectionItemsPayload(S_SLUG, listOf("AegonInfer/LFM3-1.7B-S-aegon")),
+          collectionItemsPayload(S_SLUG, listOf("AegonInfer/Granite-4.2-3B-S-aegon")),
         )
         "https://huggingface.co/api/collections/$M_SLUG" -> CatalogHttpResponse(
           200,
@@ -652,7 +667,7 @@ class HuggingFaceCatalogClientTest {
   @Test
   fun fetchesFourTierCollectionsWithXsBeforeSMLAndHandlesMissingXs() {
     val xsSlug = "AegonInfer/aegon-xs-6gb-phones-0000"
-    val xsRepo = "AegonInfer/Gemma-4-E2B-XS-aegon"
+    val xsRepo = "AegonInfer/Gemma-4-E1B-XS-aegon"
     val fourCollections = """[
       {"slug":"$L_SLUG","title":"Aegon L — 16 GB+ Flagships"},
       {"slug":"$M_SLUG","title":"Aegon M — 12 GB Phones"},
@@ -680,7 +695,7 @@ class HuggingFaceCatalogClientTest {
         )
         "https://huggingface.co/$xsRepo/resolve/main/manifest.json" -> CatalogHttpResponse(
           200,
-          newModelManifest(fileName = "Gemma-4-E2B-XS.aegon", profile = "fitq", bytes = 2_500_000_000L),
+          newModelManifest(fileName = "Gemma-4-E1B-XS.aegon", profile = "fitq", bytes = 1_500_000_000L),
         )
         else -> error("Unexpected URL: $url")
       }
@@ -691,20 +706,20 @@ class HuggingFaceCatalogClientTest {
       listOf(ModelTier.XS, ModelTier.S, ModelTier.M, ModelTier.L),
       resultFour.models.map { it.tier },
     )
-    assertEquals("Gemma-4-E2B", resultFour.models.first().displayName)
+    assertEquals("Gemma-4-E1B", resultFour.models.first().displayName)
     assertEquals(6, resultFour.models.first().minRamGb)
 
     val httpNoXs = FakeCatalogHttpClient { url ->
-      defaultTierRoutes()[url] ?: CatalogHttpResponse(404, "missing")
+      defaultTierRoutes(includeXs = false)[url] ?: CatalogHttpResponse(404, "missing")
     }
     val resultNoXs = HuggingFaceCatalogClient(httpNoXs).fetchLiveCatalog() as CatalogFetchResult.Success
-    assertEquals(16, resultNoXs.models.size)
+    assertEquals(13, resultNoXs.models.size)
     assertEquals(0, resultNoXs.models.count { it.tier == ModelTier.XS })
-    assertEquals(7, resultNoXs.models.count { it.tier == ModelTier.S })
+    assertEquals(3, resultNoXs.models.count { it.tier == ModelTier.S })
     assertEquals(6, resultNoXs.models.count { it.tier == ModelTier.M })
-    assertEquals(3, resultNoXs.models.count { it.tier == ModelTier.L })
+    assertEquals(4, resultNoXs.models.count { it.tier == ModelTier.L })
 
-    val routesWith404Xs = defaultTierRoutes().toMutableMap()
+    val routesWith404Xs = defaultTierRoutes(includeXs = false).toMutableMap()
     routesWith404Xs[HuggingFaceCatalogClient.COLLECTIONS_URL] = CatalogHttpResponse(
       200,
       """[
@@ -718,7 +733,7 @@ class HuggingFaceCatalogClientTest {
       routesWith404Xs[url] ?: CatalogHttpResponse(404, "missing")
     }
     val resultXs404 = HuggingFaceCatalogClient(httpXs404).fetchLiveCatalog() as CatalogFetchResult.Success
-    assertEquals(16, resultXs404.models.size)
+    assertEquals(13, resultXs404.models.size)
     assertEquals(0, resultXs404.models.count { it.tier == ModelTier.XS })
   }
 
@@ -759,30 +774,36 @@ class HuggingFaceCatalogClientTest {
   }
 
   companion object {
-    private const val S_SLUG = "AegonInfer/aegon-s-6-8-gb-phones-0001"
+    private const val XS_SLUG = "AegonInfer/aegon-xs-6-gb-phones-0000"
+    private const val S_SLUG = "AegonInfer/aegon-s-8-gb-phones-0001"
     private const val M_SLUG = "AegonInfer/aegon-m-12-gb-phones-0002"
     private const val L_SLUG = "AegonInfer/aegon-l-flagship-0003"
 
+    private val XS_REPOS = listOf(
+      "AegonInfer/LFM3-1.7B-XS-aegon",
+      "AegonInfer/MiniCPM5-2B-XS-aegon",
+      "AegonInfer/Nemotron-Dory2.0-4B-XS-aegon",
+      "AegonInfer/Qwen3.5-2B-XS-aegon",
+      "AegonInfer/Qwen3.5-4B-XS-aegon",
+      "AegonInfer/Gemma-4-E2B-XS-aegon",
+    )
     private val S_REPOS = listOf(
-      "AegonInfer/LFM3-1.7B-S-aegon",
-      "AegonInfer/MiniCPM5-2B-S-aegon",
-      "AegonInfer/Qwen3.5-2B-S-aegon",
       "AegonInfer/Granite-4.2-3B-S-aegon",
-      "AegonInfer/Qwen3.5-4B-S-aegon",
-      "AegonInfer/Gemma-4-E2B-S-aegon",
-      "AegonInfer/Nemotron-Dory2.0-4B-S-aegon",
+      "AegonInfer/Gemma-4-E4B-S-aegon",
+      "AegonInfer/MiniCPM5-15B-A2.5B-S-aegon",
     )
     private val M_REPOS = listOf(
       "AegonInfer/Nemotron-Dory2.0-4B-M-aegon",
       "AegonInfer/Gemma-4-E2B-M-aegon",
       "AegonInfer/Granite-4.2-8B-M-aegon",
       "AegonInfer/Qwen3.5-4B-M-aegon",
-      "AegonInfer/Gemma-4-E4B-M-aegon",
+      "AegonInfer/MiniCPM5-15B-A2.5B-M-aegon",
       "AegonInfer/Qwen4-35B-A3B-M-aegon",
     )
     private val L_REPOS = listOf(
       "AegonInfer/Gemma-4-E4B-L-aegon",
       "AegonInfer/Granite-4.2-8B-L-aegon",
+      "AegonInfer/MiniCPM5-15B-A2.5B-L-aegon",
       "AegonInfer/Qwen4-35B-A3B-L-aegon",
     )
   }

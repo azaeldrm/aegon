@@ -124,7 +124,7 @@ abstract class VerifyDspAssetTask : DefaultTask() {
 val sdkVersion: String =
   (project.findProperty("aegonVersion") as? String)?.trim()?.takeIf { it.isNotEmpty() }
     ?: (project.findProperty("VERSION_NAME") as? String)?.trim()?.takeIf { it.isNotEmpty() }
-    ?: "0.3.1"
+    ?: "0.3.2"
 
 group = "dev.aegoninfer"
 version = sdkVersion

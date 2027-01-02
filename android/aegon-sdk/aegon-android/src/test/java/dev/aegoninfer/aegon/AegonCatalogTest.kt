@@ -13,7 +13,7 @@ class AegonCatalogTest {
 
     @Test
     fun everyModelHasCompleteDownloadDetails() {
-        assertEquals(16, AegonCatalog.models.size)
+        assertEquals(19, AegonCatalog.models.size)
         assertEquals(AegonCatalog.models.size, AegonCatalog.models.map { it.id }.toSet().size)
         for (model in AegonCatalog.models) {
             assertTrue(model.id, model.repo.endsWith("-${model.tier}-aegon"))
@@ -40,43 +40,57 @@ class AegonCatalogTest {
         assertNotNull(AegonCatalog.find("gemma-4-e2b")?.drafter)
         assertNull(AegonCatalog.find("minicpm5-2b")?.drafter)
 
-        val qwen4bS = requireNotNull(AegonCatalog.find("qwen3.5-4b-s"))
-        assertEquals("fitq", qwen4bS.quant)
-        assertEquals("S", qwen4bS.tier)
-        assertEquals("Qwen3.5-4B-S.aegon", qwen4bS.fileName)
-        assertEquals("AegonInfer/Qwen3.5-4B-S-aegon", qwen4bS.repo)
-        assertEquals(2, qwen4bS.archId)
-        assertTrue(qwen4bS.hasVision)
-        assertFalse(qwen4bS.isMoE)
-        assertFalse(qwen4bS.vulkanOnly)
+        val qwen4bXs = requireNotNull(AegonCatalog.find("qwen3.5-4b-xs"))
+        assertEquals("fitq", qwen4bXs.quant)
+        assertEquals("XS", qwen4bXs.tier)
+        assertEquals("Qwen3.5-4B-XS.aegon", qwen4bXs.fileName)
+        assertEquals("AegonInfer/Qwen3.5-4B-XS-aegon", qwen4bXs.repo)
+        assertEquals(2, qwen4bXs.archId)
+        assertTrue(qwen4bXs.hasVision)
+        assertFalse(qwen4bXs.isMoE)
+        assertFalse(qwen4bXs.vulkanOnly)
 
-        val gemmaE2bS = requireNotNull(AegonCatalog.find("gemma-4-e2b-s"))
-        assertEquals("fitq", gemmaE2bS.quant)
-        assertEquals("S", gemmaE2bS.tier)
-        assertEquals("Gemma-4-E2B-S.aegon", gemmaE2bS.fileName)
-        assertEquals("AegonInfer/Gemma-4-E2B-S-aegon", gemmaE2bS.repo)
-        assertEquals(1, gemmaE2bS.archId)
-        assertTrue(gemmaE2bS.hasVision)
-        assertFalse(gemmaE2bS.isMoE)
+        val gemmaE2bXs = requireNotNull(AegonCatalog.find("gemma-4-e2b-xs"))
+        assertEquals("fitq", gemmaE2bXs.quant)
+        assertEquals("XS", gemmaE2bXs.tier)
+        assertEquals("Gemma-4-E2B-XS.aegon", gemmaE2bXs.fileName)
+        assertEquals("AegonInfer/Gemma-4-E2B-XS-aegon", gemmaE2bXs.repo)
+        assertEquals(1, gemmaE2bXs.archId)
+        assertTrue(gemmaE2bXs.hasVision)
+        assertFalse(gemmaE2bXs.isMoE)
 
-        val dory2S = requireNotNull(AegonCatalog.find("nemotron-dory2.0-4b-s"))
-        assertEquals("fitq", dory2S.quant)
-        assertEquals("S", dory2S.tier)
-        assertEquals("Nemotron-Dory2.0-4B-S.aegon", dory2S.fileName)
-        assertEquals("AegonInfer/Nemotron-Dory2.0-4B-S-aegon", dory2S.repo)
-        assertEquals(5, dory2S.archId)
-        assertTrue(dory2S.supportsLoops)
-        assertFalse(dory2S.hasVision)
+        val dory2Xs = requireNotNull(AegonCatalog.find("nemotron-dory2.0-4b-xs"))
+        assertEquals("fitq", dory2Xs.quant)
+        assertEquals("XS", dory2Xs.tier)
+        assertEquals("Nemotron-Dory2.0-4B-XS.aegon", dory2Xs.fileName)
+        assertEquals("AegonInfer/Nemotron-Dory2.0-4B-XS-aegon", dory2Xs.repo)
+        assertEquals(5, dory2Xs.archId)
+        assertTrue(dory2Xs.supportsLoops)
+        assertFalse(dory2Xs.hasVision)
 
-        val gemmaE4bM = requireNotNull(AegonCatalog.find("gemma-4-e4b-m"))
-        assertEquals("fitq", gemmaE4bM.quant)
-        assertEquals("M", gemmaE4bM.tier)
-        assertEquals("Gemma-4-E4B-M.aegon", gemmaE4bM.fileName)
-        assertEquals("AegonInfer/Gemma-4-E4B-M-aegon", gemmaE4bM.repo)
-        assertEquals(1, gemmaE4bM.archId)
-        assertEquals(8, gemmaE4bM.minRamGb)
-        assertTrue(gemmaE4bM.hasVision)
-        assertFalse(gemmaE4bM.isMoE)
+        val gemmaE4bS = requireNotNull(AegonCatalog.find("gemma-4-e4b-s"))
+        assertEquals("fitq", gemmaE4bS.quant)
+        assertEquals("S", gemmaE4bS.tier)
+        assertEquals("Gemma-4-E4B-S.aegon", gemmaE4bS.fileName)
+        assertEquals("AegonInfer/Gemma-4-E4B-S-aegon", gemmaE4bS.repo)
+        assertEquals(1, gemmaE4bS.archId)
+        assertEquals(8, gemmaE4bS.minRamGb)
+        assertTrue(gemmaE4bS.hasVision)
+        assertFalse(gemmaE4bS.isMoE)
+
+        for ((id, tier, ram) in listOf(
+            Triple("minicpm5-15b-a2.5b-s", "S", 8),
+            Triple("minicpm5-15b-a2.5b-m", "M", 12),
+            Triple("minicpm5-15b-a2.5b-l", "L", 16),
+        )) {
+            val mc = requireNotNull(AegonCatalog.find(id))
+            assertEquals("fitq", mc.quant)
+            assertEquals(tier, mc.tier)
+            assertEquals(ram, mc.minRamGb)
+            assertEquals(4, mc.archId)
+            assertTrue(mc.isMoE)
+            assertFalse(mc.vulkanOnly)
+        }
 
         val dory2 = requireNotNull(AegonCatalog.find("nemotron-dory2.0-4b"))
         assertEquals("q4", dory2.quant)
@@ -123,11 +137,11 @@ class AegonCatalogTest {
         val expected = mapOf(
             0L to "lfm3-1.7b",
             3_700_000_000L to "lfm3-1.7b",
-            5_600_000_000L to "gemma-4-e2b-s",
-            7_600_000_000L to "gemma-4-e2b-s",
-            8_589_934_592L to "gemma-4-e2b-s",
-            11_400_000_000L to "gemma-4-e4b-m",
-            12_884_901_888L to "gemma-4-e4b-m",
+            5_600_000_000L to "gemma-4-e2b-xs",
+            7_600_000_000L to "gemma-4-e4b-s",
+            8_589_934_592L to "gemma-4-e4b-s",
+            11_400_000_000L to "qwen3.5-4b",
+            12_884_901_888L to "qwen3.5-4b",
             15_600_000_000L to "gemma-4-e4b",
             24_000_000_000L to "gemma-4-e4b",
             Long.MAX_VALUE to "gemma-4-e4b",

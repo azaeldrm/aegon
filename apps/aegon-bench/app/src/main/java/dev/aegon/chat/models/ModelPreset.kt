@@ -225,11 +225,11 @@ object ModelCatalog {
     "qwen3.5-2b" to 12_288L,
     "granite-4.2-3b" to 81_920L,
     "gemma-4-e2b" to 6_144L,
-    "gemma-4-e2b-s" to 6_144L,
+    "gemma-4-e2b-xs" to 6_144L,
     "qwen3.5-4b" to 32_768L,
-    "qwen3.5-4b-s" to 32_768L,
+    "qwen3.5-4b-xs" to 32_768L,
     "gemma-4-e4b" to 16_384L,
-    "gemma-4-e4b-m" to 16_384L,
+    "gemma-4-e4b-s" to 16_384L,
     "granite-4.2-8b" to 163_840L,
     "granite-4.2-8b-m" to 163_840L,
   )
@@ -296,6 +296,7 @@ object ModelCatalog {
       repo = model.repo,
       activeRamBytes = ACTIVE_RAM_BYTES[model.id],
       isSupportedFamily = true,
+      formerFileNames = model.formerFileNames,
     )
   }
 
@@ -303,19 +304,22 @@ object ModelCatalog {
 
   val LFM3_1_7B: ModelPreset = byId("lfm3-1.7b")!!
   val MINICPM5_2B: ModelPreset = byId("minicpm5-2b")!!
+  val NEMOTRON_DORY2_4B_XS: ModelPreset = byId("nemotron-dory2.0-4b-xs")!!
   val QWEN_35_2B: ModelPreset = byId("qwen3.5-2b")!!
+  val QWEN_35_4B_XS: ModelPreset = byId("qwen3.5-4b-xs")!!
+  val GEMMA_4_E2B_XS: ModelPreset = byId("gemma-4-e2b-xs")!!
   val GRANITE_42_3B: ModelPreset = byId("granite-4.2-3b")!!
-  val QWEN_35_4B_S: ModelPreset = byId("qwen3.5-4b-s")!!
-  val GEMMA_4_E2B_S: ModelPreset = byId("gemma-4-e2b-s")!!
-  val NEMOTRON_DORY2_4B_S: ModelPreset = byId("nemotron-dory2.0-4b-s")!!
+  val GEMMA_4_E4B_S: ModelPreset = byId("gemma-4-e4b-s")!!
+  val MINICPM5_15B_A2_5B_S: ModelPreset = byId("minicpm5-15b-a2.5b-s")!!
   val NEMOTRON_DORY2_4B: ModelPreset = byId("nemotron-dory2.0-4b")!!
   val GEMMA_4_E2B: ModelPreset = byId("gemma-4-e2b")!!
   val GRANITE_42_8B_M: ModelPreset = byId("granite-4.2-8b-m")!!
   val QWEN_35_4B: ModelPreset = byId("qwen3.5-4b")!!
-  val GEMMA_4_E4B_M: ModelPreset = byId("gemma-4-e4b-m")!!
+  val MINICPM5_15B_A2_5B_M: ModelPreset = byId("minicpm5-15b-a2.5b-m")!!
   val QWEN4_35B_A3B_M: ModelPreset = byId("qwen4-35b-a3b-m")!!
   val GEMMA_4_E4B: ModelPreset = byId("gemma-4-e4b")!!
   val GRANITE_42_8B: ModelPreset = byId("granite-4.2-8b")!!
+  val MINICPM5_15B_A2_5B_L: ModelPreset = byId("minicpm5-15b-a2.5b-l")!!
   val QWEN4_35B_A3B: ModelPreset = byId("qwen4-35b-a3b")!!
 
   fun byId(id: String): ModelPreset? = presets.firstOrNull { it.id == id }

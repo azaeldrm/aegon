@@ -230,10 +230,10 @@ class ModelsScreensTest {
   @Test
   fun flip4ShowsHiddenNoteEmptyTierAndRevealsRamTags() {
     harness.interact({ Models(SampleData.noModels, ModelsPage.BROWSE, flip4) }) {
-      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("8 more models need more RAM."))
-      rule.onNodeWithText("8 more models need more RAM.").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("10 more models need more RAM."))
+      rule.onNodeWithText("10 more models need more RAM.").assertIsDisplayed()
       rule.onNodeWithText("Show").performClick()
-      assertTrue(rule.onAllNodesWithText("8 more models need more RAM.").fetchSemanticsNodes().isEmpty())
+      assertTrue(rule.onAllNodesWithText("10 more models need more RAM.").fetchSemanticsNodes().isEmpty())
       rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Needs 12 GB RAM"))
       assertTrue(rule.onAllNodesWithText("Needs 12 GB RAM").fetchSemanticsNodes().isNotEmpty())
     }
@@ -247,12 +247,21 @@ class ModelsScreensTest {
   }
 
   @Test
-  fun s21FeShowsFourFittingModelsAndHiddenNote() {
+  fun s21FeShowsSixFittingModelsAndHiddenNote() {
     harness.interact({ Models(SampleData.noModels, ModelsPage.BROWSE, s21Fe) }) {
-      rule.onNodeWithText("12 more models need more RAM.").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("13 more models need more RAM."))
+      rule.onNodeWithText("13 more models need more RAM.").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("lfm3-1.7b"))
       rule.onNodeWithText("lfm3-1.7b").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("minicpm5-2b"))
+      rule.onNodeWithText("minicpm5-2b").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("nemotron-dory2.0-4b"))
       rule.onNodeWithText("nemotron-dory2.0-4b").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("qwen3.5-2b"))
+      rule.onNodeWithText("qwen3.5-2b").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("qwen3.5-4b"))
       rule.onNodeWithText("qwen3.5-4b").assertIsDisplayed()
+      rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("gemma-4-e2b"))
       rule.onNodeWithText("gemma-4-e2b").assertIsDisplayed()
     }
   }
@@ -611,7 +620,7 @@ class ModelsScreensTest {
 
   @Test
   fun browseDescriptionsCoverMovedTierIdsAndMinicpm15b() {
-    val base = ModelCatalog.GEMMA_4_E2B_S
+    val base = ModelCatalog.GEMMA_4_E2B_XS
     val expected = mapOf(
       "lfm3-1.7b-xs" to "Liquid LFM3 · fastest replies",
       "minicpm5-2b-xs" to "OpenBMB MiniCPM5 · compact",

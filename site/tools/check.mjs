@@ -26,17 +26,24 @@ const DOC_VERSION = fs.readFileSync(path.join(site, "docs.html"), "utf8").match(
 if (!/^\d+\.\d+\.\d+[\w.-]*$/.test(DOC_VERSION)) throw new Error(`invalid docs.html data-version: ${DOC_VERSION}`);
 const EXPECTED_FOOTER = `All documentation|v${DOC_VERSION} downloads|Source on GitHub|MIT licence`;
 const EXPECTED_CATALOG = [
-  ["LFM3-1.7B", "lfm3-1.7b", "S", "6 GB", "0.98 GB", "NPU, GPU or CPU"],
-  ["MiniCPM5-2B", "minicpm5-2b", "S", "8 GB", "1.42 GB", "NPU, GPU or CPU"],
-  ["Qwen3.5-2B", "qwen3.5-2b", "S", "8 GB", "1.73 GB", "NPU, GPU or CPU"],
+  ["LFM3-1.7B", "lfm3-1.7b", "XS", "6 GB", "0.98 GB", "NPU, GPU or CPU"],
+  ["MiniCPM5-2B", "minicpm5-2b", "XS", "6 GB", "1.42 GB", "NPU, GPU or CPU"],
+  ["Nemotron-Dory2.0-4B (XS)", "nemotron-dory2.0-4b-xs", "XS", "6 GB", "1.49 GB", "NPU, GPU or CPU"],
+  ["Qwen3.5-2B", "qwen3.5-2b", "XS", "6 GB", "1.73 GB", "NPU, GPU or CPU"],
+  ["Qwen3.5-4B (XS)", "qwen3.5-4b-xs", "XS", "6 GB", "2.17 GB", "NPU, GPU or CPU"],
+  ["Gemma 4 E2B (XS)", "gemma-4-e2b-xs", "XS", "6 GB", "2.50 GB", "NPU, GPU or CPU"],
   ["Granite 4.2 3B", "granite-4.2-3b", "S", "8 GB", "2.06 GB", "NPU, GPU or CPU"],
+  ["Gemma 4 E4B (S)", "gemma-4-e4b-s", "S", "8 GB", "3.58 GB", "NPU, GPU or CPU"],
+  ["MiniCPM5-15B-A2.5B (S)", "minicpm5-15b-a2.5b-s", "S", "8 GB", "4.38 GB", "NPU, GPU or CPU"],
   ["Nemotron-Dory2.0-4B", "nemotron-dory2.0-4b", "M", "12 GB", "2.28 GB", "NPU, GPU or CPU"],
   ["Gemma 4 E2B", "gemma-4-e2b", "M", "12 GB", "2.95 GB", "NPU, GPU or CPU"],
   ["Granite 4.2 8B (M)", "granite-4.2-8b-m", "M", "12 GB", "2.96 GB", "NPU, GPU or CPU"],
   ["Qwen3.5-4B", "qwen3.5-4b", "M", "12 GB", "3.06 GB", "NPU, GPU or CPU"],
+  ["MiniCPM5-15B-A2.5B (M)", "minicpm5-15b-a2.5b-m", "M", "12 GB", "5.40 GB", "NPU, GPU or CPU"],
+  ["Qwen4-35B-A3B (M)", "qwen4-35b-a3b-m", "M", "12 GB", "17.3 GB", "NPU, GPU or CPU"],
   ["Gemma 4 E4B", "gemma-4-e4b", "L", "12 GB", "4.55 GB", "NPU, GPU or CPU"],
   ["Granite 4.2 8B", "granite-4.2-8b", "L", "12 GB", "4.95 GB", "GPU or CPU"],
-  ["Qwen4-35B-A3B (M)", "qwen4-35b-a3b-m", "M", "12 GB", "17.3 GB", "NPU, GPU or CPU"],
+  ["MiniCPM5-15B-A2.5B (L)", "minicpm5-15b-a2.5b-l", "L", "16 GB", "6.84 GB", "NPU, GPU or CPU"],
   ["Qwen4-35B-A3B", "qwen4-35b-a3b", "L", "12 GB", "18.5 GB", "NPU, GPU or CPU"],
 ];
 const TYPES = { html: "text/html; charset=utf-8", css: "text/css", js: "text/javascript", svg: "image/svg+xml", webp: "image/webp", woff2: "font/woff2", apk: "application/vnd.android.package-archive", txt: "text/plain" };
@@ -707,13 +714,13 @@ for (const theme of ["dark", "light"]) cases.push([`first frames ${theme}`, asyn
   return bad;
 }]);
 
-cases.push(["docs and index use uniform -S/-M/-L model URLs and filenames", async () => {
+cases.push(["docs and index use uniform -XS/-S/-M/-L model URLs and filenames", async () => {
   const bad = [];
   const docsHtml = fs.readFileSync(path.join(site, "docs.html"), "utf8");
   const indexHtml = fs.readFileSync(path.join(site, "index.html"), "utf8");
-  const wantUrl = "https://huggingface.co/AegonInfer/Qwen3.5-2B-S-aegon/resolve/main/Qwen3.5-2B-S.aegon";
+  const wantUrl = "https://huggingface.co/AegonInfer/Qwen3.5-2B-XS-aegon/resolve/main/Qwen3.5-2B-XS.aegon";
   if (!docsHtml.includes(wantUrl)) bad.push(`docs.html missing ${wantUrl}`);
-  if (!indexHtml.includes('"Qwen3.5-2B-S.aegon"')) bad.push('index.html missing "Qwen3.5-2B-S.aegon"');
+  if (!indexHtml.includes('"Qwen3.5-2B-XS.aegon"')) bad.push('index.html missing "Qwen3.5-2B-XS.aegon"');
   for (const name of ["index.html", "benchmarks.html", "docs.html"]) {
     const html = fs.readFileSync(path.join(site, name), "utf8");
     if (/-q4\.aegon|-fitq\.aegon/.test(html)) bad.push(`${name} contains stale -q4.aegon or -fitq.aegon`);

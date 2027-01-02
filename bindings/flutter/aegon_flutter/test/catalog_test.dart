@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   group('catalog', () {
     test('exposes models and published subset consistently', () {
-      expect(aegonModels.length, 16);
+      expect(aegonModels.length, 19);
       expect(aegonModels, isNotEmpty);
       expect(
         publishedModels,
@@ -36,39 +36,58 @@ void main() {
       expect(granite8b!.vulkanOnly, isTrue);
       expect(granite8b.drafter, isNull);
 
-      final AegonModelSpec? qwen35_4bS = findModel('qwen3.5-4b-s');
-      expect(qwen35_4bS, isNotNull);
-      expect(qwen35_4bS!.quant, 'fitq');
-      expect(qwen35_4bS.tier, 'S');
-      expect(qwen35_4bS.repo, 'AegonInfer/Qwen3.5-4B-S-aegon');
-      expect(qwen35_4bS.fileName, 'Qwen3.5-4B-S.aegon');
-      expect(qwen35_4bS.hasVision, isTrue);
+      final AegonModelSpec? qwen35_4bXs = findModel('qwen3.5-4b-xs');
+      expect(qwen35_4bXs, isNotNull);
+      expect(qwen35_4bXs!.quant, 'fitq');
+      expect(qwen35_4bXs.tier, 'XS');
+      expect(qwen35_4bXs.repo, 'AegonInfer/Qwen3.5-4B-XS-aegon');
+      expect(qwen35_4bXs.fileName, 'Qwen3.5-4B-XS.aegon');
+      expect(qwen35_4bXs.hasVision, isTrue);
 
-      final AegonModelSpec? gemmaE2bS = findModel('gemma-4-e2b-s');
-      expect(gemmaE2bS, isNotNull);
-      expect(gemmaE2bS!.quant, 'fitq');
-      expect(gemmaE2bS.tier, 'S');
-      expect(gemmaE2bS.repo, 'AegonInfer/Gemma-4-E2B-S-aegon');
-      expect(gemmaE2bS.fileName, 'Gemma-4-E2B-S.aegon');
-      expect(gemmaE2bS.hasVision, isTrue);
+      final AegonModelSpec? gemmaE2bXs = findModel('gemma-4-e2b-xs');
+      expect(gemmaE2bXs, isNotNull);
+      expect(gemmaE2bXs!.quant, 'fitq');
+      expect(gemmaE2bXs.tier, 'XS');
+      expect(gemmaE2bXs.repo, 'AegonInfer/Gemma-4-E2B-XS-aegon');
+      expect(gemmaE2bXs.fileName, 'Gemma-4-E2B-XS.aegon');
+      expect(gemmaE2bXs.hasVision, isTrue);
 
-      final AegonModelSpec? dory2S = findModel('nemotron-dory2.0-4b-s');
-      expect(dory2S, isNotNull);
-      expect(dory2S!.quant, 'fitq');
-      expect(dory2S.tier, 'S');
-      expect(dory2S.repo, 'AegonInfer/Nemotron-Dory2.0-4B-S-aegon');
-      expect(dory2S.fileName, 'Nemotron-Dory2.0-4B-S.aegon');
-      expect(dory2S.archId, 5);
-      expect(dory2S.supportsLoops, isTrue);
+      final AegonModelSpec? dory2Xs = findModel('nemotron-dory2.0-4b-xs');
+      expect(dory2Xs, isNotNull);
+      expect(dory2Xs!.quant, 'fitq');
+      expect(dory2Xs.tier, 'XS');
+      expect(dory2Xs.repo, 'AegonInfer/Nemotron-Dory2.0-4B-XS-aegon');
+      expect(dory2Xs.fileName, 'Nemotron-Dory2.0-4B-XS.aegon');
+      expect(dory2Xs.archId, 5);
+      expect(dory2Xs.supportsLoops, isTrue);
 
-      final AegonModelSpec? gemmaE4bM = findModel('gemma-4-e4b-m');
-      expect(gemmaE4bM, isNotNull);
-      expect(gemmaE4bM!.quant, 'fitq');
-      expect(gemmaE4bM.tier, 'M');
-      expect(gemmaE4bM.repo, 'AegonInfer/Gemma-4-E4B-M-aegon');
-      expect(gemmaE4bM.fileName, 'Gemma-4-E4B-M.aegon');
-      expect(gemmaE4bM.minRamGb, 8);
-      expect(gemmaE4bM.hasVision, isTrue);
+      final AegonModelSpec? gemmaE4bS = findModel('gemma-4-e4b-s');
+      expect(gemmaE4bS, isNotNull);
+      expect(gemmaE4bS!.quant, 'fitq');
+      expect(gemmaE4bS.tier, 'S');
+      expect(gemmaE4bS.repo, 'AegonInfer/Gemma-4-E4B-S-aegon');
+      expect(gemmaE4bS.fileName, 'Gemma-4-E4B-S.aegon');
+      expect(gemmaE4bS.minRamGb, 8);
+      expect(gemmaE4bS.hasVision, isTrue);
+
+      final AegonModelSpec? minicpm15S = findModel('minicpm5-15b-a2.5b-s');
+      expect(minicpm15S, isNotNull);
+      expect(minicpm15S!.quant, 'fitq');
+      expect(minicpm15S.tier, 'S');
+      expect(minicpm15S.minRamGb, 8);
+      expect(minicpm15S.isMoE, isTrue);
+
+      final AegonModelSpec? minicpm15M = findModel('minicpm5-15b-a2.5b-m');
+      expect(minicpm15M, isNotNull);
+      expect(minicpm15M!.tier, 'M');
+      expect(minicpm15M.minRamGb, 12);
+      expect(minicpm15M.isMoE, isTrue);
+
+      final AegonModelSpec? minicpm15L = findModel('minicpm5-15b-a2.5b-l');
+      expect(minicpm15L, isNotNull);
+      expect(minicpm15L!.tier, 'L');
+      expect(minicpm15L.minRamGb, 16);
+      expect(minicpm15L.isMoE, isTrue);
 
       final AegonModelSpec? dory2 = findModel('nemotron-dory2.0-4b');
       expect(dory2, isNotNull);
@@ -110,17 +129,17 @@ void main() {
         const int gib = 1024 * 1024 * 1024;
         expect(recommendedModel(0).id, 'lfm3-1.7b');
         expect(recommendedModel(4 * gib).id, 'lfm3-1.7b');
-        expect(recommendedModel(6 * gib).id, 'gemma-4-e2b-s');
-        expect(recommendedModel(8 * gib).id, 'gemma-4-e2b-s');
-        expect(recommendedModel(12 * gib).id, 'gemma-4-e4b-m');
+        expect(recommendedModel(6 * gib).id, 'gemma-4-e2b-xs');
+        expect(recommendedModel(8 * gib).id, 'gemma-4-e4b-s');
+        expect(recommendedModel(12 * gib).id, 'qwen3.5-4b');
         expect(recommendedModel(16 * gib).id, 'gemma-4-e4b');
         expect(recommendedModel(24 * gib).id, 'gemma-4-e4b');
 
         expect(recommendedModel(0, hasHexagon: false).id, 'lfm3-1.7b');
-        expect(recommendedModel(8 * gib, hasHexagon: false).id, 'gemma-4-e2b-s');
+        expect(recommendedModel(8 * gib, hasHexagon: false).id, 'gemma-4-e4b-s');
         expect(
           recommendedModel(12 * gib, hasHexagon: false).id,
-          'gemma-4-e4b-m',
+          'qwen3.5-4b',
         );
         expect(recommendedModel(16 * gib, hasHexagon: false).id, 'gemma-4-e4b');
 

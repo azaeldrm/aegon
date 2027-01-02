@@ -15,8 +15,8 @@ android {
     applicationId = "dev.aegoninfer.bench"
     minSdk = 31
     targetSdk = 36
-    versionCode = (project.findProperty("aegonVersionCode") as? String)?.toIntOrNull() ?: 4
-    versionName = (project.findProperty("aegonVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.3.1"
+    versionCode = (project.findProperty("aegonVersionCode") as? String)?.toIntOrNull() ?: 5
+    versionName = (project.findProperty("aegonVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.3.2"
     ndk { abiFilters += "arm64-v8a" }
 
     externalNativeBuild {

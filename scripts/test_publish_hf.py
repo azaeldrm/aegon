@@ -351,9 +351,9 @@ class PublishHfValidationTest(unittest.TestCase):
                     p_bad_dtype, expected_arch_id=3, profile="q4", expect_vision=False
                 )
 
-    def test_select_models_defaults_to_all_16_and_matches_catalog(self) -> None:
+    def test_select_models_defaults_to_all_19_and_matches_catalog(self) -> None:
         all_models = publish_hf.select_models()
-        self.assertGreaterEqual(len(all_models), 16)
+        self.assertEqual(len(all_models), 19)
         self.assertEqual(all_models, list(publish_hf.MODEL_REGISTRY))
 
         catalog = _load_catalog_by_id()
@@ -368,6 +368,7 @@ class PublishHfValidationTest(unittest.TestCase):
             self.assertEqual(entry.supports_loops, model["supportsLoops"], entry.id)
             self.assertEqual(entry.vision is not None, model["hasVision"], entry.id)
             self.assertEqual(entry.backends == ("vulkan",), model["vulkanOnly"], entry.id)
+            self.assertEqual(list(entry.former_file_names), model.get("formerFileNames", []), entry.id)
             drafter = model.get("drafter")
             if drafter is None:
                 self.assertIsNone(entry.drafter, entry.id)
@@ -533,7 +534,7 @@ class PublishHfValidationTest(unittest.TestCase):
         self.assertGreaterEqual(pair_edges, 12)
         self.assertEqual(pair_edges % 2, 0)
 
-    def test_all_16_manifests_have_rich_schema_and_exact_catalog_hashes(self) -> None:
+    def test_all_19_manifests_have_rich_schema_and_exact_catalog_hashes(self) -> None:
         catalog = _load_catalog_by_id()
         required_keys = {
             "schema",
@@ -559,7 +560,12 @@ class PublishHfValidationTest(unittest.TestCase):
                 validated_files=vfiles,
                 upstream_revision=entry.upstream_revision,
             )
-            self.assertEqual(set(manifest), required_keys, entry.id)
+            expected_keys = set(required_keys)
+            if entry.former_file_names:
+                expected_keys.add("former_file_names")
+            self.assertEqual(set(manifest), expected_keys, entry.id)
+            if entry.former_file_names:
+                self.assertEqual(manifest["former_file_names"], list(entry.former_file_names), entry.id)
             self.assertEqual(manifest["schema"], 1, entry.id)
             self.assertEqual(manifest["repo"], model["repo"], entry.id)
             self.assertEqual(manifest["tier"], model["tier"], entry.id)
@@ -588,8 +594,8 @@ class PublishHfValidationTest(unittest.TestCase):
         entry = publish_hf.select_models(["lfm3-1.7b"])[0]
         vfiles = [
             publish_hf.ValidatedFile(
-                relpath="LFM3-1.7B-S.aegon",
-                local_path=Path("/tmp/LFM3-1.7B-S.aegon"),
+                relpath="LFM3-1.7B-XS.aegon",
+                local_path=Path("/tmp/LFM3-1.7B-XS.aegon"),
                 size=100,
                 sha256="a" * 64,
                 git_blob_sha1="0" * 40,
@@ -615,7 +621,7 @@ class PublishHfValidationTest(unittest.TestCase):
         ]
         prep = publish_hf.PreparedRepo(
             entry=entry,
-            full_repo_id="AegonInfer/LFM3-1.7B-S-aegon",
+            full_repo_id="AegonInfer/LFM3-1.7B-XS-aegon",
             artifacts_repo_dir=Path("/tmp/in"),
             out_repo_dir=Path("/tmp/out"),
             validated_files=vfiles,
@@ -639,7 +645,7 @@ class PublishHfValidationTest(unittest.TestCase):
                 "manifest.json",
                 "drafter/config.json",
                 "drafter/model.safetensors",
-                "LFM3-1.7B-S.aegon",
+                "LFM3-1.7B-XS.aegon",
             ],
         )
 

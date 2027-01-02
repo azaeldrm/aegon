@@ -129,7 +129,7 @@ final class AegonModelSpec {
   /// Whether the model supports a configurable loop count.
   final bool supportsLoops;
 
-  /// Phone class the model runs comfortably on: `S` (up to 8 GB), `M` (12 GB) or `L` (16 GB+).
+  /// Phone class the model runs comfortably on: `XS` (6 GB), `S` (8 GB), `M` (12 GB) or `L` (16 GB+).
   final String tier;
 
   /// Whether the files can be downloaded publicly.
@@ -165,6 +165,7 @@ AegonModelSpec? findModel(String id) {
 int _tierRamGb(String tier) => switch (tier) {
   'L' => 16,
   'M' => 12,
+  'S' => 8,
   _ => 0,
 };
 

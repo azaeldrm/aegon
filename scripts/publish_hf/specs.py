@@ -83,6 +83,7 @@ class ModelEntry:
     backend_notes: str | None
     extra_tags: tuple[str, ...] = ()
     siblings: tuple[SiblingTierSpec, ...] = ()
+    former_file_names: tuple[str, ...] = ()
 
 
 APACHE_2_0 = LicenseSpec(
@@ -112,9 +113,9 @@ OPENMDW_1_1 = LicenseSpec(
 MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ModelEntry(
         id="lfm3-1.7b",
-        repo_name="LFM3-1.7B-S-aegon",
+        repo_name="LFM3-1.7B-XS-aegon",
         display_name="LFM3-1.7B",
-        tier="S",
+        tier="XS",
         family="lfm3",
         min_ram_gb=6,
         is_moe=False,
@@ -136,7 +137,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "hidden size 2048, vocab 128,000) with companion DSpark speculative drafter."
         ),
         expected_arch_id=4,
-        files={"q4": "LFM3-1.7B-S.aegon"},
+        files={"q4": "LFM3-1.7B-XS.aegon"},
         drafter=DrafterSpec(
             kind="lfm3_dspark",
             config_relpath="drafter/config.json",
@@ -150,14 +151,15 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
+        former_file_names=("LFM3-1.7B-S.aegon",),
     ),
     ModelEntry(
         id="minicpm5-2b",
-        repo_name="MiniCPM5-2B-S-aegon",
+        repo_name="MiniCPM5-2B-XS-aegon",
         display_name="MiniCPM5-2B",
-        tier="S",
+        tier="XS",
         family="minicpm5",
-        min_ram_gb=8,
+        min_ram_gb=6,
         is_moe=False,
         supports_loops=False,
         family_tags=("minicpm5",),
@@ -177,11 +179,156 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "intermediate size 6144, vocab 130,560)."
         ),
         expected_arch_id=4,
-        files={"q4": "MiniCPM5-2B-S.aegon"},
+        files={"q4": "MiniCPM5-2B-XS.aegon"},
         drafter=None,
         vision=None,
         backends=("hexagon", "vulkan"),
         backend_notes=None,
+        former_file_names=("MiniCPM5-2B-S.aegon",),
+    ),
+    ModelEntry(
+        id="minicpm5-15b-a2.5b-s",
+        repo_name="MiniCPM5-15B-A2.5B-S-aegon",
+        display_name="MiniCPM5-15B-A2.5B (S)",
+        tier="S",
+        family="minicpm5",
+        min_ram_gb=8,
+        is_moe=True,
+        supports_loops=False,
+        family_tags=("minicpm5",),
+        quant_summary="FITQ 2.0 sparse MoE (compact 8 GB build)",
+        upstream_repo="openbmb/MiniCPM5-15B-A2.5B",
+        upstream_revision="060a32668a2363f99451509bac436c103e7c5268",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="openbmb/MiniCPM5-15B-A2.5B",
+            revision="060a32668a2363f99451509bac436c103e7c5268",
+        ),
+        local_hf_dirs=("MiniCPM5-15B-A2.5B",),
+        license=APACHE_2_0,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "28-layer sparse MoE decoder (15B total / 2.5B active parameters; 160 routed experts "
+            "plus shared expert) with routed experts streamed from storage."
+        ),
+        expected_arch_id=4,
+        files={"fitq": "MiniCPM5-15B-A2.5B-S.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=(
+            "Routed experts stream from storage through an elastic two-tier cache; "
+            "unrotated Q4_G32 trunk runs native Hexagon HMX prefill."
+        ),
+        extra_tags=("moe",),
+        siblings=(
+            SiblingTierSpec(
+                tier="M",
+                repo_name="MiniCPM5-15B-A2.5B-M-aegon",
+                note="balanced 12 GB FITQ pack",
+            ),
+            SiblingTierSpec(
+                tier="L",
+                repo_name="MiniCPM5-15B-A2.5B-L-aegon",
+                note="higher-precision 16 GB FITQ pack",
+            ),
+        ),
+    ),
+    ModelEntry(
+        id="minicpm5-15b-a2.5b-m",
+        repo_name="MiniCPM5-15B-A2.5B-M-aegon",
+        display_name="MiniCPM5-15B-A2.5B (M)",
+        tier="M",
+        family="minicpm5",
+        min_ram_gb=12,
+        is_moe=True,
+        supports_loops=False,
+        family_tags=("minicpm5",),
+        quant_summary="FITQ 2.0 sparse MoE (balanced 12 GB build)",
+        upstream_repo="openbmb/MiniCPM5-15B-A2.5B",
+        upstream_revision="060a32668a2363f99451509bac436c103e7c5268",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="openbmb/MiniCPM5-15B-A2.5B",
+            revision="060a32668a2363f99451509bac436c103e7c5268",
+        ),
+        local_hf_dirs=("MiniCPM5-15B-A2.5B",),
+        license=APACHE_2_0,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "28-layer sparse MoE decoder (15B total / 2.5B active parameters; 160 routed experts "
+            "plus shared expert) with routed experts streamed from storage."
+        ),
+        expected_arch_id=4,
+        files={"fitq": "MiniCPM5-15B-A2.5B-M.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=(
+            "Routed experts stream from storage through an elastic two-tier cache; "
+            "unrotated Q4_G32 trunk runs native Hexagon HMX prefill."
+        ),
+        extra_tags=("moe",),
+        siblings=(
+            SiblingTierSpec(
+                tier="S",
+                repo_name="MiniCPM5-15B-A2.5B-S-aegon",
+                note="compact 8 GB FITQ pack",
+            ),
+            SiblingTierSpec(
+                tier="L",
+                repo_name="MiniCPM5-15B-A2.5B-L-aegon",
+                note="higher-precision 16 GB FITQ pack",
+            ),
+        ),
+    ),
+    ModelEntry(
+        id="minicpm5-15b-a2.5b-l",
+        repo_name="MiniCPM5-15B-A2.5B-L-aegon",
+        display_name="MiniCPM5-15B-A2.5B (L)",
+        tier="L",
+        family="minicpm5",
+        min_ram_gb=16,
+        is_moe=True,
+        supports_loops=False,
+        family_tags=("minicpm5",),
+        quant_summary="FITQ 2.0 sparse MoE (higher-precision 16 GB build)",
+        upstream_repo="openbmb/MiniCPM5-15B-A2.5B",
+        upstream_revision="060a32668a2363f99451509bac436c103e7c5268",
+        weights_source=WeightsSource(
+            kind="bf16_safetensors",
+            repo="openbmb/MiniCPM5-15B-A2.5B",
+            revision="060a32668a2363f99451509bac436c103e7c5268",
+        ),
+        local_hf_dirs=("MiniCPM5-15B-A2.5B",),
+        license=APACHE_2_0,
+        has_upstream_license_file=False,
+        arch_blurb=(
+            "28-layer sparse MoE decoder (15B total / 2.5B active parameters; 160 routed experts "
+            "plus shared expert) with routed experts streamed from storage."
+        ),
+        expected_arch_id=4,
+        files={"fitq": "MiniCPM5-15B-A2.5B-L.aegon"},
+        drafter=None,
+        vision=None,
+        backends=("hexagon", "vulkan"),
+        backend_notes=(
+            "Routed experts stream from storage through an elastic two-tier cache; "
+            "unrotated Q4_G32 trunk runs native Hexagon HMX prefill."
+        ),
+        extra_tags=("moe",),
+        siblings=(
+            SiblingTierSpec(
+                tier="S",
+                repo_name="MiniCPM5-15B-A2.5B-S-aegon",
+                note="compact 8 GB FITQ pack",
+            ),
+            SiblingTierSpec(
+                tier="M",
+                repo_name="MiniCPM5-15B-A2.5B-M-aegon",
+                note="balanced 12 GB FITQ pack",
+            ),
+        ),
     ),
     ModelEntry(
         id="granite-4.2-3b",
@@ -304,11 +451,11 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
     ),
     ModelEntry(
         id="qwen3.5-2b",
-        repo_name="Qwen3.5-2B-S-aegon",
+        repo_name="Qwen3.5-2B-XS-aegon",
         display_name="Qwen3.5-2B",
-        tier="S",
+        tier="XS",
         family="qwen35",
-        min_ram_gb=8,
+        min_ram_gb=6,
         is_moe=False,
         supports_loops=False,
         family_tags=("qwen3.5",),
@@ -330,7 +477,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "intermediate size 6144) with embedded vision encoder and companion MTP drafter."
         ),
         expected_arch_id=2,
-        files={"q4": "Qwen3.5-2B-S.aegon"},
+        files={"q4": "Qwen3.5-2B-XS.aegon"},
         drafter=DrafterSpec(
             kind="qwen_mtp",
             config_relpath="drafter/config.json",
@@ -345,12 +492,13 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         ),
         backends=("hexagon", "vulkan"),
         backend_notes=None,
+        former_file_names=("Qwen3.5-2B-S.aegon",),
     ),
     ModelEntry(
-        id="qwen3.5-4b-s",
-        repo_name="Qwen3.5-4B-S-aegon",
-        display_name="Qwen3.5-4B (S)",
-        tier="S",
+        id="qwen3.5-4b-xs",
+        repo_name="Qwen3.5-4B-XS-aegon",
+        display_name="Qwen3.5-4B (XS)",
+        tier="XS",
         family="qwen35",
         min_ram_gb=6,
         is_moe=False,
@@ -372,7 +520,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "intermediate size 9216) with embedded vision encoder."
         ),
         expected_arch_id=2,
-        files={"fitq": "Qwen3.5-4B-S.aegon"},
+        files={"fitq": "Qwen3.5-4B-XS.aegon"},
         drafter=None,
         vision=VisionSpec(
             mmproj_upstream_repo="unsloth/Qwen3.5-4B-GGUF",
@@ -388,6 +536,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
                 note="4-bit Q4 pack with companion MTP drafter",
             ),
         ),
+        former_file_names=("Qwen3.5-4B-S.aegon",),
     ),
     ModelEntry(
         id="qwen3.5-4b",
@@ -434,17 +583,17 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         backend_notes=None,
         siblings=(
             SiblingTierSpec(
-                tier="S",
-                repo_name="Qwen3.5-4B-S-aegon",
-                note="2.5-bit FITQ pack for 6–8 GB devices",
+                tier="XS",
+                repo_name="Qwen3.5-4B-XS-aegon",
+                note="2.5-bit FITQ pack for 6 GB+ devices",
             ),
         ),
     ),
     ModelEntry(
-        id="gemma-4-e2b-s",
-        repo_name="Gemma-4-E2B-S-aegon",
-        display_name="Gemma 4 E2B (S)",
-        tier="S",
+        id="gemma-4-e2b-xs",
+        repo_name="Gemma-4-E2B-XS-aegon",
+        display_name="Gemma 4 E2B (XS)",
+        tier="XS",
         family="gemma4",
         min_ram_gb=6,
         is_moe=False,
@@ -466,7 +615,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "Embeddings (PLE), and embedded vision encoder."
         ),
         expected_arch_id=1,
-        files={"fitq": "Gemma-4-E2B-S.aegon"},
+        files={"fitq": "Gemma-4-E2B-XS.aegon"},
         drafter=None,
         vision=VisionSpec(
             mmproj_upstream_repo="google/gemma-4-E2B-it-qat-q4_0-gguf",
@@ -482,6 +631,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
                 note="4-bit Q4 pack with companion Assistant drafter",
             ),
         ),
+        former_file_names=("Gemma-4-E2B-S.aegon",),
     ),
     ModelEntry(
         id="gemma-4-e2b",
@@ -529,17 +679,17 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         backend_notes=None,
         siblings=(
             SiblingTierSpec(
-                tier="S",
-                repo_name="Gemma-4-E2B-S-aegon",
-                note="2.5-bit FITQ pack for 6–8 GB devices",
+                tier="XS",
+                repo_name="Gemma-4-E2B-XS-aegon",
+                note="2.5-bit FITQ pack for 6 GB+ devices",
             ),
         ),
     ),
     ModelEntry(
-        id="gemma-4-e4b-m",
-        repo_name="Gemma-4-E4B-M-aegon",
-        display_name="Gemma 4 E4B (M)",
-        tier="M",
+        id="gemma-4-e4b-s",
+        repo_name="Gemma-4-E4B-S-aegon",
+        display_name="Gemma 4 E4B (S)",
+        tier="S",
         family="gemma4",
         min_ram_gb=8,
         is_moe=False,
@@ -561,7 +711,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "KV-sharing, and embedded vision encoder."
         ),
         expected_arch_id=1,
-        files={"fitq": "Gemma-4-E4B-M.aegon"},
+        files={"fitq": "Gemma-4-E4B-S.aegon"},
         drafter=None,
         vision=VisionSpec(
             mmproj_upstream_repo="google/gemma-4-E4B-it-qat-q4_0-gguf",
@@ -577,6 +727,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
                 note="4-bit Q4 pack with companion Assistant drafter",
             ),
         ),
+        former_file_names=("Gemma-4-E4B-M.aegon",),
     ),
     ModelEntry(
         id="gemma-4-e4b",
@@ -624,17 +775,17 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         backend_notes=None,
         siblings=(
             SiblingTierSpec(
-                tier="M",
-                repo_name="Gemma-4-E4B-M-aegon",
+                tier="S",
+                repo_name="Gemma-4-E4B-S-aegon",
                 note="2.5-bit FITQ pack for 8 GB+ devices",
             ),
         ),
     ),
     ModelEntry(
-        id="nemotron-dory2.0-4b-s",
-        repo_name="Nemotron-Dory2.0-4B-S-aegon",
-        display_name="Nemotron-Dory2.0-4B (S)",
-        tier="S",
+        id="nemotron-dory2.0-4b-xs",
+        repo_name="Nemotron-Dory2.0-4B-XS-aegon",
+        display_name="Nemotron-Dory2.0-4B (XS)",
+        tier="XS",
         family="dory2",
         min_ram_gb=6,
         is_moe=False,
@@ -656,7 +807,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             "Gated DeltaProduct + Attention + ReLU² MLP)."
         ),
         expected_arch_id=5,
-        files={"fitq": "Nemotron-Dory2.0-4B-S.aegon"},
+        files={"fitq": "Nemotron-Dory2.0-4B-XS.aegon"},
         drafter=None,
         vision=None,
         backends=("hexagon", "vulkan"),
@@ -668,6 +819,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
                 note="4-bit Q4 pack",
             ),
         ),
+        former_file_names=("Nemotron-Dory2.0-4B-S.aegon",),
     ),
     ModelEntry(
         id="nemotron-dory2.0-4b",
@@ -702,9 +854,9 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         backend_notes=None,
         siblings=(
             SiblingTierSpec(
-                tier="S",
-                repo_name="Nemotron-Dory2.0-4B-S-aegon",
-                note="2.5-bit FITQ pack for 6–8 GB devices",
+                tier="XS",
+                repo_name="Nemotron-Dory2.0-4B-XS-aegon",
+                note="2.5-bit FITQ pack for 6 GB+ devices",
             ),
         ),
     ),

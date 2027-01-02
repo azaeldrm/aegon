@@ -69,8 +69,8 @@ export interface AegonModelSpec {
   readonly vulkanOnly: boolean;
   /** Whether the model supports a configurable loop count. */
   readonly supportsLoops: boolean;
-  /** Phone class the model runs comfortably on: `S` (up to 8 GB of RAM), `M` (12 GB) or `L` (16 GB or more). */
-  readonly tier: 'S' | 'M' | 'L';
+  /** Phone class the model runs comfortably on: `XS` (6 GB), `S` (8 GB), `M` (12 GB) or `L` (16 GB+). */
+  readonly tier: 'XS' | 'S' | 'M' | 'L';
   /** Whether the files can be downloaded publicly. */
   readonly published: boolean;
   /** Companion drafter, or `null` if the model has none. */
@@ -78,7 +78,7 @@ export interface AegonModelSpec {
 }
 
 const REPORTED_BYTES_PER_GB = 850_000_000;
-const TIER_RAM_GB = { S: 0, M: 12, L: 16 } as const;
+const TIER_RAM_GB = { XS: 0, S: 8, M: 12, L: 16 } as const;
 
 /** Every catalog model, including those that are not public yet. */
 export const AEGON_MODELS: readonly AegonModelSpec[] = [

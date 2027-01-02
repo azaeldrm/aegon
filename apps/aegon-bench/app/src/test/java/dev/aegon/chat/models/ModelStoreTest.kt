@@ -261,17 +261,7 @@ class ModelStoreTest {
   @Test
   fun formerFileNameMatchesNewXsPresetWithoutRenamingOnDisk() {
     val oldFile = File(modelsDir, "Qwen3.5-4B-S.aegon").apply { writeBytes(ByteArray(128)) }
-    val xsPreset = ModelCatalog.QWEN_35_4B_S.copy(
-      id = "qwen3.5-4b-xs",
-      displayName = "Qwen3.5-4B (XS)",
-      fileName = "Qwen3.5-4B-XS.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-4B-XS-aegon/resolve/main/Qwen3.5-4B-XS.aegon",
-      tier = ModelTier.XS,
-      minRamGb = 6,
-      repo = "AegonInfer/Qwen3.5-4B-XS-aegon",
-      artifacts = emptyMap(),
-      formerFileNames = listOf("Qwen3.5-4B-S.aegon"),
-    )
+    val xsPreset = ModelCatalog.QWEN_35_4B_XS
     val dynamicStore = ModelStore(
       modelsDir = modelsDir,
       externalDevDir = externalDir,
@@ -296,7 +286,7 @@ class ModelStoreTest {
     File(modelsDir, "Qwen4-35B-A3B-M.aegon").writeBytes(ByteArray(128))
 
     val installed = store.listInstalled()
-    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, installed))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_XS, installed))
     assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, installed))
     assertTrue(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B_M, installed))
     assertFalse(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B, installed))

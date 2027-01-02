@@ -11,7 +11,7 @@ from typing import Any
 from .specs import AEGON_WEBSITE, ModelEntry
 from .validate import AegonHeaderInfo, human_bytes
 
-_TIER_SUFFIX_RE = re.compile(r"\s+\([SML]\)$")
+_TIER_SUFFIX_RE = re.compile(r"\s+\((?:XS|[SML])\)$")
 
 
 def runtime_backends(entry: ModelEntry) -> list[str]:
@@ -290,7 +290,8 @@ def render_model_card(
             for sib in entry.siblings
         ]
         lines.append("")
-        lines.append(f"Other tier: {', '.join(sib_parts)}.")
+        sib_label = "Other tiers" if len(sib_parts) > 1 else "Other tier"
+        lines.append(f"{sib_label}: {', '.join(sib_parts)}.")
 
     lines.append("")
     lines.append("## Upstream Attribution & License")
@@ -428,7 +429,7 @@ def build_manifest(
             "weights": entry.drafter.weights_relpath,
         }
 
-    return {
+    manifest: dict[str, Any] = {
         "schema": 1,
         "repo": full_repo_id,
         "tier": entry.tier,
@@ -443,3 +444,6 @@ def build_manifest(
         "drafter": drafter_obj,
         "generated_by": "scripts/publish-hf.py",
     }
+    if entry.former_file_names:
+        manifest["former_file_names"] = list(entry.former_file_names)
+    return manifest
