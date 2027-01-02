@@ -9,6 +9,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -28,13 +30,18 @@ import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ContextLimit
+import dev.aegon.chat.engine.EngineState
+import dev.aegon.chat.engine.ModelContextLimitInfo
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.DownloadSource
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelUrlValidator
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.ui.components.AegonSheet
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -223,6 +230,76 @@ class InteractionTest {
       assertEquals("Waiting message should appear in message row and telemetry line", 2, waitingNodes.size)
       rule.onNodeWithContentDescription("Stop").assertIsEnabled().performClick()
       rule.runOnIdle { assertEquals(1, stopped) }
+    }
+  }
+
+  @Test
+  fun tappingContextReadoutOpensSheetPinsChoiceAndRestoresDefaultWithoutClosing() {
+    var settings by mutableStateOf(AppSettings(backend = Backend.HEXAGON, contextSize = 32768))
+    var showSheet by mutableStateOf(false)
+    val steppedEngine = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 8192,
+      requestedContextLen = 32768,
+      contextLimit = ContextLimit.MEMORY,
+      modelContextLimit = 32768,
+      loadId = 7L,
+    )
+
+    harness.interact({
+      ChatScreen(
+        messages = SampleData.done,
+        engineStatus = ChatEngineStatus.Ready("m", Backend.HEXAGON),
+        activeModel = SampleData.gemma,
+        settings = settings,
+        engineState = steppedEngine,
+        onSend = {},
+        onStop = {},
+        onNewChat = {},
+        onRegenerate = {},
+        onOpenModels = {},
+        onOpenBackends = {},
+        onOpenContext = { showSheet = true },
+      )
+      if (showSheet) {
+        AegonSheet(onDismiss = { showSheet = false }) {
+          ContextSheetContent(
+            model = SampleData.gemma,
+            settings = settings,
+            engineState = steppedEngine,
+            reloadPending = false,
+            onSetOverride = { choice ->
+              val updated = if (choice == null) {
+                settings.contextOverrides - SampleData.gemma.id
+              } else {
+                settings.contextOverrides + (SampleData.gemma.id to choice)
+              }
+              settings = settings.copy(contextOverrides = updated)
+            },
+            onReload = {},
+            queryLimit = { _, _ -> ModelContextLimitInfo(32768, Backend.HEXAGON) },
+          )
+        }
+      }
+    }) {
+      rule.onNodeWithText("Running at 8192 instead of 32K to fit free memory.").assertIsDisplayed()
+      rule.onNodeWithContentDescription(
+        "Context, 92 of 8192 tokens used, reduced from 32K to fit free memory. Change context length",
+      ).performClick()
+      rule.onNodeWithText("Context length").assertIsDisplayed()
+      rule.onNodeWithText("Use default").assertIsOn()
+
+      rule.onNodeWithText("32K").performClick()
+      rule.onNodeWithText("Context length").assertIsDisplayed()
+      rule.onNodeWithText("Use default").assertIsOff()
+      rule.runOnIdle { assertEquals(32768, settings.contextOverrides[SampleData.gemma.id]) }
+
+      rule.onNodeWithText("Use default").performClick()
+      rule.onNodeWithText("Context length").assertIsDisplayed()
+      rule.onNodeWithText("Use default").assertIsOn()
+      rule.runOnIdle { assertTrue(SampleData.gemma.id !in settings.contextOverrides) }
     }
   }
 }

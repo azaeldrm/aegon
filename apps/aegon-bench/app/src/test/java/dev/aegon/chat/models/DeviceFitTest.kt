@@ -298,4 +298,116 @@ class DeviceFitTest {
 
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q4, ram12, contextSize = 32768, backend = Backend.AUTO))
   }
+
+  @Test
+  fun fourTierCatalogCountsAndContextCapsMatchSpec() {
+    val ram16Real = 16_100_000_000L
+    val contexts = listOf(4096, 8192, 16384, 32768)
+
+    val lfm3Xs = ModelCatalog.LFM3_1_7B.copy(tier = ModelTier.XS, minRamGb = 6)
+    val minicpm5Xs = ModelCatalog.MINICPM5_2B.copy(tier = ModelTier.XS, minRamGb = 6)
+    val doryXs = ModelCatalog.NEMOTRON_DORY2_4B_S.copy(tier = ModelTier.XS, minRamGb = 6)
+    val qwen352bXs = ModelCatalog.QWEN_35_2B.copy(tier = ModelTier.XS, minRamGb = 6)
+    val qwen354bXs = ModelCatalog.QWEN_35_4B_S.copy(tier = ModelTier.XS, minRamGb = 6)
+    val gemmaE2bXs = ModelCatalog.GEMMA_4_E2B_S.copy(tier = ModelTier.XS, minRamGb = 6)
+
+    val granite3bS = ModelCatalog.GRANITE_42_3B.copy(tier = ModelTier.S, minRamGb = 8)
+    val gemmaE4bS = ModelCatalog.GEMMA_4_E4B_M.copy(tier = ModelTier.S, minRamGb = 8)
+
+    val doryM = ModelCatalog.NEMOTRON_DORY2_4B.copy(tier = ModelTier.M, minRamGb = 12)
+    val gemmaE2bM = ModelCatalog.GEMMA_4_E2B.copy(tier = ModelTier.M, minRamGb = 12)
+    val granite8bM = ModelCatalog.GRANITE_42_8B_M.copy(tier = ModelTier.M, minRamGb = 12)
+    val qwen354bM = ModelCatalog.QWEN_35_4B.copy(tier = ModelTier.M, minRamGb = 12)
+    val qwen4M = ModelCatalog.QWEN4_35B_A3B_M.copy(tier = ModelTier.M, minRamGb = 12)
+
+    val gemmaE4bL = ModelCatalog.GEMMA_4_E4B.copy(tier = ModelTier.L, minRamGb = 12)
+    val granite8bL = ModelCatalog.GRANITE_42_8B.copy(tier = ModelTier.L, minRamGb = 12)
+    val qwen4L = ModelCatalog.QWEN4_35B_A3B.copy(tier = ModelTier.L, minRamGb = 12)
+
+    val base16 = listOf(
+      lfm3Xs,
+      minicpm5Xs,
+      doryXs,
+      qwen352bXs,
+      qwen354bXs,
+      gemmaE2bXs,
+      granite3bS,
+      gemmaE4bS,
+      doryM,
+      gemmaE2bM,
+      granite8bM,
+      qwen354bM,
+      qwen4M,
+      gemmaE4bL,
+      granite8bL,
+      qwen4L,
+    )
+    assertEquals(16, base16.size)
+    assertEquals(6, base16.count { it.tier == ModelTier.XS })
+    assertEquals(2, base16.count { it.tier == ModelTier.S })
+    assertEquals(5, base16.count { it.tier == ModelTier.M })
+    assertEquals(3, base16.count { it.tier == ModelTier.L })
+
+    val minicpm15S = ModelPreset(
+      id = "minicpm5-15b-a2.5b-s",
+      displayName = "MiniCPM5-15B-A2.5B (S)",
+      family = dev.aegon.chat.chat.ChatTemplateFamily.MINICPM5,
+      quant = "fitq",
+      fileName = "MiniCPM5-15B-A2.5B-S.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-S-aegon/resolve/main/MiniCPM5-15B-A2.5B-S.aegon",
+      sizeBytes = 4_400_000_000L,
+      tier = ModelTier.S,
+      minRamGb = 8,
+      isMoE = true,
+      activeRamBytes = 4_400_000_000L,
+      repo = "AegonInfer/MiniCPM5-15B-A2.5B-S-aegon",
+    )
+    val minicpm15M = minicpm15S.copy(
+      id = "minicpm5-15b-a2.5b-m",
+      displayName = "MiniCPM5-15B-A2.5B (M)",
+      fileName = "MiniCPM5-15B-A2.5B-M.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-M-aegon/resolve/main/MiniCPM5-15B-A2.5B-M.aegon",
+      sizeBytes = 5_300_000_000L,
+      tier = ModelTier.M,
+      minRamGb = 12,
+      activeRamBytes = 5_300_000_000L,
+      repo = "AegonInfer/MiniCPM5-15B-A2.5B-M-aegon",
+    )
+    val minicpm15L = minicpm15S.copy(
+      id = "minicpm5-15b-a2.5b-l",
+      displayName = "MiniCPM5-15B-A2.5B (L)",
+      fileName = "MiniCPM5-15B-A2.5B-L.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-L-aegon/resolve/main/MiniCPM5-15B-A2.5B-L.aegon",
+      sizeBytes = 7_000_000_000L,
+      tier = ModelTier.L,
+      minRamGb = 16,
+      activeRamBytes = 7_000_000_000L,
+      repo = "AegonInfer/MiniCPM5-15B-A2.5B-L-aegon",
+    )
+    val withMinicpm = base16 + listOf(minicpm15S, minicpm15M, minicpm15L)
+
+    val s21Base = base16.filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram6Real) }
+    assertEquals(6, s21Base.size)
+    assertTrue(s21Base.all { it.tier == ModelTier.XS })
+    assertEquals(6, withMinicpm.count { DeviceFit.fitsInRam(it, PackProfile.Q4, ram6Real) })
+    assertEquals(8192, DeviceFit.maxFittingContext(doryXs, PackProfile.Q4, ram6Real, contexts))
+    assertFalse(DeviceFit.fitsInRam(doryXs, PackProfile.Q4, ram6Real, contextSize = 16384))
+    assertTrue(DeviceFit.fitsInRam(doryXs, PackProfile.Q4, ram6Real, contextSize = 8192))
+
+    val flipBase = base16.filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram8Real) }
+    assertEquals(8, flipBase.size)
+    assertTrue(flipBase.all { it.tier == ModelTier.XS || it.tier == ModelTier.S })
+    assertEquals(9, withMinicpm.count { DeviceFit.fitsInRam(it, PackProfile.Q4, ram8Real) })
+
+    assertEquals(16, base16.count { DeviceFit.fitsInRam(it, PackProfile.Q4, ram12Real) })
+    val s24WithMinicpm = withMinicpm.filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram12Real) }
+    assertEquals(18, s24WithMinicpm.size)
+    assertFalse(s24WithMinicpm.contains(minicpm15L))
+    assertEquals(8192, DeviceFit.maxFittingContext(granite8bL, PackProfile.Q4, ram12Real, contexts))
+    assertFalse(DeviceFit.fitsInRam(granite8bL, PackProfile.Q4, ram12Real, contextSize = 16384))
+    assertTrue(DeviceFit.fitsInRam(granite8bL, PackProfile.Q4, ram12Real, contextSize = 8192))
+
+    assertEquals(16, base16.count { DeviceFit.fitsInRam(it, PackProfile.Q4, ram16Real) })
+    assertEquals(19, withMinicpm.count { DeviceFit.fitsInRam(it, PackProfile.Q4, ram16Real) })
+  }
 }

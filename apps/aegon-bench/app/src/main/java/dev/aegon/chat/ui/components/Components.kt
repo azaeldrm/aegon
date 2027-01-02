@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -66,14 +67,23 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.aegon.chat.R
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.models.ModelTier
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 import dev.aegon.chat.ui.theme.LocalReducedMotion
+import dev.aegon.chat.ui.theme.MonoFamily
+import dev.aegon.chat.ui.theme.ink
 import java.util.Locale
 
 private val HexEase = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f)
@@ -254,11 +264,13 @@ fun BackendPill(
   rate: Double? = null,
   rateLive: Boolean = false,
   isError: Boolean = false,
+  dotBackend: Backend? = null,
 ) {
   val c = Aegon.colors
   val density = LocalDensity.current
   val widthDp = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
   val showUnit = widthDp / density.fontScale >= 380.dp
+  val showRate = widthDp / density.fontScale >= 300.dp
   val flash = remember { Animatable(0f) }
   var shownBackend by remember { mutableStateOf(backend) }
   val reduced = LocalReducedMotion.current
@@ -297,12 +309,13 @@ fun BackendPill(
       HexDot(
         color = when {
           isError -> c.err
-          active -> c.signalText
-          else -> c.textMuted
+          active -> dotBackend?.ink?.line ?: c.signalText
+          else -> c.line
         },
       )
       Text(text = backend, style = AegonType.pill, color = c.text, maxLines = 1, softWrap = false)
-      val tail = rateText?.let { if (showUnit) "$it tok/s" else it } ?: note
+      val displayedRate = rateText?.takeIf { showRate }
+      val tail = displayedRate?.let { if (showUnit) "$it tok/s" else it } ?: note
       if (tail != null) {
         Text(text = "·", style = AegonType.pill, color = c.textMuted)
         Text(
@@ -310,8 +323,8 @@ fun BackendPill(
           style = AegonType.pill,
           color = when {
             isError -> c.err
-            rateText != null && rateLive -> c.signalText
-            rateText != null -> c.text
+            displayedRate != null && rateLive -> c.signalText
+            displayedRate != null -> c.text
             else -> c.textMuted
           },
           maxLines = 1,
@@ -326,12 +339,13 @@ fun BackendPill(
 fun HexBadge(
   modifier: Modifier = Modifier,
   highlighted: Boolean = false,
+  size: DpSize = DpSize(30.dp, 34.dp),
   content: @Composable (ink: Color) -> Unit,
 ) {
   val c = Aegon.colors
   Box(
     modifier = modifier
-      .size(30.dp, 34.dp)
+      .size(size)
       .background(if (highlighted) c.signal else c.surface2, HexShape),
     contentAlignment = Alignment.Center,
   ) {
@@ -340,18 +354,114 @@ fun HexBadge(
 }
 
 @Composable
-fun HexBadgeText(text: String, ink: Color, style: TextStyle = AegonType.badge) {
+fun HexBadgeText(
+  text: String,
+  ink: Color,
+  style: TextStyle = AegonType.badge,
+  scalesWithText: Boolean = false,
+) {
   val density = LocalDensity.current
-  Text(
-    text = text,
-    style = style.copy(
+  val resolvedStyle = if (scalesWithText) {
+    style
+  } else {
+    style.copy(
       fontSize = style.fontSize / density.fontScale,
       lineHeight = style.lineHeight / density.fontScale,
-    ),
+    )
+  }
+  Text(
+    text = text,
+    style = resolvedStyle,
     color = ink,
     maxLines = 1,
     softWrap = false,
   )
+}
+
+enum class ModelLineSize { NAME, META }
+
+@Composable
+fun ModelLine(
+  name: String,
+  tier: ModelTier?,
+  active: Boolean,
+  size: ModelLineSize,
+  modifier: Modifier = Modifier,
+) {
+  val c = Aegon.colors
+  val nameStyle = when (size) {
+    ModelLineSize.NAME -> AegonType.monoName
+    ModelLineSize.META -> AegonType.monoMeta
+  }
+  val nameColor = when (size) {
+    ModelLineSize.NAME -> c.text
+    ModelLineSize.META -> c.textMuted
+  }
+  if (tier == null) {
+    Text(
+      text = name,
+      style = nameStyle,
+      color = nameColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = modifier,
+    )
+    return
+  }
+  val hexSize = when (size) {
+    ModelLineSize.NAME -> DpSize(22.dp, 24.dp)
+    ModelLineSize.META -> with(LocalDensity.current) { DpSize(15.sp.toDp(), 16.sp.toDp()) }
+  }
+  val isPair = tier.code.length > 1
+  val letterSize = when (size) {
+    ModelLineSize.NAME -> if (isPair) 10.5.sp else 12.sp
+    ModelLineSize.META -> if (isPair) 10.sp else 11.sp
+  }
+  val scalesWithText = size == ModelLineSize.META
+  val gap = when (size) {
+    ModelLineSize.NAME -> 6.dp
+    ModelLineSize.META -> 5.dp
+  }
+  val letterStyle = TextStyle(
+    fontFamily = MonoFamily,
+    fontWeight = FontWeight.Medium,
+    fontSize = letterSize,
+    lineHeight = letterSize,
+    letterSpacing = TextUnit.Unspecified,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+  )
+  val spoken = buildString {
+    append(name)
+    append(", size ")
+    append(tier.spokenSize)
+    if (active) append(", active")
+  }
+  Row(
+    modifier = modifier.clearAndSetSemantics { contentDescription = spoken },
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(gap),
+  ) {
+    HexBadge(
+      modifier = Modifier.testTag("model_line_hex"),
+      highlighted = active,
+      size = hexSize,
+    ) { ink ->
+      HexBadgeText(
+        text = tier.code,
+        ink = ink,
+        style = letterStyle,
+        scalesWithText = scalesWithText,
+      )
+    }
+    Text(
+      text = name,
+      style = nameStyle,
+      color = nameColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f, fill = false),
+    )
+  }
 }
 
 @Composable
@@ -508,7 +618,7 @@ fun <T> SegmentedChoice(
           .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
           .padding(vertical = 11.dp)
           .background(if (isOn) c.surface2 else Color.Transparent, RoundedCornerShape(5.dp))
-          .padding(horizontal = 11.dp, vertical = 5.dp),
+          .padding(horizontal = if (options.size >= 6) 4.dp else 11.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
       ) {
         Text(
@@ -612,6 +722,7 @@ fun AegonTopBar(
   onTitleClick: (() -> Unit)? = null,
   titleClickLabel: String? = null,
   subtitleLiveRegion: Boolean = false,
+  subtitleContent: (@Composable () -> Unit)? = null,
   leading: (@Composable () -> Unit)? = null,
   trailing: @Composable RowScope.() -> Unit = {},
 ) {
@@ -651,18 +762,22 @@ fun AegonTopBar(
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.semantics { heading() },
       )
-      Text(
-        text = subtitle,
-        style = AegonType.monoMeta,
-        color = c.textMuted,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = if (subtitleLiveRegion) {
-          Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-        } else {
-          Modifier
-        },
-      )
+      if (subtitleContent != null) {
+        subtitleContent()
+      } else {
+        Text(
+          text = subtitle,
+          style = AegonType.monoMeta,
+          color = c.textMuted,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = if (subtitleLiveRegion) {
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+          } else {
+            Modifier
+          },
+        )
+      }
     }
     trailing()
   }
@@ -710,17 +825,37 @@ fun <T> AegonBottomTabs(
 }
 
 @Composable
-fun GroupLabel(text: String, modifier: Modifier = Modifier) {
-  Text(
-    text = text.uppercase(Locale.US),
-    style = AegonType.label,
-    color = Aegon.colors.textMuted,
+fun GroupLabel(
+  text: String,
+  modifier: Modifier = Modifier,
+  trailing: String? = null,
+) {
+  Row(
     modifier = modifier
       .fillMaxWidth()
       .bottomHairline(Aegon.colors.line)
       .padding(top = 14.dp, bottom = 4.dp)
-      .semantics { heading() },
-  )
+      .semantics(mergeDescendants = true) { heading() },
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = text.uppercase(Locale.US),
+      style = AegonType.label,
+      color = Aegon.colors.textMuted,
+      maxLines = 1,
+      softWrap = false,
+    )
+    if (trailing != null) {
+      Text(
+        text = trailing.uppercase(Locale.US),
+        style = AegonType.label,
+        color = Aegon.colors.signalText,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
+  }
 }
 
 @Composable

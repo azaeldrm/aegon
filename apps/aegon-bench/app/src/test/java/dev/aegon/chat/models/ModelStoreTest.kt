@@ -222,7 +222,7 @@ class ModelStoreTest {
     val before = dynamicStore.listInstalled().associateBy { it.fileName }
     val gemmaM = requireNotNull(before["Gemma-4-E2B-M.aegon"])
     assertEquals(ModelTier.M, gemmaM.tier)
-    assertEquals("gemma-4-e2b · M", gemmaM.shortLabel)
+    assertEquals("M · gemma-4-e2b", gemmaM.shortLabel)
 
     val gemmaLegacy = requireNotNull(before["gemma-4-e2b-q4.aegon"])
     assertNull(gemmaLegacy.tier)
@@ -233,7 +233,7 @@ class ModelStoreTest {
     assertEquals(ModelTier.L, dynBefore.tier)
     assertEquals("L", dynBefore.quantTag)
     assertFalse(dynBefore.vulkanOnly)
-    assertEquals("dynamic-7b · L", dynBefore.shortLabel)
+    assertEquals("L · dynamic-7b", dynBefore.shortLabel)
 
     val dynamicPreset = ModelPreset(
       id = "dynamic-7b-l",
@@ -255,7 +255,39 @@ class ModelStoreTest {
     assertEquals("fitq", dynAfter.quantTag)
     assertEquals(ModelTier.L, dynAfter.tier)
     assertTrue(dynAfter.vulkanOnly)
-    assertEquals("dynamic-7b · L", dynAfter.shortLabel)
+    assertEquals("L · dynamic-7b", dynAfter.shortLabel)
+  }
+
+  @Test
+  fun formerFileNameMatchesNewXsPresetWithoutRenamingOnDisk() {
+    val oldFile = File(modelsDir, "Qwen3.5-4B-S.aegon").apply { writeBytes(ByteArray(128)) }
+    val xsPreset = ModelCatalog.QWEN_35_4B_S.copy(
+      id = "qwen3.5-4b-xs",
+      displayName = "Qwen3.5-4B (XS)",
+      fileName = "Qwen3.5-4B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-4B-XS-aegon/resolve/main/Qwen3.5-4B-XS.aegon",
+      tier = ModelTier.XS,
+      minRamGb = 6,
+      repo = "AegonInfer/Qwen3.5-4B-XS-aegon",
+      artifacts = emptyMap(),
+      formerFileNames = listOf("Qwen3.5-4B-S.aegon"),
+    )
+    val dynamicStore = ModelStore(
+      modelsDir = modelsDir,
+      externalDevDir = externalDir,
+      activePreference = activePref,
+      catalogProvider = { listOf(xsPreset) },
+    )
+
+    val installed = dynamicStore.listInstalled()
+    assertEquals(1, installed.size)
+    val item = installed.single()
+    assertTrue(oldFile.exists())
+    assertEquals("Qwen3.5-4B-S.aegon", item.fileName)
+    assertEquals(ModelTier.XS, item.tier)
+    assertEquals(xsPreset.id, item.presetId)
+    assertEquals("qwen3.5-4b", item.lineName)
+    assertEquals("XS · qwen3.5-4b", item.shortLabel)
   }
 
   @Test

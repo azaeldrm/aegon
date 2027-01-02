@@ -1,5 +1,6 @@
 package dev.aegon.chat.ui
 
+import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.server.AddressKind
 import dev.aegon.chat.server.LocalServerState
@@ -116,10 +117,25 @@ internal object LocalServerSnippets {
     }
   }
 
+  fun modelContextLine(
+    configuredContext: Int,
+    engineState: EngineState,
+  ): String = when {
+    engineState.isLoaded -> "Context up to ${engineState.contextLen} tokens"
+    configuredContext == AppSettings.CONTEXT_MAX -> "Context set when the model loads"
+    else -> "Context up to $configuredContext tokens"
+  }
+
   fun effectiveContextTokens(
     configuredContext: Int,
     engineState: EngineState,
-  ): Int = if (engineState.isLoaded) engineState.contextLen else configuredContext
+    modelLimit: Int? = null,
+  ): Int = when {
+    engineState.isLoaded -> engineState.contextLen
+    configuredContext == AppSettings.CONTEXT_MAX ->
+      modelLimit?.takeIf { it > 0 } ?: AegonEngine.FALLBACK_MAX_CONTEXT
+    else -> modelLimit?.takeIf { it > 0 }?.let { minOf(configuredContext, it) } ?: configuredContext
+  }
 
   fun contextLimitNote(engineState: EngineState): String? =
     engineState.contextLimitNote()

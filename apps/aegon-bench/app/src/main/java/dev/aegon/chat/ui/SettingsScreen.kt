@@ -39,6 +39,7 @@ import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.ThemeMode
+import dev.aegon.chat.settings.contextLabel
 import dev.aegon.chat.ui.components.AegonNavRow
 import dev.aegon.chat.ui.components.AegonSheet
 import dev.aegon.chat.ui.components.AegonSwitchRow
@@ -124,13 +125,24 @@ fun SettingsScreen(
         checked = settings.speculativeDecoding,
         onCheckedChange = actions.onSpeculativeChange,
       )
-      ChoiceRow("Context length", "Tokens the model can look back on") {
+      val overrideCount = models.installed.count { it.id in settings.contextOverrides }
+      val overrideNote = when (overrideCount) {
+        0 -> null
+        1 -> "1 model uses its own, set in Models"
+        else -> "$overrideCount models use their own, set in Models"
+      }
+      ChoiceRow(
+        title = "Context length",
+        subtitle = "Tokens a model can look back on. Shrinks to fit free memory",
+        extraLine = overrideNote,
+      ) {
         SegmentedChoice(
-          options = AppSettings.PRESET_CONTEXT_SIZES,
+          options = AppSettings.CONTEXT_CHOICES,
           selected = settings.contextSize,
           onSelect = actions.onContextSizeChange,
-          label = ::contextPresetLabel,
+          label = ::contextLabel,
           mono = true,
+          description = ::contextChoiceDescription,
         )
       }
       ChoiceRow("Answer length", "Most tokens in one answer") {
@@ -213,7 +225,13 @@ fun SettingsScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChoiceRow(title: String, subtitle: String, divider: Boolean = true, control: @Composable () -> Unit) {
+private fun ChoiceRow(
+  title: String,
+  subtitle: String,
+  divider: Boolean = true,
+  extraLine: String? = null,
+  control: @Composable () -> Unit,
+) {
   FlowRow(
     modifier = Modifier
       .fillMaxWidth()
@@ -222,7 +240,12 @@ private fun ChoiceRow(title: String, subtitle: String, divider: Boolean = true, 
     horizontalArrangement = Arrangement.SpaceBetween,
     itemVerticalAlignment = Alignment.CenterVertically,
   ) {
-    RowLabel(title, subtitle, Modifier.padding(top = 4.dp, end = 12.dp))
+    Column(Modifier.padding(top = 4.dp, end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+      RowLabel(title, subtitle)
+      if (extraLine != null) {
+        Text(extraLine, style = AegonType.caption, color = Aegon.colors.textMuted)
+      }
+    }
     control()
   }
 }
@@ -283,9 +306,6 @@ private fun SystemPromptField(saved: String, onChange: (String) -> Unit) {
     )
   }
 }
-
-private fun contextPresetLabel(tokens: Int): String =
-  if (tokens % 1024 == 0) "${tokens / 1024}K" else tokens.toString()
 
 private fun templateLabel(family: ChatTemplateFamily): String = when (family) {
   ChatTemplateFamily.AUTO -> "Auto"

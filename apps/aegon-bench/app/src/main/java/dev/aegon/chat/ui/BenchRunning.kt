@@ -132,7 +132,7 @@ private fun ProcessorPill(processor: BenchProcessor, active: Boolean) {
     horizontalArrangement = Arrangement.spacedBy(7.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    HexDot(if (active) processor.color else c.textMuted)
+    HexDot(if (active) processor.ink.line else c.line)
     Text(processor.label, style = AegonType.pill, color = c.text, maxLines = 1, softWrap = false)
   }
 }
@@ -166,7 +166,7 @@ private fun LiveCard(
       CoolingClock(cooling, clockNs)
     } else {
       TwoColumns(2, gap = 12.dp) { i -> if (i == 0) Clock(live, moment) else Rate(live, moment) }
-      LiveSpark(live.processor.color, trace, moment, if (short) 26.dp else 38.dp)
+      LiveSpark(live.processor.ink.line, trace, moment, if (short) 26.dp else 38.dp)
     }
   }
 }

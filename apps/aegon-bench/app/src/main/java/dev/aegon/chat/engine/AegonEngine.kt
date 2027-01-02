@@ -5,12 +5,17 @@ import android.util.Log
 import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.ModelPreset
+import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.contextLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
@@ -25,12 +30,33 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+enum class ContextLimit {
+  NONE,
+  MODEL,
+  MEMORY,
+}
+
+internal fun defaultContextLimit(
+  loadedModelPath: String?,
+  contextLen: Int,
+  requestedContextLen: Int,
+  modelContextLimit: Int?,
+): ContextLimit = when {
+  loadedModelPath == null -> ContextLimit.NONE
+  modelContextLimit != null && contextLen < minOf(requestedContextLen, modelContextLimit) -> ContextLimit.MEMORY
+  requestedContextLen != AppSettings.CONTEXT_MAX && contextLen < requestedContextLen -> ContextLimit.MODEL
+  else -> ContextLimit.NONE
+}
+
 data class EngineState(
   val loadedModelPath: String? = null,
   val requestedBackend: Backend? = null,
   val activeBackend: Backend? = null,
   val contextLen: Int = AegonEngine.DEFAULT_CONTEXT_LEN,
   val requestedContextLen: Int = contextLen,
+  val contextLimit: ContextLimit = defaultContextLimit(loadedModelPath, contextLen, requestedContextLen, null),
+  val modelContextLimit: Int? = null,
+  val loadId: Long = 0L,
   val speculative: Boolean = true,
   val isGenerating: Boolean = false,
   val hasVision: Boolean = false,
@@ -41,17 +67,27 @@ data class EngineState(
     get() = loadedModelPath != null
 
   val isContextReduced: Boolean
-    get() = isLoaded && contextLen < requestedContextLen
+    get() = isLoaded && contextLimit != ContextLimit.NONE
 
   fun contextLimitNote(): String? {
-    if (!isContextReduced) return null
-    val backendName = when (activeBackend ?: requestedBackend) {
-      Backend.HEXAGON -> "Hexagon"
-      Backend.VULKAN -> "Vulkan"
-      Backend.CPU -> "CPU"
-      Backend.AUTO, null -> return null
+    if (!isLoaded) return null
+    return when (contextLimit) {
+      ContextLimit.NONE -> null
+      ContextLimit.MEMORY -> if (requestedContextLen == AppSettings.CONTEXT_MAX) {
+        null
+      } else {
+        "Running at $contextLen instead of ${contextLabel(requestedContextLen)} to fit free memory."
+      }
+      ContextLimit.MODEL -> {
+        val backendName = when (activeBackend ?: requestedBackend) {
+          Backend.HEXAGON -> "Hexagon"
+          Backend.VULKAN -> "Vulkan"
+          Backend.CPU -> "CPU"
+          Backend.AUTO, null -> return null
+        }
+        "This model reads at most $contextLen tokens on $backendName."
+      }
     }
-    return "This model reads at most $contextLen tokens on $backendName."
   }
 }
 
@@ -237,12 +273,43 @@ class AegonEngine internal constructor(
   companion object {
     private const val TAG = "AegonEngine"
     const val DEFAULT_CONTEXT_LEN = 16384
+    const val FALLBACK_MAX_CONTEXT = 32768
+    const val MIN_STEP_DOWN_CONTEXT = 2048
     const val DEFAULT_MAX_TOKENS = 512
     const val DEFAULT_TEMPERATURE = 0.7f
     const val DEFAULT_TOP_P = 0.95f
     const val DEFAULT_TOP_K = 64
     private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
     internal const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
+    private val STEP_DOWN_LADDER = listOf(65536, 49152, 32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048)
+
+    internal fun buildStepDownCandidates(startCtx: Int, minCtx: Int): List<Int> {
+      val floor = minCtx.coerceAtMost(startCtx)
+      val out = ArrayList<Int>(STEP_DOWN_LADDER.size + 4)
+      out.add(startCtx)
+      var current = startCtx
+      while (current > 65536 && current > floor) {
+        val next = ((current / 2) / 1024) * 1024
+        if (next <= 65536 || next <= floor || next >= current) break
+        out.add(next)
+        current = next
+      }
+      var lastAdded = out.last()
+      for (step in STEP_DOWN_LADDER) {
+        if (step < lastAdded && step >= floor) {
+          out.add(step)
+          lastAdded = step
+        }
+      }
+      if (floor < lastAdded) {
+        out.add(floor)
+      }
+      return out
+    }
+
+    private fun isFatalModelError(t: Throwable): Boolean =
+      t is FileNotFoundException ||
+        (t as? AegonNativeException)?.statusCode == AegonNative.STATUS_ERR_MODEL_INVALID
 
     internal fun vkCachePath(context: Context): String =
       File((context.applicationContext ?: context).cacheDir, VK_CACHE_FILENAME).absolutePath
@@ -267,6 +334,7 @@ class AegonEngine internal constructor(
 
   private val enginePtr = AtomicLong(0L)
   private val sessionPtr = AtomicLong(0L)
+  private val loadIdGen = AtomicLong(0L)
   private var currentSampling: SamplingConfig? = null
   private var currentLoops: Int = 1
   private var maxLoops: Int = 1
@@ -277,6 +345,9 @@ class AegonEngine internal constructor(
 
   private val _state = MutableStateFlow(EngineState())
   override val state: StateFlow<EngineState> = _state.asStateFlow()
+
+  private val _loadEvents = MutableSharedFlow<EngineState>(extraBufferCapacity = 16)
+  val loadEvents: SharedFlow<EngineState> = _loadEvents.asSharedFlow()
 
   override val loadedModelPath: String?
     get() = _state.value.loadedModelPath
@@ -304,7 +375,11 @@ class AegonEngine internal constructor(
     numThreads: Int,
   ): Backend {
     check(!closed.get()) { "AegonEngine has been closed" }
-    val normalizedCtx = contextLen.coerceAtLeast(256)
+    val normalizedCtx = if (contextLen == AppSettings.CONTEXT_MAX) {
+      AppSettings.CONTEXT_MAX
+    } else {
+      contextLen.coerceAtLeast(256)
+    }
     cancel()
 
     return withContext(dispatcher) {
@@ -316,82 +391,140 @@ class AegonEngine internal constructor(
         throw FileNotFoundException("Model file not found: $path")
       }
 
-      val dspDir = dspExtractor(backend)
       val vkCachePath = File(cacheDirProvider(), VK_CACHE_FILENAME).absolutePath
       val specMode = speculativeMode(speculative)
+      val routes = if (backend == Backend.AUTO) {
+        listOf(Backend.HEXAGON, Backend.VULKAN, Backend.CPU)
+      } else {
+        listOf(backend)
+      }
 
-      var newEngine = 0L
-      var newSession = 0L
-      try {
-        var effectiveCtx = normalizedCtx
-        if (backend == Backend.HEXAGON) {
-          val modelLimit = native.modelMaxContext(backend.nativeCode, modelFile.absolutePath)
-          if (modelLimit in 1 until effectiveCtx) {
-            effectiveCtx = modelLimit
+      var lastError: Throwable? = null
+      var lastMemoryError: Throwable? = null
+      var lastMemoryMinCtx = MIN_STEP_DOWN_CONTEXT
+      var lastRouteEndedWithMemory = false
+
+      for (route in routes) {
+        val dspDir = if (route.requiresDspSkeleton) dspExtractor(route) else null
+        val queriedLimit = runCatching {
+          native.modelMaxContext(route.nativeCode, modelFile.absolutePath)
+        }.getOrDefault(0).takeIf { it > 0 }
+        val upperBound = queriedLimit ?: FALLBACK_MAX_CONTEXT
+        val startCtx = minOf(normalizedCtx, upperBound)
+        val minCtx = minOf(MIN_STEP_DOWN_CONTEXT, startCtx)
+        val candidates = buildStepDownCandidates(startCtx, minCtx)
+
+        for ((index, candidateCtx) in candidates.withIndex()) {
+          var newEngine = 0L
+          var newSession = 0L
+          try {
+            newEngine = native.load(
+              modelPath = modelFile.absolutePath,
+              route = route.nativeCode,
+              numThreads = numThreads,
+              dspLibDir = dspDir?.absolutePath,
+              vkCachePath = vkCachePath,
+              maxContextLen = candidateCtx,
+              speculativeMode = specMode,
+            )
+
+            val initialSampling = SamplingConfig(
+              temperature = DEFAULT_TEMPERATURE,
+              topP = DEFAULT_TOP_P,
+              topK = DEFAULT_TOP_K,
+              seed = 0L,
+            )
+            newSession = native.createSession(
+              enginePtr = newEngine,
+              maxContextLen = candidateCtx,
+              temperature = initialSampling.temperature,
+              topP = initialSampling.topP,
+              topK = initialSampling.topK,
+              seed = initialSampling.seed,
+              speculativeMode = specMode,
+            )
+
+            val stats = native.getStats(newSession)
+            val resolvedBackend = Backend.fromNativeCode(stats.activeBackend)
+            val modelHasVision = native.modelHasVision(newEngine)
+            val actualContextLen = native.sessionMaxContext(newSession)
+              .takeIf { it > 0 }
+              ?: candidateCtx
+            val steppedDownForMemory = index > 0
+            val effectiveModelLimit = queriedLimit ?: actualContextLen.takeIf { !steppedDownForMemory && it < startCtx }
+            val contextLimit = when {
+              steppedDownForMemory -> ContextLimit.MEMORY
+              effectiveModelLimit != null && actualContextLen < minOf(normalizedCtx, effectiveModelLimit) ->
+                ContextLimit.MEMORY
+              normalizedCtx != AppSettings.CONTEXT_MAX && actualContextLen < normalizedCtx -> ContextLimit.MODEL
+              else -> ContextLimit.NONE
+            }
+            val loopInfo = native.getLoops(newSession)
+            val activeLoops = loopInfo.getOrElse(0) { 1 }.coerceAtLeast(1)
+            val detectedMaxLoops = loopInfo.getOrElse(1) { 1 }.coerceAtLeast(1)
+
+            enginePtr.set(newEngine)
+            sessionPtr.set(newSession)
+            currentSampling = initialSampling
+            currentLoops = activeLoops
+            maxLoops = detectedMaxLoops
+            draftAttemptedForSession = false
+
+            val loadedState = EngineState(
+              loadedModelPath = modelFile.absolutePath,
+              requestedBackend = backend,
+              activeBackend = resolvedBackend,
+              contextLen = actualContextLen,
+              requestedContextLen = normalizedCtx,
+              contextLimit = contextLimit,
+              modelContextLimit = effectiveModelLimit,
+              loadId = loadIdGen.incrementAndGet(),
+              speculative = speculative,
+              isGenerating = false,
+              hasVision = modelHasVision,
+              loops = activeLoops,
+              maxLoops = detectedMaxLoops,
+            )
+            _state.value = loadedState
+            _loadEvents.tryEmit(loadedState)
+            return@withContext resolvedBackend
+          } catch (t: Throwable) {
+            if (newSession != 0L) runCatching { native.destroySession(newSession) }
+            if (newEngine != 0L) runCatching { native.unload(newEngine) }
+            if (t is CancellationException) {
+              _state.value = EngineState()
+              throw t
+            }
+            if (EngineMemoryGuard.isMemoryGuardError(t)) {
+              lastMemoryError = t
+              lastMemoryMinCtx = minCtx
+              lastError = t
+              lastRouteEndedWithMemory = true
+            } else {
+              lastError = t
+              lastRouteEndedWithMemory = false
+              if (routes.size == 1 || isFatalModelError(t)) {
+                _state.value = EngineState()
+                throw t
+              }
+              break
+            }
           }
         }
-        newEngine = native.load(
-          modelPath = modelFile.absolutePath,
-          route = backend.nativeCode,
-          numThreads = numThreads,
-          dspLibDir = dspDir?.absolutePath,
-          vkCachePath = vkCachePath,
-          maxContextLen = effectiveCtx,
-          speculativeMode = specMode,
-        )
-
-        val initialSampling = SamplingConfig(
-          temperature = DEFAULT_TEMPERATURE,
-          topP = DEFAULT_TOP_P,
-          topK = DEFAULT_TOP_K,
-          seed = 0L,
-        )
-        newSession = native.createSession(
-          enginePtr = newEngine,
-          maxContextLen = effectiveCtx,
-          temperature = initialSampling.temperature,
-          topP = initialSampling.topP,
-          topK = initialSampling.topK,
-          seed = initialSampling.seed,
-          speculativeMode = specMode,
-        )
-
-        val stats = native.getStats(newSession)
-        val resolvedBackend = Backend.fromNativeCode(stats.activeBackend)
-        val modelHasVision = native.modelHasVision(newEngine)
-        val actualContextLen = native.sessionMaxContext(newSession)
-          .takeIf { it > 0 }
-          ?: effectiveCtx
-        val loopInfo = native.getLoops(newSession)
-        val activeLoops = loopInfo.getOrElse(0) { 1 }.coerceAtLeast(1)
-        val detectedMaxLoops = loopInfo.getOrElse(1) { 1 }.coerceAtLeast(1)
-
-        enginePtr.set(newEngine)
-        sessionPtr.set(newSession)
-        currentSampling = initialSampling
-        currentLoops = activeLoops
-        maxLoops = detectedMaxLoops
-        draftAttemptedForSession = false
-
-        _state.value = EngineState(
-          loadedModelPath = modelFile.absolutePath,
-          requestedBackend = backend,
-          activeBackend = resolvedBackend,
-          contextLen = actualContextLen,
-          requestedContextLen = normalizedCtx,
-          speculative = speculative,
-          isGenerating = false,
-          hasVision = modelHasVision,
-          loops = activeLoops,
-          maxLoops = detectedMaxLoops,
-        )
-        resolvedBackend
-      } catch (t: Throwable) {
-        if (newSession != 0L) runCatching { native.destroySession(newSession) }
-        if (newEngine != 0L) runCatching { native.unload(newEngine) }
-        _state.value = EngineState()
-        throw t
       }
+
+      _state.value = EngineState()
+      if (lastMemoryError != null && lastRouteEndedWithMemory) {
+        val raw = lastMemoryError.message?.takeIf { it.isNotBlank() }
+          ?: runCatching { native.getLastError() }.getOrNull()?.takeIf { it.isNotBlank() }
+          ?: lastMemoryError.javaClass.simpleName
+        throw LowMemoryLoadException(
+          minimumContextLen = lastMemoryMinCtx,
+          rawError = raw,
+          cause = lastMemoryError,
+        )
+      }
+      throw lastError ?: IllegalStateException("Failed to load model")
     }
   }
 

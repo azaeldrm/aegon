@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -31,7 +32,7 @@ import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.ModelCatalog
-import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.lineName
 import dev.aegon.chat.server.EngineOwner
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.AppShell
@@ -41,6 +42,7 @@ import dev.aegon.chat.ui.BenchActions
 import dev.aegon.chat.ui.BenchRunningDialog
 import dev.aegon.chat.ui.BenchScreen
 import dev.aegon.chat.ui.ChatScreen
+import dev.aegon.chat.ui.ContextSheetContent
 import dev.aegon.chat.ui.FirstRunPane
 import dev.aegon.chat.ui.KeepScreenOn
 import dev.aegon.chat.ui.LocalServerActions
@@ -105,12 +107,26 @@ class MainActivity : ComponentActivity() {
         val localServerState by chatApp.localServerController.state.collectAsStateWithLifecycle()
         val reachableAddresses by chatApp.reachableAddresses.collectAsStateWithLifecycle()
         val gateOwner by chatApp.engineGate.owner.collectAsStateWithLifecycle()
+        val reloadPendingPath by chatApp.reloadSignal.pendingPath.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
         var showLocalServer by rememberSaveable { mutableStateOf(requestedLocalServer) }
         var showBenchRunning by remember { mutableStateOf(false) }
         var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
         var showBackends by rememberSaveable { mutableStateOf(false) }
+        var contextSheetModelId by rememberSaveable { mutableStateOf<String?>(null) }
+        var dismissedMemoryLoadId by rememberSaveable { mutableLongStateOf(-1L) }
+        val openContextSheet = { modelId: String ->
+          val active = modelState.activeModel
+          if (active != null &&
+            active.id == modelId &&
+            engineState.isLoaded &&
+            engineState.loadedModelPath == active.file.absolutePath
+          ) {
+            dismissedMemoryLoadId = engineState.loadId
+          }
+          contextSheetModelId = modelId
+        }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
         var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -226,6 +242,7 @@ class MainActivity : ComponentActivity() {
           onRefreshCatalog = { chatApp.refreshCatalog(force = true) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
+          onOpenContext = { openContextSheet(it.id) },
         )
 
         LaunchedEffect(tab, modelsPage) {
@@ -289,6 +306,9 @@ class MainActivity : ComponentActivity() {
               actions = modelsActions,
               contextSize = settings.contextSize,
               backend = settings.backend,
+              contextOverrides = settings.contextOverrides,
+              lastFitContexts = settings.lastFitContexts,
+              engineState = engineState,
             )
 
             AppTab.SETTINGS -> if (showLocalServer) {
@@ -368,6 +388,9 @@ class MainActivity : ComponentActivity() {
                 waitingForLocalServer = waitingForLocalServer,
                 onOpenModels = { tab = AppTab.MODELS },
                 onOpenBackends = { showBackends = true },
+                onOpenContext = { active?.let { openContextSheet(it.id) } },
+                externalDismissedMemoryLoadId = dismissedMemoryLoadId,
+                onDismissMemoryNote = { dismissedMemoryLoadId = it },
                 canAttachImages = canAttachImages,
                 attachedImages = pendingImages,
                 attachmentError = attachmentError,
@@ -411,12 +434,28 @@ class MainActivity : ComponentActivity() {
           AegonSheet(onDismiss = { showBackends = false }) {
             BackendSheetContent(
               selected = settings.backend,
-              modelLabel = modelState.activeModel?.shortLabel,
+              modelLabel = modelState.activeModel?.lineName,
               vulkanOnly = modelState.activeModel?.vulkanOnly == true,
+              modelTier = modelState.activeModel?.tier,
               onSelect = {
                 chatApp.updateBackend(it)
                 showBackends = false
               },
+            )
+          }
+        }
+
+        val sheetModel = contextSheetModelId?.let { id -> modelState.installed.firstOrNull { it.id == id } }
+        if (sheetModel != null) {
+          AegonSheet(onDismiss = { contextSheetModelId = null }) {
+            ContextSheetContent(
+              model = sheetModel,
+              settings = settings,
+              engineState = engineState,
+              reloadPending = reloadPendingPath == sheetModel.file.absolutePath,
+              onSetOverride = { choice -> chatApp.updateModelContextSize(sheetModel.id, choice) },
+              onReload = { chatApp.requestContextReload(sheetModel.file.absolutePath) },
+              isActive = sheetModel.id == modelState.activeModel?.id,
             )
           }
         }

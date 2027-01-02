@@ -76,9 +76,21 @@ class SettingsStoreTest {
 
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.HEXAGON)))
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.VULKAN)))
-    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(contextSize = 8192)))
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(speculativeDecoding = false)))
 
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(contextSize = 8192)))
+    assertFalse(
+      SettingsMapper.requiresEngineReload(
+        base,
+        base.copy(contextOverrides = mapOf("m.aegon" to 4096)),
+      ),
+    )
+    assertFalse(
+      SettingsMapper.requiresEngineReload(
+        base,
+        base.copy(lastFitContexts = mapOf("m.aegon" to 12288)),
+      ),
+    )
     assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(temperature = 0.2)))
     assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(maxOutputTokens = 1024)))
     assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(systemPrompt = "Be brief.")))
@@ -89,6 +101,19 @@ class SettingsStoreTest {
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(systemPrompt = "Be brief.")))
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(chatTemplate = ChatTemplateFamily.QWEN35)))
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(loops = 3)))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(contextSize = 8192)))
+    assertFalse(
+      SettingsMapper.requiresSessionReset(
+        base,
+        base.copy(contextOverrides = mapOf("m.aegon" to 4096)),
+      ),
+    )
+    assertFalse(
+      SettingsMapper.requiresSessionReset(
+        base,
+        base.copy(lastFitContexts = mapOf("m.aegon" to 12288)),
+      ),
+    )
     assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(maxOutputTokens = 1024)))
     assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(profile = PackProfile.Q4)))
   }
@@ -304,5 +329,82 @@ class SettingsStoreTest {
     store.updateAll(AppSettings(localServerAccess = LocalServerAccess.LAN, localServerToken = ""))
     assertEquals(LocalServerAccess.LAN, store.settings.first().localServerAccess)
     assertEquals("", store.settings.first().localServerToken)
+  }
+
+  @Test
+  fun contextMaxOverridesAndLastFitRoundTripClearAndSurviveUpdateAll() = runTest {
+    assertEquals(
+      listOf(2048, 4096, 8192, 16384, 32768, AppSettings.CONTEXT_MAX),
+      AppSettings.CONTEXT_CHOICES,
+    )
+    assertEquals(AppSettings.CONTEXT_MAX, AppSettings.normalizeContextChoice(AppSettings.CONTEXT_MAX))
+    assertEquals(AppSettings.MAX_CONTEXT_SIZE, AppSettings.normalizeContextChoice(999_999))
+    assertEquals(AppSettings.MIN_CONTEXT_SIZE, AppSettings.normalizeContextChoice(128))
+    assertEquals("Max", contextLabel(AppSettings.CONTEXT_MAX))
+    assertEquals("8K", contextLabel(8192))
+    assertEquals("9472", contextLabel(9472))
+
+    val mapped = SettingsMapper.fromPreferences(
+      mutablePreferencesOf(
+        SettingsKeys.CONTEXT_SIZE to AppSettings.CONTEXT_MAX,
+        SettingsKeys.contextOverrideKey("model-a.aegon") to 8192,
+        SettingsKeys.contextOverrideKey("model-b.aegon") to AppSettings.CONTEXT_MAX,
+        SettingsKeys.contextOverrideKey("model-c.aegon") to 999_999,
+        SettingsKeys.lastFitContextKey("model-b.aegon") to 49152,
+        SettingsKeys.lastFitContextKey("model-zero.aegon") to 0,
+      ),
+    )
+    assertEquals(AppSettings.CONTEXT_MAX, mapped.contextSize)
+    assertEquals(8192, mapped.contextChoice("model-a.aegon"))
+    assertEquals(AppSettings.CONTEXT_MAX, mapped.contextChoice("model-b.aegon"))
+    assertEquals(AppSettings.MAX_CONTEXT_SIZE, mapped.contextChoice("model-c.aegon"))
+    assertEquals(AppSettings.CONTEXT_MAX, mapped.contextChoice("unknown.aegon"))
+    assertTrue(mapped.hasContextOverride("model-a.aegon"))
+    assertFalse(mapped.hasContextOverride("unknown.aegon"))
+    assertEquals(49152, mapped.lastFitContext("model-b.aegon"))
+    assertNull(mapped.lastFitContext("model-zero.aegon"))
+
+    val storeFile = tempFolder.newFile("aegon_settings_context_overrides.preferences_pb")
+    val store = SettingsStore(
+      PreferenceDataStoreFactory.create(scope = backgroundScope, produceFile = { storeFile }),
+    )
+    store.setContextSize(AppSettings.CONTEXT_MAX)
+    assertEquals(AppSettings.CONTEXT_MAX, store.settings.first().contextSize)
+
+    store.setModelContextSize("model-a.aegon", 4096)
+    store.setModelContextSize("model-b.aegon", AppSettings.CONTEXT_MAX)
+    store.setModelContextSize("   ", 4096)
+    store.setLastFitContext("model-b.aegon", 24576)
+    store.setLastFitContext("model-a.aegon", 12288)
+    store.setLastFitContext("   ", 8192)
+
+    val loaded = store.settings.first()
+    assertEquals(mapOf("model-a.aegon" to 4096, "model-b.aegon" to AppSettings.CONTEXT_MAX), loaded.contextOverrides)
+    assertEquals(mapOf("model-a.aegon" to 12288, "model-b.aegon" to 24576), loaded.lastFitContexts)
+
+    store.clearModelContextSettings("model-a.aegon")
+    val afterClear = store.settings.first()
+    assertEquals(mapOf("model-b.aegon" to AppSettings.CONTEXT_MAX), afterClear.contextOverrides)
+    assertEquals(mapOf("model-b.aegon" to 24576), afterClear.lastFitContexts)
+
+    store.setModelContextSize("model-b.aegon", null)
+    store.setLastFitContext("model-b.aegon", 0)
+    val afterRemove = store.settings.first()
+    assertTrue(afterRemove.contextOverrides.isEmpty())
+    assertTrue(afterRemove.lastFitContexts.isEmpty())
+
+    store.setModelContextSize("stale.aegon", 2048)
+    store.setLastFitContext("stale.aegon", 4096)
+    store.updateAll(
+      AppSettings(
+        contextSize = AppSettings.CONTEXT_MAX,
+        contextOverrides = mapOf("fresh.aegon" to 32768),
+        lastFitContexts = mapOf("fresh.aegon" to 65536),
+      ),
+    )
+    val afterUpdateAll = store.settings.first()
+    assertEquals(AppSettings.CONTEXT_MAX, afterUpdateAll.contextSize)
+    assertEquals(mapOf("fresh.aegon" to 32768), afterUpdateAll.contextOverrides)
+    assertEquals(mapOf("fresh.aegon" to 65536), afterUpdateAll.lastFitContexts)
   }
 }

@@ -1,14 +1,18 @@
 package dev.aegon.chat.server
 
+import android.util.Log
 import dev.aegon.chat.chat.ChatTemplate
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonNative
-import dev.aegon.chat.engine.AegonNativeException
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineMemoryGuard
+import dev.aegon.chat.engine.EngineReloadSignal
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.GenerationEvent
+import dev.aegon.chat.engine.LowMemoryLoadException
+import dev.aegon.chat.engine.queryModelContextLimit
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.MiniJsonValue
@@ -77,6 +81,11 @@ internal class ServerSession(
   private val callIdGenerator: () -> String = ::randomCallId,
   loadDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val reloadInstalledModels: (suspend () -> List<InstalledModel>)? = null,
+  private val reloadSignal: EngineReloadSignal = EngineReloadSignal(),
+  private val modelMaxContext: (Backend, String) -> Int = { backend, path ->
+    queryModelContextLimit(path, backend).limit ?: 0
+  },
+  private val warnLog: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
 ) : ApiBackend {
 
   private sealed interface Phase {
@@ -155,7 +164,7 @@ internal class ServerSession(
         status = status,
         failed = errorMsg != null,
         error = errorMsg,
-        contextLen = if (isLoaded) engineState.contextLen else currentSettings.contextSize,
+        contextLen = if (isLoaded) engineState.contextLen else unloadedContextLen(model, currentSettings),
         hasVision = if (isLoaded) (engineState.hasVision || model.hasVision) else model.hasVision,
         backend = if (isLoaded) engineState.activeBackend?.name?.lowercase(Locale.US) else null,
       )
@@ -189,7 +198,16 @@ internal class ServerSession(
         modelAlias = engineState.loadedModelPath?.let { File(it).name },
         chatTemplate = "",
         hasVision = engineState.hasVision,
-        contextLen = if (engineState.isLoaded) engineState.contextLen else currentSettings.contextSize,
+        contextLen = if (engineState.isLoaded) {
+          engineState.contextLen
+        } else {
+          activeModel()?.let { unloadedContextLen(it, currentSettings) }
+            ?: if (currentSettings.contextSize == AppSettings.CONTEXT_MAX) {
+              AegonEngine.FALLBACK_MAX_CONTEXT
+            } else {
+              currentSettings.contextSize
+            }
+        },
       )
     }
 
@@ -210,7 +228,7 @@ internal class ServerSession(
       modelAlias = model.id,
       chatTemplate = ToolTemplates.chatTemplateDescriptor(family, template.supportsThinking),
       hasVision = if (isLoaded) (engineState.hasVision || model.hasVision) else model.hasVision,
-      contextLen = if (isLoaded) engineState.contextLen else currentSettings.contextSize,
+      contextLen = if (isLoaded) engineState.contextLen else unloadedContextLen(model, currentSettings),
     )
   }
 
@@ -237,7 +255,8 @@ internal class ServerSession(
     }
     if (alreadyLoadingSame) return
 
-    if (gate.owner.value == null && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
+    val reloadPending = reloadSignal.isPendingFor(desiredLoad.modelPath)
+    if (!reloadPending && gate.owner.value == null && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
       synchronized(modelStateLock) {
         failedLoads.remove(model.id)
       }
@@ -254,7 +273,8 @@ internal class ServerSession(
         rejectIfOwner = EngineOwner.BENCH,
       ) {
         val currentJob = coroutineContext[Job]
-        if (isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
+        val forceReload = reloadSignal.consumeIfMatching(desiredLoad.modelPath)
+        if (!forceReload && isAlreadyLoaded(engine.state.value, currentSettings, desiredLoad)) {
           synchronized(modelStateLock) {
             failedLoads.remove(model.id)
           }
@@ -446,10 +466,11 @@ internal class ServerSession(
     val maxTokens = (request.maxTokens ?: currentSettings.maxOutputTokens).coerceAtLeast(1)
 
     val engineState = engine.state.value
-    val alreadyLoaded = isAlreadyLoaded(engineState, currentSettings, desiredLoad)
+    val forceReload = reloadSignal.consumeIfMatching(desiredLoad.modelPath)
+    val alreadyLoaded = !forceReload && isAlreadyLoaded(engineState, currentSettings, desiredLoad)
 
     val decision = kvPrefix.decide(
-      engineLoaded = engineState.isLoaded,
+      engineLoaded = engineState.isLoaded && !forceReload,
       gateUseCount = currentGateUseCount,
       loadConfig = desiredLoad,
       templateFamily = templateFamily,
@@ -795,8 +816,10 @@ internal class ServerSession(
     } catch (ce: CancellationException) {
       throw ce
     } catch (t: Throwable) {
+      val cpuAlreadyTried = desiredLoad.requestedBackend == Backend.CPU ||
+        (desiredLoad.requestedBackend == Backend.AUTO && t is LowMemoryLoadException)
       val allowCpuFallback = currentSettings.backend == Backend.AUTO &&
-        desiredLoad.requestedBackend != Backend.CPU &&
+        !cpuAlreadyTried &&
         isPinnedMemoryGuardError(t)
       if (allowCpuFallback) {
         setPhase(Phase.Loading(model.id, model.displayName, Backend.CPU.badgeLabel))
@@ -812,21 +835,49 @@ internal class ServerSession(
         } catch (ce: CancellationException) {
           throw ce
         } catch (cpuErr: Throwable) {
-          throw ApiException(
-            status = 503,
-            type = "server_error",
-            message = "Failed to load model '${model.id}': ${formatLoadErrorReason(cpuErr)}",
-            code = "model_load_failed",
-          )
+          throw loadFailureException(model, desiredLoad, cpuErr)
         }
       } else {
-        throw ApiException(
-          status = 503,
-          type = "server_error",
-          message = "Failed to load model '${model.id}': ${formatLoadErrorReason(t)}",
-          code = "model_load_failed",
-        )
+        throw loadFailureException(model, desiredLoad, t)
       }
+    }
+  }
+
+  private fun loadFailureException(
+    model: InstalledModel,
+    desiredLoad: KvLoadConfig,
+    err: Throwable,
+  ): ApiException {
+    if (err is LowMemoryLoadException || EngineMemoryGuard.isMemoryGuardError(err)) {
+      val rawErr = (err as? LowMemoryLoadException)?.rawError
+        ?: err.message?.takeIf { it.isNotBlank() }
+        ?: err.javaClass.simpleName
+      warnLog("Failed to load model '${model.id}' (low memory): $rawErr")
+      val minCtx = (err as? LowMemoryLoadException)?.minimumContextLen
+        ?: minOf(AegonEngine.MIN_STEP_DOWN_CONTEXT, desiredLoad.contextLen)
+      return ApiException(
+        status = 503,
+        type = "server_error",
+        message = "Not enough free memory to load '${model.id}', even with $minCtx tokens of context. Close other apps or use a smaller model.",
+        code = "model_load_failed",
+      )
+    }
+    return ApiException(
+      status = 503,
+      type = "server_error",
+      message = "Failed to load model '${model.id}': ${formatLoadErrorReason(err)}",
+      code = "model_load_failed",
+    )
+  }
+
+  internal fun unloadedContextLen(model: InstalledModel, currentSettings: AppSettings): Int {
+    val choice = currentSettings.contextChoice(model.id)
+    val resolvedBackend = DeviceFit.resolveChatBackend(model.vulkanOnly, currentSettings.backend)
+    val limit = modelMaxContext(resolvedBackend, model.file.absolutePath).takeIf { it > 0 }
+    return if (choice == AppSettings.CONTEXT_MAX) {
+      limit ?: AegonEngine.FALLBACK_MAX_CONTEXT
+    } else {
+      limit?.let { minOf(choice, it) } ?: choice
     }
   }
 
@@ -834,7 +885,7 @@ internal class ServerSession(
     KvLoadConfig(
       modelPath = model.file.absolutePath,
       requestedBackend = DeviceFit.resolveChatBackend(model.vulkanOnly, currentSettings.backend),
-      contextLen = currentSettings.contextSize,
+      contextLen = currentSettings.contextChoice(model.id),
       speculative = currentSettings.speculativeDecoding,
       loops = currentSettings.loops,
     )
@@ -1007,6 +1058,7 @@ internal class ServerSession(
   }
 
   companion object {
+    private const val TAG = "ServerSession"
     private const val CALL_ID_LENGTH = 24
     private const val CALL_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     private val secureRandom = SecureRandom()
@@ -1014,10 +1066,7 @@ internal class ServerSession(
     private const val APP_PINNED_MEM_HINT = "switch the backend to CPU or Auto in Aegon settings, or close other apps"
 
     internal fun isPinnedMemoryGuardError(t: Throwable): Boolean =
-      generateSequence(t) { it.cause }.any { cur ->
-        cur.message.orEmpty().contains("pinned memory", ignoreCase = true) ||
-          (cur is AegonNativeException && cur.statusCode == AegonNative.STATUS_ERR_OUT_OF_MEMORY)
-      }
+      EngineMemoryGuard.isMemoryGuardError(t)
 
     internal fun formatLoadErrorReason(t: Throwable): String {
       val raw = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
