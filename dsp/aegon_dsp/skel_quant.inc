@@ -570,8 +570,9 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
     float *qkv_b = cj->conv_out;
     float *snap_base = cj->snap_conv_base;
     uint32_t snap_stride = cj->snap_conv_stride_f32;
-    uint32_t qkv_al = (((uintptr_t)qkv_b) & 127u) == 0u && (dim & 31u) == 0u;
-    uint32_t stride_b = dim * 4u;
+    uint32_t stride = cj->qkv_stride ? cj->qkv_stride : dim;
+    uint32_t qkv_al = (((uintptr_t)qkv_b) & 127u) == 0u && (stride & 31u) == 0u;
+    uint32_t stride_b = stride * 4u;
 
     uint32_t c = c0;
     if (c + 32u <= c1 && batch >= 4u && stride_b <= 65535u) {
@@ -589,7 +590,7 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
         if (qkv_al && snap_base == NULL) {
             float *col = qkv_b + c;
             for (uint32_t t = 0u; t < batch; t++) {
-                HVX_Vector *vp = (HVX_Vector *)(col + (size_t)t * dim);
+                HVX_Vector *vp = (HVX_Vector *)(col + (size_t)t * stride);
                 HVX_Vector a3 = *vp;
                 HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
                     Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw0, a0), Q6_Vqf32_vmpy_VsfVsf(vw1, a1)),
@@ -600,7 +601,7 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
             }
         } else if (qkv_al) {
             for (uint32_t t = 0u; t < batch; t++) {
-                HVX_Vector *vp = (HVX_Vector *)(qkv_b + (size_t)t * dim + c);
+                HVX_Vector *vp = (HVX_Vector *)(qkv_b + (size_t)t * stride + c);
                 HVX_Vector a3 = *vp;
                 HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
                     Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw0, a0), Q6_Vqf32_vmpy_VsfVsf(vw1, a1)),
@@ -617,7 +618,7 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
             }
         } else {
             for (uint32_t t = 0u; t < batch; t++) {
-                float *fp = qkv_b + (size_t)t * dim + c;
+                float *fp = qkv_b + (size_t)t * stride + c;
                 HVX_Vector a3 = hvx_load_unaligned(fp);
                 HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(
                     Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw0, a0), Q6_Vqf32_vmpy_VsfVsf(vw1, a1)),
@@ -642,9 +643,9 @@ static void run_conv_silu_batch_slice(uint32_t tid) {
         float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
         float a0 = h0[c], a1 = h1[c], a2 = h2[c];
         for (uint32_t t = 0; t < batch; t++) {
-            float a3 = qkv_b[(size_t)t * dim + c];
+            float a3 = qkv_b[(size_t)t * stride + c];
             float s = w0 * a0 + w1 * a1 + w2 * a2 + w3 * a3;
-            qkv_b[(size_t)t * dim + c] = dsp_silu_fast(s);
+            qkv_b[(size_t)t * stride + c] = dsp_silu_fast(s);
             a0 = a1; a1 = a2; a2 = a3;
             if (__builtin_expect(snap_base != NULL && t + 1u < batch, 0)) {
                 float *sh = snap_base + (size_t)t * snap_stride;

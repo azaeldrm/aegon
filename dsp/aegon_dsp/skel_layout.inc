@@ -187,6 +187,17 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_FITQ_DENSE_FWHT_OUT     131u
 #define JOB_KIND_HMX_FITQ_PACK_ACT       132u
 #define JOB_KIND_FITQ_PREQUANT_B         133u
+#define JOB_KIND_Q4_F32_TAIL_GEMM_B      134u
+#define JOB_KIND_Q4P_HC_NORM_B           135u
+#define JOB_KIND_Q4P_TRUNK_ELEM_B        136u
+
+#define Q4P_ELEM_HC_ACT_DOWN             0u
+#define Q4P_ELEM_INJECT                  1u
+#define Q4P_ELEM_TOPK                    2u
+#define Q4P_ELEM_SHEXP_GATE_DOT          3u
+#define Q4P_ELEM_SHEXP_SILU_MUL          4u
+#define Q4P_ELEM_SHEXP_SCALE             5u
+#define Q4P_ELEM_ATTN_SIGMOID_GATE       6u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u
@@ -397,6 +408,7 @@ typedef struct {
     float *conv_hist;
     float *conv_out;
     uint32_t qkv_dim;
+    uint32_t qkv_stride;
     uint32_t batch;
     float *snap_conv_base;
     uint32_t snap_conv_stride_f32;

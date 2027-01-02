@@ -326,6 +326,41 @@ typedef struct {
         uint32_t        rot_in;
         uint32_t        a8_stride;
     } fitq_prequant_job;
+    struct {
+        const uint8_t  *qs_all;
+        const uint16_t *sc_all;
+        const float    *x_all;
+        float          *deq_rows;
+        float          *out;
+        uint32_t        rows;
+        uint32_t        cols;
+        uint32_t        batch;
+        uint32_t        phase;
+    } q4_f32_tail_job;
+    struct {
+        const float    *h_streams_b;
+        const float    *nw;
+        float          *out_b;
+        uint32_t        batch;
+        uint32_t        hs;
+        uint32_t        hc;
+        float           eps;
+    } q4p_hc_norm_job;
+    struct {
+        uint32_t        mode;
+        const float    *src0;
+        const float    *src1;
+        float          *dst0;
+        float          *dst1;
+        void           *aux_ptr;
+        uint32_t        batch;
+        uint32_t        dim0;
+        uint32_t        dim1;
+        uint32_t        stride0;
+        uint32_t        flag0;
+        float           f0;
+        float           f1;
+    } q4p_elem_job;
     q4_gemm_batch_job_t gemm_b_job;
     q2_g32_job_t q2g_job;
     norm_fuse_job_t norm_fuse_job;
@@ -447,7 +482,7 @@ static float   g_q4_thr_up[4][2048]   __attribute__((aligned(128)));
 static float   g_q4_exp_out[16][2048] __attribute__((aligned(128)));
 static float   g_q4_exp_w[16];
 static float   g_q4p_exp_w[Q4P_BIG_MAX_B][16];
-static float   g_q4p_aux_b[Q4_PREFILL_MAX_B * 128u] __attribute__((aligned(128)));
+static float   g_q4p_aux_b[Q4P_BIG_MAX_B * 128u] __attribute__((aligned(128)));
 
 #define Q4_DBG_MAX_LAYERS 64u
 #define Q4_DBG_MAX_TOKS   4u

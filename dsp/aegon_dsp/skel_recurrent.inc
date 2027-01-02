@@ -692,6 +692,7 @@ static void run_deltanet_batch_slice(uint32_t tid) {
     uint32_t batch = dj->batch;
     uint32_t qkv_stride = dj->qkv_stride;
     uint32_t z_stride = dj->z_stride;
+    uint32_t y_stride = n_vh * d_v;
     uint32_t ab_stride = dj->ab_stride;
     uint32_t chunk = (n_vh + nt - 1u) / nt;
     uint32_t h0 = tid * chunk;
@@ -751,7 +752,7 @@ static void run_deltanet_batch_slice(uint32_t tid) {
             hvx_dn_norm_gate_out_128(
                 sc->o_buf, dj->ssm_norm,
                 dj->z_all + (size_t)t * z_stride + (size_t)h * d_v,
-                dj->y_out + (size_t)t * z_stride + (size_t)h * d_v,
+                dj->y_out + (size_t)t * y_stride + (size_t)h * d_v,
                 dj->eps, dj->use_sigmoid_gate
             );
             if (__builtin_expect(snap_s_base != NULL && t + 1u < batch, 0)) {
