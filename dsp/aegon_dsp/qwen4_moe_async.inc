@@ -1279,17 +1279,52 @@ static int q4p_run_moe_group_batch_into(
             const uint32_t *s0 = (h0->gu_rot_in > 1u) ? (((const uint32_t *)r0) + h0->gu_in_signs_off_w) : NULL;
             size_t q_b = (hs + 127u) & ~((size_t)127u);
             uint32_t n_blk = fitq_a8_block_count(hs);
-            fitq_thr_ws_t ws;
-            fitq_bind_thr_ws(0u, &ws);
-            for (uint32_t t = 0u; t < batch; t++) {
-                fitq_fwht_transform_f32(mixed_in_b + (size_t)t * hs, ws.x_rot, hs, h0->gu_rot_in, s0, 0u, 1u);
-                uint8_t *aslot = a8_table + (size_t)t * a8_stride;
-                fitq_a8_quant_generic(
-                    ws.x_rot, hs,
-                    (int8_t *)aslot,
-                    (float *)(aslot + q_b),
-                    (int32_t *)(aslot + q_b + n_blk * 4u)
-                );
+            size_t a8_total = (size_t)batch * a8_stride;
+            size_t mixed_bytes = (size_t)batch * (size_t)hs * 4u;
+            uintptr_t a8_lo = (uintptr_t)a8_table;
+            uintptr_t a8_hi = a8_lo + a8_total;
+            uintptr_t mx_lo = (uintptr_t)mixed_in_b;
+            uintptr_t mx_hi = mx_lo + mixed_bytes;
+            uint32_t overlaps = (a8_lo < mx_hi && mx_lo < a8_hi) ? 1u : 0u;
+            if (!overlaps) {
+                g_ctx.job_kind = JOB_KIND_FITQ_PREQUANT_B;
+                g_ctx.fitq_prequant_job.mixed_in_b = mixed_in_b;
+                g_ctx.fitq_prequant_job.a8_dst = a8_table;
+                g_ctx.fitq_prequant_job.in_signs = s0;
+                g_ctx.fitq_prequant_job.batch = batch;
+                g_ctx.fitq_prequant_job.hs = hs;
+                g_ctx.fitq_prequant_job.rot_in = h0->gu_rot_in;
+                g_ctx.fitq_prequant_job.a8_stride = (uint32_t)a8_stride;
+                dispatch_current_job();
+            } else {
+                size_t gap = (mixed_bytes > a8_total) ? mixed_bytes : a8_total;
+                size_t tmp_off = scratch_off + q4p_align128(gap);
+                if (tmp_off + a8_total <= sizeof(g_prefill_l2)) {
+                    uint8_t *a8_dst = g_prefill_l2 + tmp_off;
+                    g_ctx.job_kind = JOB_KIND_FITQ_PREQUANT_B;
+                    g_ctx.fitq_prequant_job.mixed_in_b = mixed_in_b;
+                    g_ctx.fitq_prequant_job.a8_dst = a8_dst;
+                    g_ctx.fitq_prequant_job.in_signs = s0;
+                    g_ctx.fitq_prequant_job.batch = batch;
+                    g_ctx.fitq_prequant_job.hs = hs;
+                    g_ctx.fitq_prequant_job.rot_in = h0->gu_rot_in;
+                    g_ctx.fitq_prequant_job.a8_stride = (uint32_t)a8_stride;
+                    dispatch_current_job();
+                    q4p_hvx_copy_bytes(a8_table, a8_dst, a8_total);
+                } else {
+                    fitq_thr_ws_t ws;
+                    fitq_bind_thr_ws(0u, &ws);
+                    for (uint32_t t = 0u; t < batch; t++) {
+                        fitq_fwht_transform_f32(mixed_in_b + (size_t)t * hs, ws.x_rot, hs, h0->gu_rot_in, s0, 0u, 1u);
+                        uint8_t *aslot = a8_table + (size_t)t * a8_stride;
+                        fitq_a8_quant_generic(
+                            ws.x_rot, hs,
+                            (int8_t *)aslot,
+                            (float *)(aslot + q_b),
+                            (int32_t *)(aslot + q_b + n_blk * 4u)
+                        );
+                    }
+                }
             }
             g_q4p_fitq_a8_ready = 1u;
             q4p_prof_mark(Q4PT_MOE_QUANT);

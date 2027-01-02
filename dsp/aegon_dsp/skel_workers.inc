@@ -135,6 +135,7 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_FITQ_DENSE_GEMV:        run_fitq_dense_gemv_slice(tid); break;
         case JOB_KIND_FITQ_DENSE_FWHT_OUT:    run_fitq_dense_fwht_out_slice(tid); break;
         case JOB_KIND_HMX_FITQ_PACK_ACT:      run_hmx_pack_fitq_act_slice(tid); break;
+        case JOB_KIND_FITQ_PREQUANT_B:        run_fitq_prequant_b_slice(tid); break;
         default: break;
     }
 }
@@ -265,7 +266,9 @@ static inline void dispatch_current_job(void) {
          || g_ctx.job_kind == JOB_KIND_HMX_FUSED_GU_GEGLU
          || g_ctx.job_kind == JOB_KIND_HMX_FITQ_PACK_ACT
          || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_GEMV
-         || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_FWHT_OUT)
+         || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_FWHT_OUT
+         || g_ctx.job_kind == JOB_KIND_FITQ_PREQUANT_B
+         || g_ctx.job_kind == JOB_KIND_FITQ_EXPERTS_BATCH)
         && g_ctx.n_threads > 1u) {
         pthread_t th[MAX_WORKERS];
         uint32_t nt = g_ctx.n_threads;

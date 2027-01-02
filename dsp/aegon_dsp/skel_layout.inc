@@ -186,6 +186,7 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_FITQ_DENSE_GEMV         130u
 #define JOB_KIND_FITQ_DENSE_FWHT_OUT     131u
 #define JOB_KIND_HMX_FITQ_PACK_ACT       132u
+#define JOB_KIND_FITQ_PREQUANT_B         133u
 
 #define MAT_DTYPE_Q4_G32 0u
 #define MAT_DTYPE_Q3_G32 1u

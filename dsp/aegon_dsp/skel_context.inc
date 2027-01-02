@@ -317,6 +317,15 @@ typedef struct {
         uint32_t        batch;
         uint32_t        rot_out;
     } fitq_fwht_out_job;
+    struct {
+        const float    *mixed_in_b;
+        uint8_t        *a8_dst;
+        const uint32_t *in_signs;
+        uint32_t        batch;
+        uint32_t        hs;
+        uint32_t        rot_in;
+        uint32_t        a8_stride;
+    } fitq_prequant_job;
     q4_gemm_batch_job_t gemm_b_job;
     q2_g32_job_t q2g_job;
     norm_fuse_job_t norm_fuse_job;
