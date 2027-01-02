@@ -121,11 +121,12 @@ class ModelUrlValidatorTest {
   }
 
   @Test
-  fun catalogInvariantsHoldForAllSixteenPresetsWithZeroGguf() {
-    assertEquals(16, ModelCatalog.presets.size)
-    assertEquals(7, ModelCatalog.presets.count { it.tier == ModelTier.S })
+  fun catalogInvariantsHoldForAllNineteenPresetsWithZeroGguf() {
+    assertEquals(19, ModelCatalog.presets.size)
+    assertEquals(6, ModelCatalog.presets.count { it.tier == ModelTier.XS })
+    assertEquals(3, ModelCatalog.presets.count { it.tier == ModelTier.S })
     assertEquals(6, ModelCatalog.presets.count { it.tier == ModelTier.M })
-    assertEquals(3, ModelCatalog.presets.count { it.tier == ModelTier.L })
+    assertEquals(4, ModelCatalog.presets.count { it.tier == ModelTier.L })
 
     val seenIds = mutableSetOf<String>()
     val seenFileNames = mutableSetOf<String>()
@@ -229,11 +230,11 @@ class ModelUrlValidatorTest {
         assertEquals(655_422_810L, drafter.weightsExpectedBytes)
         assertEquals(Wave1Artifacts.LFM3_1_7B_DRAFTER_RUNTIME_BYTES, drafter.estimatedRuntimeBytes)
         assertEquals(
-          "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/drafter/config.json",
+          "https://huggingface.co/AegonInfer/LFM3-1.7B-XS-aegon/resolve/main/drafter/config.json",
           drafter.configUrl,
         )
         assertEquals(
-          "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/drafter/model.safetensors",
+          "https://huggingface.co/AegonInfer/LFM3-1.7B-XS-aegon/resolve/main/drafter/model.safetensors",
           drafter.weightsUrl,
         )
       } else if (preset.id == ModelCatalog.GRANITE_42_3B.id) {
@@ -260,18 +261,24 @@ class ModelUrlValidatorTest {
       assertTrue("${preset.id} must have verified SHA-256", hexSha256Regex.matches(q4.sha256))
     }
 
-    assertEquals("fitq", ModelCatalog.QWEN_35_4B_S.quant)
-    assertEquals("fitq", ModelCatalog.GEMMA_4_E2B_S.quant)
-    assertEquals("fitq", ModelCatalog.NEMOTRON_DORY2_4B_S.quant)
+    assertEquals("fitq", ModelCatalog.QWEN_35_4B_XS.quant)
+    assertEquals("fitq", ModelCatalog.GEMMA_4_E2B_XS.quant)
+    assertEquals("fitq", ModelCatalog.NEMOTRON_DORY2_4B_XS.quant)
     assertEquals("fitq", ModelCatalog.GRANITE_42_8B_M.quant)
-    assertEquals("fitq", ModelCatalog.GEMMA_4_E4B_M.quant)
+    assertEquals("fitq", ModelCatalog.GEMMA_4_E4B_S.quant)
+    assertEquals("fitq", ModelCatalog.MINICPM5_15B_A2_5B_S.quant)
+    assertEquals("fitq", ModelCatalog.MINICPM5_15B_A2_5B_M.quant)
+    assertEquals("fitq", ModelCatalog.MINICPM5_15B_A2_5B_L.quant)
     assertEquals("fitq", ModelCatalog.QWEN4_35B_A3B_M.quant)
     assertEquals("fitq", ModelCatalog.QWEN4_35B_A3B.quant)
     assertEquals(5_720_000_000L, ModelCatalog.QWEN4_35B_A3B_M.activeRamBytes)
     assertEquals(6_900_000_000L, ModelCatalog.QWEN4_35B_A3B.activeRamBytes)
+    assertTrue(ModelCatalog.MINICPM5_15B_A2_5B_S.isMoE)
+    assertTrue(ModelCatalog.MINICPM5_15B_A2_5B_M.isMoE)
+    assertTrue(ModelCatalog.MINICPM5_15B_A2_5B_L.isMoE)
     assertTrue(ModelCatalog.QWEN4_35B_A3B_M.isMoE)
     assertTrue(ModelCatalog.QWEN4_35B_A3B.isMoE)
-    assertTrue(ModelCatalog.NEMOTRON_DORY2_4B_S.supportsLoops)
+    assertTrue(ModelCatalog.NEMOTRON_DORY2_4B_XS.supportsLoops)
     assertTrue(ModelCatalog.NEMOTRON_DORY2_4B.supportsLoops)
 
     assertEquals(979_953_792L, ModelCatalog.LFM3_1_7B.sizeBytes)
@@ -341,12 +348,12 @@ class ModelUrlValidatorTest {
       )
 
     val e2bSInstalled = listOf(installedItem("Gemma-4-E2B-S.aegon", "Gemma 4 E2B", "fitq", ModelTier.S))
-    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, e2bSInstalled))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_XS, e2bSInstalled))
     assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, e2bSInstalled))
 
     val e2bMInstalled = listOf(installedItem("Gemma-4-E2B-M.aegon", "Gemma 4 E2B", "q4", ModelTier.M))
     assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, e2bMInstalled))
-    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, e2bMInstalled))
+    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_XS, e2bMInstalled))
 
     val qwen4MInstalled = listOf(installedItem("Qwen4-35B-A3B-M.aegon", "Qwen4-35B-A3B", "fitq", ModelTier.M))
     assertTrue(ModelCatalog.isInstalled(ModelCatalog.QWEN4_35B_A3B_M, qwen4MInstalled))
@@ -359,31 +366,11 @@ class ModelUrlValidatorTest {
     for (legacyFile in listOf("gemma-4-E2B-it-q4.aegon", "gemma-4-e2b-q4.aegon")) {
       val legacy = listOf(installedItem(legacyFile, "Gemma 4 E2B", "q4", tier = null))
       assertTrue("$legacyFile should match Gemma 4 E2B (M, q4)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, legacy))
-      assertFalse("$legacyFile must not match Gemma 4 E2B (S, fitq)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, legacy))
+      assertFalse("$legacyFile must not match Gemma 4 E2B (XS, fitq)", ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_XS, legacy))
     }
 
-    val qwenXs = ModelCatalog.QWEN_35_4B_S.copy(
-      id = "qwen3.5-4b-xs",
-      displayName = "Qwen3.5-4B (XS)",
-      fileName = "Qwen3.5-4B-XS.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-4B-XS-aegon/resolve/main/Qwen3.5-4B-XS.aegon",
-      tier = ModelTier.XS,
-      minRamGb = 6,
-      repo = "AegonInfer/Qwen3.5-4B-XS-aegon",
-      artifacts = emptyMap(),
-      formerFileNames = listOf("Qwen3.5-4B-S.aegon"),
-    )
-    val gemmaXs = ModelCatalog.GEMMA_4_E2B_S.copy(
-      id = "gemma-4-e2b-xs",
-      displayName = "Gemma 4 E2B (XS)",
-      fileName = "Gemma-4-E2B-XS.aegon",
-      url = "https://huggingface.co/AegonInfer/Gemma-4-E2B-XS-aegon/resolve/main/Gemma-4-E2B-XS.aegon",
-      tier = ModelTier.XS,
-      minRamGb = 6,
-      repo = "AegonInfer/Gemma-4-E2B-XS-aegon",
-      artifacts = emptyMap(),
-      formerFileNames = listOf("Gemma-4-E2B-S.aegon"),
-    )
+    val qwenXs = ModelCatalog.QWEN_35_4B_XS
+    val gemmaXs = ModelCatalog.GEMMA_4_E2B_XS
     val catalog = listOf(qwenXs, gemmaXs, ModelCatalog.GEMMA_4_E2B)
 
     val oldQwenS = listOf(installedItem("Qwen3.5-4B-S.aegon", "Qwen3.5-4B", "fitq", ModelTier.S))
@@ -403,7 +390,7 @@ class ModelUrlValidatorTest {
     assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, e2bMInstalled))
 
     val lowercaseGemmaXs = listOf(installedItem("gemma-4-e2b-xs.aegon", "Gemma 4 E2B", "fitq", tier = null))
-    assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_S, lowercaseGemmaXs))
+    assertTrue(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B_XS, lowercaseGemmaXs))
     assertFalse(ModelCatalog.isInstalled(ModelCatalog.GEMMA_4_E2B, lowercaseGemmaXs))
   }
 

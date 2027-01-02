@@ -35,7 +35,7 @@ MAX_INT32 = 2**31 - 1
 
 FAMILIES = ("gemma4", "qwen35", "qwen4", "lfm3", "minicpm5", "granite4", "dory2")
 QUANTS = ("q4", "fitq")
-TIERS = ("S", "M", "L")
+TIERS = ("XS", "S", "M", "L")
 DRAFTER_KINDS = ("gemma_assistant", "qwen_mtp", "lfm3_dspark", "dflash")
 DORY2_ARCH_ID = 5
 ARCH_IDS = (1, 2, 3, 4, DORY2_ARCH_ID)
@@ -127,8 +127,25 @@ def check_drafter(drafter: Any, where: str, repo: str) -> None:
     require(files[1]["name"].endswith(".safetensors"), f"{where}.files[1].name", "must be a .safetensors file")
 
 
+def check_former_file_names(value: Any, where: str, current_file: str) -> None:
+    require(isinstance(value, list) and bool(value), where, "must be a non-empty list")
+    seen: set[str] = set()
+    for i, name in enumerate(value):
+        path = f"{where}[{i}]"
+        check_string(name, path)
+        require(
+            PLAIN_NAME.fullmatch(name) is not None and name.endswith(".aegon"),
+            path,
+            "must be a plain .aegon file name",
+        )
+        lowered = name.lower()
+        require(lowered != current_file.lower(), path, "must differ from fileName")
+        require(lowered not in seen, path, f"repeated formerFileName {name}")
+        seen.add(lowered)
+
+
 def check_model(model: Any, where: str) -> None:
-    check_fields(model, where, MODEL_FIELDS, frozenset({"drafter"}))
+    check_fields(model, where, MODEL_FIELDS, frozenset({"drafter", "formerFileNames"}))
     for field in STRING_FIELDS:
         check_string(model[field], f"{where}.{field}")
     for field in INTEGER_FIELDS:
@@ -172,6 +189,8 @@ def check_model(model: Any, where: str) -> None:
     check_file(model, where, f"{model['repo']}/resolve/main/{file_name}")
     if "drafter" in model:
         check_drafter(model["drafter"], f"{where}.drafter", model["repo"])
+    if "formerFileNames" in model:
+        check_former_file_names(model["formerFileNames"], f"{where}.formerFileNames", file_name)
 
 
 def parse_catalog(text: str) -> list[dict[str, Any]]:
@@ -194,6 +213,14 @@ def parse_catalog(text: str) -> list[dict[str, Any]]:
     for what, values in names.items():
         repeated = sorted({v for v in values if values.count(v) > 1})
         require(not repeated, "models", f"repeated {what} {', '.join(repeated)}")
+    active_files = set(names["fileName"])
+    former_seen: set[str] = set()
+    for i, model in enumerate(models):
+        for fname in model.get("formerFileNames", ()):
+            lowered = fname.lower()
+            require(lowered not in active_files, f"models[{i}].formerFileNames", f"collides with active fileName {fname}")
+            require(lowered not in former_seen, f"models[{i}].formerFileNames", f"repeated formerFileName {fname}")
+            former_seen.add(lowered)
     require(any(is_recommendable(m) and not m["vulkanOnly"] for m in models), "models", "nothing to recommend")
     return models
 
@@ -250,6 +277,8 @@ def publish_mismatches(models: list[dict[str, Any]], publish: types.ModuleType) 
         source = entry.drafter
         pairs = {
             "name": (model["name"], entry.display_name),
+            "tier": (model["tier"], entry.tier),
+            "minRamGb": (model["minRamGb"], entry.min_ram_gb),
             "repo": (model["repo"], f"{publish.DEFAULT_ORG}/{entry.repo_name}"),
             "files": ({model["quant"]: model["fileName"]}, entry.files),
             "archId": (model["archId"], entry.expected_arch_id),
@@ -257,6 +286,7 @@ def publish_mismatches(models: list[dict[str, Any]], publish: types.ModuleType) 
             "isMoE": (model["isMoE"], "moe" in entry.extra_tags),
             "vulkanOnly": (model["vulkanOnly"], entry.backends == ("vulkan",)),
             "drafter": (listed, source and (source.kind, source.config_relpath, source.weights_relpath)),
+            "formerFileNames": (tuple(model.get("formerFileNames", ())), entry.former_file_names),
         }
         bad += [
             f"{CATALOG}: {name} {field} is {ours!r}, {PUBLISH_SCRIPT} has {theirs!r}"

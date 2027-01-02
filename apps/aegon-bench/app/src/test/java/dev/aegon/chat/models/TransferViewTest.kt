@@ -56,14 +56,14 @@ class TransferViewTest {
         v.notificationText,
       ).joinToString("\n")
       assertFalse(text, banned.containsMatchIn(text))
-      assertEquals("S · qwen3.5-2b", v.name)
+      assertEquals("XS · qwen3.5-2b", v.name)
     }
   }
 
   @Test
   fun theNotificationShowsTheSameProgressAsTheApp() {
     val view = TransferView.ofProgress(download(50_000_000L, 100_000_000L), TransferOrigin.DOWNLOAD)
-    assertEquals("S · qwen3.5-2b · 50 %", view.notificationTitle)
+    assertEquals("XS · qwen3.5-2b · 50 %", view.notificationTitle)
     assertEquals("Downloading · 50 / 100 MB", view.notificationText)
   }
 

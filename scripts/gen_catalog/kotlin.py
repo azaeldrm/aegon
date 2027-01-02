@@ -72,7 +72,7 @@ public data class AegonModelSpec(
     public val vulkanOnly: Boolean,
     /** Whether the model supports a configurable loop count. */
     public val supportsLoops: Boolean,
-    /** Phone class the model runs comfortably on: `S` (up to 8 GB of RAM), `M` (12 GB) or `L` (16 GB or more). */
+    /** Phone class the model runs comfortably on: `XS` (6 GB), `S` (8 GB), `M` (12 GB) or `L` (16 GB+). */
     public val tier: String,
     /** Whether the files can be downloaded publicly. */
     public val published: Boolean,
@@ -118,6 +118,7 @@ SDK_TAIL = """    )
     private fun tierRamGb(tier: String): Int = when (tier) {
         "L" -> 16
         "M" -> 12
+        "S" -> 8
         else -> 0
     }
 }
@@ -154,6 +155,7 @@ data class CatalogModel(
   val vulkanOnly: Boolean,
   val supportsLoops: Boolean,
   val drafter: CatalogDrafter? = null,
+  val formerFileNames: List<String> = emptyList(),
 )
 
 object CatalogData {
@@ -213,6 +215,12 @@ def render_bench(models: list[dict[str, Any]]) -> str:
                 *kotlin_fields(model["drafter"], ("kind", "dirName"), 6),
                 *bench_file("config", config, 6),
                 *bench_file("weights", weights, 6),
+                "    ),",
+            ]
+        if model.get("formerFileNames"):
+            lines += [
+                "    formerFileNames = listOf(",
+                *(f"      {kotlin_literal(fname)}," for fname in model["formerFileNames"]),
                 "    ),",
             ]
         blocks.append("\n".join([*lines, "  )"]))

@@ -61,40 +61,52 @@ class RealCatalog(CatalogTest):
         for path in (gen.CATALOG, *OUTPUTS):
             self.assertNotIn("hybrid", (REAL(path) or "").lower())
 
-    def test_fitq_and_dory2_entries_present(self):
-        self.assertEqual(len(self.data["models"]), 16)
-        qwen35_4b_s = find(self.data, "qwen3.5-4b-s")
-        self.assertEqual(qwen35_4b_s["quant"], "fitq")
-        self.assertEqual(qwen35_4b_s["tier"], "S")
-        self.assertEqual(qwen35_4b_s["repo"], "AegonInfer/Qwen3.5-4B-S-aegon")
-        self.assertEqual(qwen35_4b_s["fileName"], "Qwen3.5-4B-S.aegon")
-        self.assertTrue(qwen35_4b_s["hasVision"])
-        self.assertFalse(qwen35_4b_s["isMoE"])
-        self.assertFalse(qwen35_4b_s["vulkanOnly"])
-        self.assertFalse(qwen35_4b_s["supportsLoops"])
-        gemma_e2b_s = find(self.data, "gemma-4-e2b-s")
-        self.assertEqual(gemma_e2b_s["quant"], "fitq")
-        self.assertEqual(gemma_e2b_s["tier"], "S")
-        self.assertEqual(gemma_e2b_s["repo"], "AegonInfer/Gemma-4-E2B-S-aegon")
-        self.assertEqual(gemma_e2b_s["fileName"], "Gemma-4-E2B-S.aegon")
-        self.assertTrue(gemma_e2b_s["hasVision"])
-        self.assertFalse(gemma_e2b_s["isMoE"])
-        dory2_s = find(self.data, "nemotron-dory2.0-4b-s")
-        self.assertEqual(dory2_s["quant"], "fitq")
-        self.assertEqual(dory2_s["tier"], "S")
-        self.assertEqual(dory2_s["repo"], "AegonInfer/Nemotron-Dory2.0-4B-S-aegon")
-        self.assertEqual(dory2_s["fileName"], "Nemotron-Dory2.0-4B-S.aegon")
-        self.assertEqual(dory2_s["archId"], 5)
-        self.assertTrue(dory2_s["supportsLoops"])
-        self.assertFalse(dory2_s["hasVision"])
-        gemma_e4b_m = find(self.data, "gemma-4-e4b-m")
-        self.assertEqual(gemma_e4b_m["quant"], "fitq")
-        self.assertEqual(gemma_e4b_m["tier"], "M")
-        self.assertEqual(gemma_e4b_m["repo"], "AegonInfer/Gemma-4-E4B-M-aegon")
-        self.assertEqual(gemma_e4b_m["fileName"], "Gemma-4-E4B-M.aegon")
-        self.assertEqual(gemma_e4b_m["minRamGb"], 8)
-        self.assertTrue(gemma_e4b_m["hasVision"])
-        self.assertFalse(gemma_e4b_m["isMoE"])
+    def test_fitq_dory2_and_four_tier_entries_present(self):
+        self.assertEqual(len(self.data["models"]), 19)
+        qwen35_4b_xs = find(self.data, "qwen3.5-4b-xs")
+        self.assertEqual(qwen35_4b_xs["quant"], "fitq")
+        self.assertEqual(qwen35_4b_xs["tier"], "XS")
+        self.assertEqual(qwen35_4b_xs["repo"], "AegonInfer/Qwen3.5-4B-XS-aegon")
+        self.assertEqual(qwen35_4b_xs["fileName"], "Qwen3.5-4B-XS.aegon")
+        self.assertEqual(qwen35_4b_xs["formerFileNames"], ["Qwen3.5-4B-S.aegon"])
+        self.assertTrue(qwen35_4b_xs["hasVision"])
+        self.assertFalse(qwen35_4b_xs["isMoE"])
+        self.assertFalse(qwen35_4b_xs["vulkanOnly"])
+        self.assertFalse(qwen35_4b_xs["supportsLoops"])
+        gemma_e2b_xs = find(self.data, "gemma-4-e2b-xs")
+        self.assertEqual(gemma_e2b_xs["quant"], "fitq")
+        self.assertEqual(gemma_e2b_xs["tier"], "XS")
+        self.assertEqual(gemma_e2b_xs["repo"], "AegonInfer/Gemma-4-E2B-XS-aegon")
+        self.assertEqual(gemma_e2b_xs["fileName"], "Gemma-4-E2B-XS.aegon")
+        self.assertEqual(gemma_e2b_xs["formerFileNames"], ["Gemma-4-E2B-S.aegon"])
+        self.assertTrue(gemma_e2b_xs["hasVision"])
+        self.assertFalse(gemma_e2b_xs["isMoE"])
+        dory2_xs = find(self.data, "nemotron-dory2.0-4b-xs")
+        self.assertEqual(dory2_xs["quant"], "fitq")
+        self.assertEqual(dory2_xs["tier"], "XS")
+        self.assertEqual(dory2_xs["repo"], "AegonInfer/Nemotron-Dory2.0-4B-XS-aegon")
+        self.assertEqual(dory2_xs["fileName"], "Nemotron-Dory2.0-4B-XS.aegon")
+        self.assertEqual(dory2_xs["formerFileNames"], ["Nemotron-Dory2.0-4B-S.aegon"])
+        self.assertEqual(dory2_xs["archId"], 5)
+        self.assertTrue(dory2_xs["supportsLoops"])
+        self.assertFalse(dory2_xs["hasVision"])
+        gemma_e4b_s = find(self.data, "gemma-4-e4b-s")
+        self.assertEqual(gemma_e4b_s["quant"], "fitq")
+        self.assertEqual(gemma_e4b_s["tier"], "S")
+        self.assertEqual(gemma_e4b_s["repo"], "AegonInfer/Gemma-4-E4B-S-aegon")
+        self.assertEqual(gemma_e4b_s["fileName"], "Gemma-4-E4B-S.aegon")
+        self.assertEqual(gemma_e4b_s["formerFileNames"], ["Gemma-4-E4B-M.aegon"])
+        self.assertEqual(gemma_e4b_s["minRamGb"], 8)
+        self.assertTrue(gemma_e4b_s["hasVision"])
+        self.assertFalse(gemma_e4b_s["isMoE"])
+        for suffix, tier, ram in (("s", "S", 8), ("m", "M", 12), ("l", "L", 16)):
+            mc = find(self.data, f"minicpm5-15b-a2.5b-{suffix}")
+            self.assertEqual(mc["quant"], "fitq")
+            self.assertEqual(mc["tier"], tier)
+            self.assertEqual(mc["minRamGb"], ram)
+            self.assertEqual(mc["archId"], 4)
+            self.assertTrue(mc["isMoE"])
+            self.assertFalse(mc["vulkanOnly"])
         granite_m = find(self.data, "granite-4.2-8b-m")
         self.assertEqual(granite_m["quant"], "fitq")
         self.assertEqual(granite_m["tier"], "M")
@@ -126,6 +138,7 @@ class RealCatalog(CatalogTest):
         self.assertTrue(dory2["supportsLoops"])
         self.assertFalse(dory2["isMoE"])
         self.assertIn("quant: 'q4' | 'fitq';", REAL(gen.EXPO_TS) or "")
+        self.assertIn("tier: 'XS' | 'S' | 'M' | 'L';", REAL(gen.EXPO_TS) or "")
 
     def test_bench_catalog_all_lists_all_published_models(self):
         bench = REAL(gen.BENCH_KOTLIN) or ""
@@ -161,18 +174,23 @@ class Schema(CatalogTest):
             ("id", "LFM3 1.7B", "lowercase words"),
             ("name", "", "non-empty string"),
             ("name", " LFM3", "start or end with a space"),
-            ("repo", "LFM3-1.7B-S-aegon", "<org>/<name>"),
+            ("repo", "LFM3-1.7B-XS-aegon", "<org>/<name>"),
             ("repo", "AegonInfer/LFM3-1.7B-aegon", "-<tier>-aegon"),
             ("repo", "AegonInfer/LFM3-1.7B-M-aegon", "-<tier>-aegon"),
-            ("repo", "AegonInfer/LFM3-1.7B-it-S-aegon", "must not contain -it-, -q4-, or -fitq-"),
-            ("repo", "AegonInfer/LFM3-1.7B-q4-S-aegon", "must not contain -it-, -q4-, or -fitq-"),
-            ("fileName", "../x-S.aegon", "plain name"),
+            ("repo", "AegonInfer/LFM3-1.7B-it-XS-aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("repo", "AegonInfer/LFM3-1.7B-q4-XS-aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("fileName", "../x-XS.aegon", "plain name"),
             ("fileName", "LFM3-1.7B-q4.aegon", "-<tier>.aegon"),
             ("fileName", "LFM3-1.7B-fitq.aegon", "-<tier>.aegon"),
             ("fileName", "LFM3-1.7B-M.aegon", "-<tier>.aegon"),
-            ("fileName", "LFM3-1.7B-it-S.aegon", "must not contain -it-, -q4-, or -fitq-"),
-            ("fileName", "LFM3-1.7B-fitq-S.aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("fileName", "LFM3-1.7B-it-XS.aegon", "must not contain -it-, -q4-, or -fitq-"),
+            ("fileName", "LFM3-1.7B-fitq-XS.aegon", "must not contain -it-, -q4-, or -fitq-"),
             ("drafter", None, "must be an object"),
+            ("formerFileNames", [], "non-empty list"),
+            ("formerFileNames", ["../bad.aegon"], "plain .aegon file name"),
+            ("formerFileNames", ["LFM3-1.7B-XS.aegon"], "must differ from fileName"),
+            ("formerFileNames", ["Granite-4.2-3B-S.aegon"], "collides with active fileName"),
+            ("formerFileNames", ["LFM3-1.7B-S.aegon", "LFM3-1.7B-S.aegon"], "repeated formerFileName"),
         )
         for field, value, expected in cases:
             with self.subTest(field=field, value=value):
@@ -189,7 +207,7 @@ class Schema(CatalogTest):
             (good.replace("huggingface.co", "huggingface.co:"), "must not name a port"),
             (good.replace("huggingface.co", "huggingface.co:x"), "not a valid URL"),
             (good.replace("huggingface.co", "example.com"), "must be https://huggingface.co/"),
-            (good.replace("LFM3-1.7B-S-aegon", "MiniCPM5-2B-S-aegon"), "must be https://huggingface.co/"),
+            (good.replace("LFM3-1.7B-XS-aegon", "MiniCPM5-2B-XS-aegon"), "must be https://huggingface.co/"),
             (good + "?download=1", "must be https://huggingface.co/"),
         )
         for url, expected in cases:
@@ -271,10 +289,10 @@ class PublishScript(CatalogTest):
 
     def test_renamed_published_file(self):
         specs = REAL(gen.PUBLISH_SPECS)
-        old = 'files={"q4": "LFM3-1.7B-S.aegon"}'
+        old = 'files={"q4": "LFM3-1.7B-XS.aegon"}'
         self.assertIn(old, specs)
         self.assertProblem(
-            "lfm3-1.7b files is", {gen.PUBLISH_SPECS: specs.replace(old, 'files={"q4": "LFM3-S.aegon"}')}
+            "lfm3-1.7b files is", {gen.PUBLISH_SPECS: specs.replace(old, 'files={"q4": "LFM3-XS.aegon"}')}
         )
 
     def test_arch_ids_overlay_ignores_cached_modules(self):
@@ -327,7 +345,12 @@ class GeneratedFiles(CatalogTest):
                 self.assertEqual(found, [f"{path}: out of date. Run ./scripts/gen_catalog.py"])
 
     def test_uniform_tier_naming_accepts_all_tiers_and_rejects_legacy_suffixes(self):
-        for tier, model_id in (("S", "lfm3-1.7b"), ("M", "qwen4-35b-a3b-m"), ("L", "qwen4-35b-a3b")):
+        for tier, model_id in (
+            ("XS", "lfm3-1.7b"),
+            ("S", "granite-4.2-3b"),
+            ("M", "qwen4-35b-a3b-m"),
+            ("L", "qwen4-35b-a3b"),
+        ):
             model = find(self.data, model_id)
             self.assertTrue(model["repo"].endswith(f"-{tier}-aegon"))
             self.assertTrue(model["fileName"].endswith(f"-{tier}.aegon"))

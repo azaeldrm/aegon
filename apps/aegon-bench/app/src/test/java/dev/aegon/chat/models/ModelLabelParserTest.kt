@@ -120,7 +120,7 @@ class ModelLabelParserTest {
 
     val gemmaXs = ModelLabelParser.parse("Gemma-4-E2B-XS.aegon")
     assertEquals("Gemma 4 E2B", gemmaXs.familyLabel)
-    assertEquals("XS", gemmaXs.quantTag)
+    assertEquals("fitq", gemmaXs.quantTag)
     assertEquals(ChatTemplateFamily.GEMMA4, gemmaXs.templateFamily)
 
     val customXs = ModelLabelParser.parse("Custom-Model-XS.aegon")

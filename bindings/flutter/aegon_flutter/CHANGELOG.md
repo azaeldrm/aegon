@@ -1,3 +1,7 @@
+## 0.3.2
+
+* Sync `AegonCatalog` with the 19-model 4-tier (`XS`/`S`/`M`/`L`) catalog including `MiniCPM5-15B-A2.5B` FITQ 2.0 MoE, aligned to `dev.aegoninfer:aegon-android:0.3.2`.
+
 ## 0.3.1
 
 * Adopt the Shared Engine Contract (`Aegon.load`, `Route`, `skipRoutes`, `ErrorKind`, `HardwareEvent`, `yieldHardware`/`resumeHardware`, and per-job cancellation) aligned to `dev.aegoninfer:aegon-android:0.3.1`.

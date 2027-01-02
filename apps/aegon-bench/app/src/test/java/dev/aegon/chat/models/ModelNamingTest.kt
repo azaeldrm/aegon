@@ -16,8 +16,8 @@ class ModelNamingTest {
   @Test
   fun baseShortNameStripsTierSuffixes() {
     assertEquals("granite-4.2-8b", ModelCatalog.GRANITE_42_8B_M.baseShortName)
-    assertEquals("qwen3.5-4b", ModelCatalog.QWEN_35_4B_S.baseShortName)
-    assertEquals("gemma-4-e2b", ModelCatalog.GEMMA_4_E2B_S.baseShortName)
+    assertEquals("qwen3.5-4b", ModelCatalog.QWEN_35_4B_XS.baseShortName)
+    assertEquals("gemma-4-e2b", ModelCatalog.GEMMA_4_E2B_XS.baseShortName)
     assertEquals("qwen4-35b-a3b", ModelCatalog.QWEN4_35B_A3B_M.baseShortName)
     assertEquals("gemma-4-e2b", ModelCatalog.GEMMA_4_E2B.baseShortName)
     assertEquals("gemma-4-e2b", ModelNaming.baseShortName("Gemma 4 E2B (XS)"))

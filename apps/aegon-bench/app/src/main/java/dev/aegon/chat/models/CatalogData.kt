@@ -28,6 +28,7 @@ data class CatalogModel(
   val vulkanOnly: Boolean,
   val supportsLoops: Boolean,
   val drafter: CatalogDrafter? = null,
+  val formerFileNames: List<String> = emptyList(),
 )
 
 object CatalogData {
@@ -35,13 +36,13 @@ object CatalogData {
     id = "lfm3-1.7b",
     name = "LFM3-1.7B",
     family = "lfm3",
-    repo = "AegonInfer/LFM3-1.7B-S-aegon",
+    repo = "AegonInfer/LFM3-1.7B-XS-aegon",
     quant = "q4",
-    tier = "S",
+    tier = "XS",
     minRamGb = 6,
     file = CatalogFile(
-      name = "LFM3-1.7B-S.aegon",
-      url = "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/LFM3-1.7B-S.aegon",
+      name = "LFM3-1.7B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/LFM3-1.7B-XS-aegon/resolve/main/LFM3-1.7B-XS.aegon",
       sizeBytes = 979953792L,
       sha256 = "494325178fe38bf4fd8cca35749993b7624d3439a85f84d31f69b0051f8c731a",
     ),
@@ -54,16 +55,19 @@ object CatalogData {
       dirName = "drafter",
       config = CatalogFile(
         name = "config.json",
-        url = "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/drafter/config.json",
+        url = "https://huggingface.co/AegonInfer/LFM3-1.7B-XS-aegon/resolve/main/drafter/config.json",
         sizeBytes = 830L,
         sha256 = "b269559309577e43e5ee58ea03f7e53429cf56774615453a258b9331afc29320",
       ),
       weights = CatalogFile(
         name = "model.safetensors",
-        url = "https://huggingface.co/AegonInfer/LFM3-1.7B-S-aegon/resolve/main/drafter/model.safetensors",
+        url = "https://huggingface.co/AegonInfer/LFM3-1.7B-XS-aegon/resolve/main/drafter/model.safetensors",
         sizeBytes = 655422810L,
         sha256 = "151e206e98a02544d33aa26771c7819042bb0800e18d97943de9fabcdf170f39",
       ),
+    ),
+    formerFileNames = listOf(
+      "LFM3-1.7B-S.aegon",
     ),
   )
 
@@ -71,13 +75,13 @@ object CatalogData {
     id = "minicpm5-2b",
     name = "MiniCPM5-2B",
     family = "minicpm5",
-    repo = "AegonInfer/MiniCPM5-2B-S-aegon",
+    repo = "AegonInfer/MiniCPM5-2B-XS-aegon",
     quant = "q4",
-    tier = "S",
-    minRamGb = 8,
+    tier = "XS",
+    minRamGb = 6,
     file = CatalogFile(
-      name = "MiniCPM5-2B-S.aegon",
-      url = "https://huggingface.co/AegonInfer/MiniCPM5-2B-S-aegon/resolve/main/MiniCPM5-2B-S.aegon",
+      name = "MiniCPM5-2B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-2B-XS-aegon/resolve/main/MiniCPM5-2B-XS.aegon",
       sizeBytes = 1419352320L,
       sha256 = "36fb101bea9e1f23b745bad35e9bb765928d84f6a0bd3a8acb0634eb7aa1cd1c",
     ),
@@ -85,19 +89,45 @@ object CatalogData {
     isMoE = false,
     vulkanOnly = false,
     supportsLoops = false,
+    formerFileNames = listOf(
+      "MiniCPM5-2B-S.aegon",
+    ),
+  )
+
+  val NEMOTRON_DORY2_0_4B_XS = CatalogModel(
+    id = "nemotron-dory2.0-4b-xs",
+    name = "Nemotron-Dory2.0-4B (XS)",
+    family = "dory2",
+    repo = "AegonInfer/Nemotron-Dory2.0-4B-XS-aegon",
+    quant = "fitq",
+    tier = "XS",
+    minRamGb = 6,
+    file = CatalogFile(
+      name = "Nemotron-Dory2.0-4B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Nemotron-Dory2.0-4B-XS-aegon/resolve/main/Nemotron-Dory2.0-4B-XS.aegon",
+      sizeBytes = 1489152768L,
+      sha256 = "840c61afe76bb344ae087dbbba9a5e40c643674d947a20a6a76c8eab4192ca34",
+    ),
+    hasVision = false,
+    isMoE = false,
+    vulkanOnly = false,
+    supportsLoops = true,
+    formerFileNames = listOf(
+      "Nemotron-Dory2.0-4B-S.aegon",
+    ),
   )
 
   val QWEN3_5_2B = CatalogModel(
     id = "qwen3.5-2b",
     name = "Qwen3.5-2B",
     family = "qwen35",
-    repo = "AegonInfer/Qwen3.5-2B-S-aegon",
+    repo = "AegonInfer/Qwen3.5-2B-XS-aegon",
     quant = "q4",
-    tier = "S",
-    minRamGb = 8,
+    tier = "XS",
+    minRamGb = 6,
     file = CatalogFile(
-      name = "Qwen3.5-2B-S.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-S-aegon/resolve/main/Qwen3.5-2B-S.aegon",
+      name = "Qwen3.5-2B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-XS-aegon/resolve/main/Qwen3.5-2B-XS.aegon",
       sizeBytes = 1734380800L,
       sha256 = "1a9d491c99370848901b728df9f2d71c00ffec6a4cb3ffa90cd20a05bd35791d",
     ),
@@ -110,16 +140,65 @@ object CatalogData {
       dirName = "drafter",
       config = CatalogFile(
         name = "config.json",
-        url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-S-aegon/resolve/main/drafter/config.json",
+        url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-XS-aegon/resolve/main/drafter/config.json",
         sizeBytes = 2908L,
         sha256 = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4",
       ),
       weights = CatalogFile(
         name = "mtp.safetensors",
-        url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-S-aegon/resolve/main/drafter/mtp.safetensors",
+        url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-XS-aegon/resolve/main/drafter/mtp.safetensors",
         sizeBytes = 121658032L,
         sha256 = "06feba6e547a72b1c40798be0c57e6156e89a860c3e2bb62ce2d54f104b8d017",
       ),
+    ),
+    formerFileNames = listOf(
+      "Qwen3.5-2B-S.aegon",
+    ),
+  )
+
+  val QWEN3_5_4B_XS = CatalogModel(
+    id = "qwen3.5-4b-xs",
+    name = "Qwen3.5-4B (XS)",
+    family = "qwen35",
+    repo = "AegonInfer/Qwen3.5-4B-XS-aegon",
+    quant = "fitq",
+    tier = "XS",
+    minRamGb = 6,
+    file = CatalogFile(
+      name = "Qwen3.5-4B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-4B-XS-aegon/resolve/main/Qwen3.5-4B-XS.aegon",
+      sizeBytes = 2170186752L,
+      sha256 = "4b134d61567c360703c87f2c4260cd3db5830f7186cf157bf47de477e93ba6cc",
+    ),
+    hasVision = true,
+    isMoE = false,
+    vulkanOnly = false,
+    supportsLoops = false,
+    formerFileNames = listOf(
+      "Qwen3.5-4B-S.aegon",
+    ),
+  )
+
+  val GEMMA_4_E2B_XS = CatalogModel(
+    id = "gemma-4-e2b-xs",
+    name = "Gemma 4 E2B (XS)",
+    family = "gemma4",
+    repo = "AegonInfer/Gemma-4-E2B-XS-aegon",
+    quant = "fitq",
+    tier = "XS",
+    minRamGb = 6,
+    file = CatalogFile(
+      name = "Gemma-4-E2B-XS.aegon",
+      url = "https://huggingface.co/AegonInfer/Gemma-4-E2B-XS-aegon/resolve/main/Gemma-4-E2B-XS.aegon",
+      sizeBytes = 2495844736L,
+      sha256 = "ad91119893e480a9fe9b5206d42030b41c61105b92248d2c4ba407069acbd285",
+    ),
+    hasVision = true,
+    isMoE = false,
+    vulkanOnly = false,
+    supportsLoops = false,
+    formerFileNames = listOf(
+      "Gemma-4-E2B-S.aegon",
     ),
   )
 
@@ -159,64 +238,47 @@ object CatalogData {
     ),
   )
 
-  val QWEN3_5_4B_S = CatalogModel(
-    id = "qwen3.5-4b-s",
-    name = "Qwen3.5-4B (S)",
-    family = "qwen35",
-    repo = "AegonInfer/Qwen3.5-4B-S-aegon",
-    quant = "fitq",
-    tier = "S",
-    minRamGb = 6,
-    file = CatalogFile(
-      name = "Qwen3.5-4B-S.aegon",
-      url = "https://huggingface.co/AegonInfer/Qwen3.5-4B-S-aegon/resolve/main/Qwen3.5-4B-S.aegon",
-      sizeBytes = 2170186752L,
-      sha256 = "4b134d61567c360703c87f2c4260cd3db5830f7186cf157bf47de477e93ba6cc",
-    ),
-    hasVision = true,
-    isMoE = false,
-    vulkanOnly = false,
-    supportsLoops = false,
-  )
-
-  val GEMMA_4_E2B_S = CatalogModel(
-    id = "gemma-4-e2b-s",
-    name = "Gemma 4 E2B (S)",
+  val GEMMA_4_E4B_S = CatalogModel(
+    id = "gemma-4-e4b-s",
+    name = "Gemma 4 E4B (S)",
     family = "gemma4",
-    repo = "AegonInfer/Gemma-4-E2B-S-aegon",
+    repo = "AegonInfer/Gemma-4-E4B-S-aegon",
     quant = "fitq",
     tier = "S",
-    minRamGb = 6,
+    minRamGb = 8,
     file = CatalogFile(
-      name = "Gemma-4-E2B-S.aegon",
-      url = "https://huggingface.co/AegonInfer/Gemma-4-E2B-S-aegon/resolve/main/Gemma-4-E2B-S.aegon",
-      sizeBytes = 2495844736L,
-      sha256 = "ad91119893e480a9fe9b5206d42030b41c61105b92248d2c4ba407069acbd285",
+      name = "Gemma-4-E4B-S.aegon",
+      url = "https://huggingface.co/AegonInfer/Gemma-4-E4B-S-aegon/resolve/main/Gemma-4-E4B-S.aegon",
+      sizeBytes = 3580476032L,
+      sha256 = "0cea853cdaf76a7b7789194b6f8dbe111a4e08456c967bafa2731098cc905cb6",
     ),
     hasVision = true,
     isMoE = false,
     vulkanOnly = false,
     supportsLoops = false,
+    formerFileNames = listOf(
+      "Gemma-4-E4B-M.aegon",
+    ),
   )
 
-  val NEMOTRON_DORY2_0_4B_S = CatalogModel(
-    id = "nemotron-dory2.0-4b-s",
-    name = "Nemotron-Dory2.0-4B (S)",
-    family = "dory2",
-    repo = "AegonInfer/Nemotron-Dory2.0-4B-S-aegon",
+  val MINICPM5_15B_A2_5B_S = CatalogModel(
+    id = "minicpm5-15b-a2.5b-s",
+    name = "MiniCPM5-15B-A2.5B (S)",
+    family = "minicpm5",
+    repo = "AegonInfer/MiniCPM5-15B-A2.5B-S-aegon",
     quant = "fitq",
     tier = "S",
-    minRamGb = 6,
+    minRamGb = 8,
     file = CatalogFile(
-      name = "Nemotron-Dory2.0-4B-S.aegon",
-      url = "https://huggingface.co/AegonInfer/Nemotron-Dory2.0-4B-S-aegon/resolve/main/Nemotron-Dory2.0-4B-S.aegon",
-      sizeBytes = 1489152768L,
-      sha256 = "840c61afe76bb344ae087dbbba9a5e40c643674d947a20a6a76c8eab4192ca34",
+      name = "MiniCPM5-15B-A2.5B-S.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-S-aegon/resolve/main/MiniCPM5-15B-A2.5B-S.aegon",
+      sizeBytes = 4379146240L,
+      sha256 = "5adbb0135da60a9c39270996d221cd45fdde281564dc3a794a52fe7869d264de",
     ),
     hasVision = false,
-    isMoE = false,
+    isMoE = true,
     vulkanOnly = false,
-    supportsLoops = true,
+    supportsLoops = false,
   )
 
   val NEMOTRON_DORY2_0_4B = CatalogModel(
@@ -331,22 +393,22 @@ object CatalogData {
     ),
   )
 
-  val GEMMA_4_E4B_M = CatalogModel(
-    id = "gemma-4-e4b-m",
-    name = "Gemma 4 E4B (M)",
-    family = "gemma4",
-    repo = "AegonInfer/Gemma-4-E4B-M-aegon",
+  val MINICPM5_15B_A2_5B_M = CatalogModel(
+    id = "minicpm5-15b-a2.5b-m",
+    name = "MiniCPM5-15B-A2.5B (M)",
+    family = "minicpm5",
+    repo = "AegonInfer/MiniCPM5-15B-A2.5B-M-aegon",
     quant = "fitq",
     tier = "M",
-    minRamGb = 8,
+    minRamGb = 12,
     file = CatalogFile(
-      name = "Gemma-4-E4B-M.aegon",
-      url = "https://huggingface.co/AegonInfer/Gemma-4-E4B-M-aegon/resolve/main/Gemma-4-E4B-M.aegon",
-      sizeBytes = 3580476032L,
-      sha256 = "0cea853cdaf76a7b7789194b6f8dbe111a4e08456c967bafa2731098cc905cb6",
+      name = "MiniCPM5-15B-A2.5B-M.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-M-aegon/resolve/main/MiniCPM5-15B-A2.5B-M.aegon",
+      sizeBytes = 5397608448L,
+      sha256 = "47453191eb0d48c67a7067e09b18aa52b76af394a1bc65057d57efebe7911cdb",
     ),
-    hasVision = true,
-    isMoE = false,
+    hasVision = false,
+    isMoE = true,
     vulkanOnly = false,
     supportsLoops = false,
   )
@@ -427,6 +489,26 @@ object CatalogData {
     supportsLoops = false,
   )
 
+  val MINICPM5_15B_A2_5B_L = CatalogModel(
+    id = "minicpm5-15b-a2.5b-l",
+    name = "MiniCPM5-15B-A2.5B (L)",
+    family = "minicpm5",
+    repo = "AegonInfer/MiniCPM5-15B-A2.5B-L-aegon",
+    quant = "fitq",
+    tier = "L",
+    minRamGb = 16,
+    file = CatalogFile(
+      name = "MiniCPM5-15B-A2.5B-L.aegon",
+      url = "https://huggingface.co/AegonInfer/MiniCPM5-15B-A2.5B-L-aegon/resolve/main/MiniCPM5-15B-A2.5B-L.aegon",
+      sizeBytes = 6835271680L,
+      sha256 = "cd68377d090e2cab2bbab7c8c292adbe432eb8f9c15ea39a4b79a03953592f15",
+    ),
+    hasVision = false,
+    isMoE = true,
+    vulkanOnly = false,
+    supportsLoops = false,
+  )
+
   val QWEN4_35B_A3B = CatalogModel(
     id = "qwen4-35b-a3b",
     name = "Qwen4-35B-A3B",
@@ -450,19 +532,22 @@ object CatalogData {
   val ALL: List<CatalogModel> = listOf(
     LFM3_1_7B,
     MINICPM5_2B,
+    NEMOTRON_DORY2_0_4B_XS,
     QWEN3_5_2B,
+    QWEN3_5_4B_XS,
+    GEMMA_4_E2B_XS,
     GRANITE_4_2_3B,
-    QWEN3_5_4B_S,
-    GEMMA_4_E2B_S,
-    NEMOTRON_DORY2_0_4B_S,
+    GEMMA_4_E4B_S,
+    MINICPM5_15B_A2_5B_S,
     NEMOTRON_DORY2_0_4B,
     GEMMA_4_E2B,
     GRANITE_4_2_8B_M,
     QWEN3_5_4B,
-    GEMMA_4_E4B_M,
+    MINICPM5_15B_A2_5B_M,
     QWEN4_35B_A3B_M,
     GEMMA_4_E4B,
     GRANITE_4_2_8B,
+    MINICPM5_15B_A2_5B_L,
     QWEN4_35B_A3B,
   )
 }

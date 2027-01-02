@@ -38,16 +38,27 @@ class DeviceFitTest {
   }
 
   @Test
-  fun everyCatalogueModelFitsTwelveGigabytesS24UltraAt4kContext() {
-    assertEquals(16, ModelCatalog.presets.size)
+  fun eighteenCatalogueModelsFitTwelveGigabytesS24UltraAndAllNineteenFitSixteenGb() {
+    assertEquals(19, ModelCatalog.presets.size)
+    val ram16Real = 16_100_000_000L
     for (ram in listOf(ram12Conservative, ram12Real, ram12)) {
       ModelCatalog.presets.forEach { preset ->
         for (profile in preset.availableProfiles) {
-          assertTrue(
-            "${preset.displayName} (${profile.tag}) should fit 12 GB S24 Ultra at $ram bytes",
+          val expected = preset.id != ModelCatalog.MINICPM5_15B_A2_5B_L.id
+          assertEquals(
+            "${preset.displayName} (${profile.tag}) on 12 GB S24 Ultra at $ram bytes",
+            expected,
             DeviceFit.fitsInRam(preset, profile, ram),
           )
         }
+      }
+    }
+    ModelCatalog.presets.forEach { preset ->
+      for (profile in preset.availableProfiles) {
+        assertTrue(
+          "${preset.displayName} (${profile.tag}) should fit 16 GB flagship",
+          DeviceFit.fitsInRam(preset, profile, ram16Real),
+        )
       }
     }
 
@@ -59,10 +70,11 @@ class DeviceFitTest {
 
   @Test
   fun flip4AndS21FeShowExactExpectedModelCounts() {
-    val expectedFlip4 = (ModelCatalog.presets.filter { it.tier == ModelTier.S } + ModelCatalog.GEMMA_4_E4B_M)
+    val expectedFlip4 = ModelCatalog.presets
+      .filter { it.tier == ModelTier.XS || it.tier == ModelTier.S }
       .map { it.id }
       .toSet()
-    assertEquals(8, expectedFlip4.size)
+    assertEquals(9, expectedFlip4.size)
     for (ram in listOf(ram8Real, ram8High)) {
       val fitting = ModelCatalog.presets
         .filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram) }
@@ -73,12 +85,11 @@ class DeviceFitTest {
       assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4, ram))
     }
 
-    val expectedS21Fe = setOf(
-      ModelCatalog.LFM3_1_7B.id,
-      ModelCatalog.NEMOTRON_DORY2_4B_S.id,
-      ModelCatalog.QWEN_35_4B_S.id,
-      ModelCatalog.GEMMA_4_E2B_S.id,
-    )
+    val expectedS21Fe = ModelCatalog.presets
+      .filter { it.tier == ModelTier.XS }
+      .map { it.id }
+      .toSet()
+    assertEquals(6, expectedS21Fe.size)
     for (ram in listOf(ram6Real, ram6)) {
       val fitting = ModelCatalog.presets
         .filter { DeviceFit.fitsInRam(it, PackProfile.Q4, ram) }
@@ -102,7 +113,7 @@ class DeviceFitTest {
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.VULKAN))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.LFM3_1_7B, PackProfile.Q4, ram6, backend = Backend.HEXAGON))
-    assertFalse(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram6))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram6))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.MINICPM5_2B, PackProfile.Q4, ram8))
 
     val lfm3Drafter = requireNotNull(ModelCatalog.LFM3_1_7B.drafter)
@@ -111,7 +122,7 @@ class DeviceFitTest {
     assertEquals(0L, lfm3Drafter.runtimeBytesForBackend(Backend.HEXAGON))
 
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B, PackProfile.Q4, ram8))
-    assertTrue(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B_M, PackProfile.Q4, ram8))
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.GEMMA_4_E4B_S, PackProfile.Q4, ram8))
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4, ram8))
     assertFalse(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4, ram8))
     assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4, ram12Conservative))
@@ -134,9 +145,13 @@ class DeviceFitTest {
 
     assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.QWEN4_35B_A3B_M, PackProfile.Q4))
     assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.QWEN4_35B_A3B, PackProfile.Q4))
-    assertEquals("Needs 8 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.MINICPM5_2B, PackProfile.Q4))
+    assertEquals("Needs 6 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.MINICPM5_2B, PackProfile.Q4))
     assertEquals("Needs 6 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.LFM3_1_7B, PackProfile.Q4))
-    assertEquals("Needs 6 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.GEMMA_4_E2B_S, PackProfile.Q4))
+    assertEquals("Needs 6 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.GEMMA_4_E2B_XS, PackProfile.Q4))
+    assertEquals("Needs 8 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.GEMMA_4_E4B_S, PackProfile.Q4))
+    assertEquals("Needs 8 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.MINICPM5_15B_A2_5B_S, PackProfile.Q4))
+    assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.MINICPM5_15B_A2_5B_M, PackProfile.Q4))
+    assertEquals("Needs 16 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.MINICPM5_15B_A2_5B_L, PackProfile.Q4))
     assertEquals("Needs 12 GB RAM", DeviceFit.requiredRamLabel(ModelCatalog.GRANITE_42_8B, PackProfile.Q4))
   }
 
@@ -304,25 +319,25 @@ class DeviceFitTest {
     val ram16Real = 16_100_000_000L
     val contexts = listOf(4096, 8192, 16384, 32768)
 
-    val lfm3Xs = ModelCatalog.LFM3_1_7B.copy(tier = ModelTier.XS, minRamGb = 6)
-    val minicpm5Xs = ModelCatalog.MINICPM5_2B.copy(tier = ModelTier.XS, minRamGb = 6)
-    val doryXs = ModelCatalog.NEMOTRON_DORY2_4B_S.copy(tier = ModelTier.XS, minRamGb = 6)
-    val qwen352bXs = ModelCatalog.QWEN_35_2B.copy(tier = ModelTier.XS, minRamGb = 6)
-    val qwen354bXs = ModelCatalog.QWEN_35_4B_S.copy(tier = ModelTier.XS, minRamGb = 6)
-    val gemmaE2bXs = ModelCatalog.GEMMA_4_E2B_S.copy(tier = ModelTier.XS, minRamGb = 6)
+    val lfm3Xs = ModelCatalog.LFM3_1_7B
+    val minicpm5Xs = ModelCatalog.MINICPM5_2B
+    val doryXs = ModelCatalog.NEMOTRON_DORY2_4B_XS
+    val qwen352bXs = ModelCatalog.QWEN_35_2B
+    val qwen354bXs = ModelCatalog.QWEN_35_4B_XS
+    val gemmaE2bXs = ModelCatalog.GEMMA_4_E2B_XS
 
-    val granite3bS = ModelCatalog.GRANITE_42_3B.copy(tier = ModelTier.S, minRamGb = 8)
-    val gemmaE4bS = ModelCatalog.GEMMA_4_E4B_M.copy(tier = ModelTier.S, minRamGb = 8)
+    val granite3bS = ModelCatalog.GRANITE_42_3B
+    val gemmaE4bS = ModelCatalog.GEMMA_4_E4B_S
 
-    val doryM = ModelCatalog.NEMOTRON_DORY2_4B.copy(tier = ModelTier.M, minRamGb = 12)
-    val gemmaE2bM = ModelCatalog.GEMMA_4_E2B.copy(tier = ModelTier.M, minRamGb = 12)
-    val granite8bM = ModelCatalog.GRANITE_42_8B_M.copy(tier = ModelTier.M, minRamGb = 12)
-    val qwen354bM = ModelCatalog.QWEN_35_4B.copy(tier = ModelTier.M, minRamGb = 12)
-    val qwen4M = ModelCatalog.QWEN4_35B_A3B_M.copy(tier = ModelTier.M, minRamGb = 12)
+    val doryM = ModelCatalog.NEMOTRON_DORY2_4B
+    val gemmaE2bM = ModelCatalog.GEMMA_4_E2B
+    val granite8bM = ModelCatalog.GRANITE_42_8B_M
+    val qwen354bM = ModelCatalog.QWEN_35_4B
+    val qwen4M = ModelCatalog.QWEN4_35B_A3B_M
 
-    val gemmaE4bL = ModelCatalog.GEMMA_4_E4B.copy(tier = ModelTier.L, minRamGb = 12)
-    val granite8bL = ModelCatalog.GRANITE_42_8B.copy(tier = ModelTier.L, minRamGb = 12)
-    val qwen4L = ModelCatalog.QWEN4_35B_A3B.copy(tier = ModelTier.L, minRamGb = 12)
+    val gemmaE4bL = ModelCatalog.GEMMA_4_E4B
+    val granite8bL = ModelCatalog.GRANITE_42_8B
+    val qwen4L = ModelCatalog.QWEN4_35B_A3B
 
     val base16 = listOf(
       lfm3Xs,
