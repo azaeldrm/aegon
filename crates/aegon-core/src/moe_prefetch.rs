@@ -297,6 +297,157 @@ fn dot_i8_i16(row: &[i8], x: &[i16]) -> i32 {
     }
 }
 
+#[inline]
+fn dot4_i8_i16(row: &[i8], x0: &[i16], x1: &[i16], x2: &[i16], x3: &[i16]) -> [i32; 4] {
+    debug_assert_eq!(row.len(), x0.len());
+    debug_assert_eq!(row.len(), x1.len());
+    debug_assert_eq!(row.len(), x2.len());
+    debug_assert_eq!(row.len(), x3.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s8, vget_low_s16, vld1q_s8, vld1q_s16,
+            vmlal_high_s16, vmlal_s16, vmovl_high_s8, vmovl_s8,
+        };
+        let n = row.len();
+        let chunks = n / 16;
+        let rp = row.as_ptr();
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let p2 = x2.as_ptr();
+        let p3 = x3.as_ptr();
+        // SAFETY: `c * 16 + 15 < n` for all iterations and NEON is baseline on aarch64.
+        let mut sums = unsafe {
+            let mut a0 = vdupq_n_s32(0);
+            let mut b0 = vdupq_n_s32(0);
+            let mut a1 = vdupq_n_s32(0);
+            let mut b1 = vdupq_n_s32(0);
+            let mut a2 = vdupq_n_s32(0);
+            let mut b2 = vdupq_n_s32(0);
+            let mut a3 = vdupq_n_s32(0);
+            let mut b3 = vdupq_n_s32(0);
+            for c in 0..chunks {
+                let off = c * 16;
+                let w = vld1q_s8(rp.add(off));
+                let w_lo = vmovl_s8(vget_low_s8(w));
+                let w_hi = vmovl_high_s8(w);
+                let wl0 = vget_low_s16(w_lo);
+                let wh0 = vget_low_s16(w_hi);
+
+                let x0_lo = vld1q_s16(p0.add(off));
+                let x0_hi = vld1q_s16(p0.add(off + 8));
+                a0 = vmlal_s16(a0, wl0, vget_low_s16(x0_lo));
+                a0 = vmlal_high_s16(a0, w_lo, x0_lo);
+                b0 = vmlal_s16(b0, wh0, vget_low_s16(x0_hi));
+                b0 = vmlal_high_s16(b0, w_hi, x0_hi);
+
+                let x1_lo = vld1q_s16(p1.add(off));
+                let x1_hi = vld1q_s16(p1.add(off + 8));
+                a1 = vmlal_s16(a1, wl0, vget_low_s16(x1_lo));
+                a1 = vmlal_high_s16(a1, w_lo, x1_lo);
+                b1 = vmlal_s16(b1, wh0, vget_low_s16(x1_hi));
+                b1 = vmlal_high_s16(b1, w_hi, x1_hi);
+
+                let x2_lo = vld1q_s16(p2.add(off));
+                let x2_hi = vld1q_s16(p2.add(off + 8));
+                a2 = vmlal_s16(a2, wl0, vget_low_s16(x2_lo));
+                a2 = vmlal_high_s16(a2, w_lo, x2_lo);
+                b2 = vmlal_s16(b2, wh0, vget_low_s16(x2_hi));
+                b2 = vmlal_high_s16(b2, w_hi, x2_hi);
+
+                let x3_lo = vld1q_s16(p3.add(off));
+                let x3_hi = vld1q_s16(p3.add(off + 8));
+                a3 = vmlal_s16(a3, wl0, vget_low_s16(x3_lo));
+                a3 = vmlal_high_s16(a3, w_lo, x3_lo);
+                b3 = vmlal_s16(b3, wh0, vget_low_s16(x3_hi));
+                b3 = vmlal_high_s16(b3, w_hi, x3_hi);
+            }
+            [
+                vaddvq_s32(vaddq_s32(a0, b0)),
+                vaddvq_s32(vaddq_s32(a1, b1)),
+                vaddvq_s32(vaddq_s32(a2, b2)),
+                vaddvq_s32(vaddq_s32(a3, b3)),
+            ]
+        };
+        for i in (chunks * 16)..n {
+            let w = row[i] as i32;
+            sums[0] += w * x0[i] as i32;
+            sums[1] += w * x1[i] as i32;
+            sums[2] += w * x2[i] as i32;
+            sums[3] += w * x3[i] as i32;
+        }
+        sums
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            dot_i8_i16(row, x0),
+            dot_i8_i16(row, x1),
+            dot_i8_i16(row, x2),
+            dot_i8_i16(row, x3),
+        ]
+    }
+}
+
+fn top_k_from_scores_fast(scores: &[f32], out_experts: &mut [u32], out_probs: &mut [f32]) {
+    let k = out_experts.len();
+    let mut top_stack = [(u32::MAX, f32::NEG_INFINITY); 32];
+    let mut top_heap: Vec<(u32, f32)> = if k > 32 {
+        vec![(u32::MAX, f32::NEG_INFINITY); k]
+    } else {
+        Vec::new()
+    };
+    let top: &mut [(u32, f32)] = if k <= 32 {
+        &mut top_stack[..k]
+    } else {
+        &mut top_heap[..k]
+    };
+
+    let mut max_s = f32::NEG_INFINITY;
+    for (eid, &score) in scores.iter().enumerate() {
+        if score.is_finite() && score > max_s {
+            max_s = score;
+        }
+        let last = top[k - 1];
+        if score > last.1 || (score == last.1 && (eid as u32) < last.0) {
+            let mut pos = k - 1;
+            while pos > 0 {
+                let prev = top[pos - 1];
+                if score > prev.1 || (score == prev.1 && (eid as u32) < prev.0) {
+                    top[pos] = prev;
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            top[pos] = (eid as u32, score);
+        }
+    }
+
+    let inv_sum = if max_s.is_finite() {
+        let cutoff = max_s - 20.0;
+        let mut sum_exp = 0.0f32;
+        for &score in scores {
+            if score >= cutoff && score.is_finite() {
+                sum_exp += (score - max_s).exp();
+            }
+        }
+        if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
+    } else {
+        0.0
+    };
+
+    for i in 0..k {
+        out_experts[i] = top[i].0;
+        out_probs[i] = if max_s.is_finite() && top[i].1.is_finite() {
+            let d = top[i].1 - max_s;
+            if d >= -20.0 { d.exp() * inv_sum } else { 0.0 }
+        } else {
+            0.0
+        };
+    }
+}
+
 pub struct RouterI8 {
     weights: Vec<i8>,
     scales: Vec<f32>,
@@ -360,6 +511,80 @@ impl RouterI8 {
         });
         top_k_by_score_and_probs(scores, &mut out_experts[..k], None, Some(&mut out_probs[..k]));
         k
+    }
+
+    pub fn predict_batch_with_probs(
+        &self,
+        hidden_batch: &[f32],
+        batch: usize,
+        k: usize,
+        out_experts: &mut [u32],
+        out_probs: &mut [f32],
+    ) -> usize {
+        let hs = self.hidden_size;
+        let num_experts = self.scales.len();
+        let eff_k = k.min(num_experts);
+        if batch == 0 || eff_k == 0 || hs == 0 {
+            return 0;
+        }
+        assert!(hidden_batch.len() >= batch * hs);
+        assert!(out_experts.len() >= batch * k);
+        assert!(out_probs.len() >= batch * k);
+
+        let range = (i32::MAX as f32 / 128.0 / hs as f32).min(32767.0).floor();
+        let mut xs = vec![0i16; 4 * hs];
+        let mut scores = vec![0.0f32; 4 * num_experts];
+
+        let mut t = 0usize;
+        while t < batch {
+            let blk = (batch - t).min(4);
+            let mut x_scales = [1.0f32; 4];
+            for j in 0..blk {
+                let h = &hidden_batch[(t + j) * hs..(t + j + 1) * hs];
+                let s = h.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30) / range;
+                x_scales[j] = s;
+                let dst = &mut xs[j * hs..(j + 1) * hs];
+                for (d, &v) in dst.iter_mut().zip(h.iter()) {
+                    *d = (v / s) as i16;
+                }
+            }
+            if blk == 1 {
+                let x0 = &xs[..hs];
+                let s0 = x_scales[0];
+                for e in 0..num_experts {
+                    let row = &self.weights[e * hs..(e + 1) * hs];
+                    scores[e] = dot_i8_i16(row, x0) as f32 * self.scales[e] * s0;
+                }
+                top_k_from_scores_fast(
+                    &scores[..num_experts],
+                    &mut out_experts[t * k..t * k + eff_k],
+                    &mut out_probs[t * k..t * k + eff_k],
+                );
+            } else {
+                let x0 = &xs[..hs];
+                let x1 = &xs[hs..2 * hs];
+                let x2 = if blk > 2 { &xs[2 * hs..3 * hs] } else { x0 };
+                let x3 = if blk > 3 { &xs[3 * hs..4 * hs] } else { x0 };
+                for e in 0..num_experts {
+                    let row = &self.weights[e * hs..(e + 1) * hs];
+                    let dots = dot4_i8_i16(row, x0, x1, x2, x3);
+                    let ws = self.scales[e];
+                    for j in 0..blk {
+                        scores[j * num_experts + e] = dots[j] as f32 * ws * x_scales[j];
+                    }
+                }
+                for j in 0..blk {
+                    let base = (t + j) * k;
+                    top_k_from_scores_fast(
+                        &scores[j * num_experts..(j + 1) * num_experts],
+                        &mut out_experts[base..base + eff_k],
+                        &mut out_probs[base..base + eff_k],
+                    );
+                }
+            }
+            t += blk;
+        }
+        eff_k
     }
 }
 
@@ -1587,6 +1812,73 @@ pub fn swap_or_demote_ram_tier(
         }
     }
     hit
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn resolve_ram_tier_batch<F>(
+    ram_tier: Option<&MoeRamTier>,
+    old_items: &[Option<(ExpertKey, u8, usize)>],
+    new_keys: &[ExpertKey],
+    new_lens: &[usize],
+    t1_ptrs: &[*mut u8],
+    t1_strides: &[usize],
+    hits_out: &mut [bool],
+    on_hit: F,
+) -> usize
+where
+    F: Fn(*mut u8, usize, usize) + Sync,
+{
+    resolve_ram_tier_batch_with_runner(
+        ram_tier,
+        old_items,
+        new_keys,
+        new_lens,
+        t1_ptrs,
+        t1_strides,
+        hits_out,
+        on_hit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn resolve_ram_tier_batch_with_runner<F>(
+    ram_tier: Option<&MoeRamTier>,
+    old_items: &[Option<(ExpertKey, u8, usize)>],
+    new_keys: &[ExpertKey],
+    new_lens: &[usize],
+    t1_ptrs: &[*mut u8],
+    t1_strides: &[usize],
+    hits_out: &mut [bool],
+    on_hit: F,
+    parallel_for: Option<&(dyn Fn(usize, &(dyn Fn(usize, usize) + Sync)) + Sync)>,
+) -> usize
+where
+    F: Fn(*mut u8, usize, usize) + Sync,
+{
+    let Some(t2) = ram_tier else {
+        hits_out.fill(false);
+        return 0;
+    };
+    let prof = moe_prof::on().then(Instant::now);
+    let hits = t2.resolve_batch_with_runner(
+        old_items,
+        new_keys,
+        new_lens,
+        t1_ptrs,
+        t1_strides,
+        hits_out,
+        on_hit,
+        parallel_for,
+    );
+    if hits > 0
+        && let Some(t) = prof
+    {
+        moe_prof::DEMAND_RAM.add(t);
+    }
+    hits
 }
 
 pub struct DirectReadReq {
@@ -3246,6 +3538,58 @@ mod tests {
         );
         assert_eq!(eids_i8[0], all_scores[0].0);
         assert!((probs_i8[0] - probs[0]).abs() < 0.02);
+    }
+
+    #[test]
+    fn router_i8_predict_batch_matches_single_within_1e5() {
+        let num_experts = 64usize;
+        let hs = 128usize;
+        let k = 8usize;
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x % 2001) as f32 - 1000.0) * 0.002
+        };
+        let router_w: Vec<f32> = (0..num_experts * hs).map(|_| next_f()).collect();
+        let ri8 = RouterI8::new(&router_w, num_experts);
+        let mut scratch = Vec::new();
+
+        for &batch in &[1usize, 2, 3, 4, 7, 8, 13] {
+            let hidden_batch: Vec<f32> = (0..batch * hs).map(|_| next_f()).collect();
+            let mut batch_eids = vec![0u32; batch * k];
+            let mut batch_probs = vec![0.0f32; batch * k];
+            let eff_k = ri8.predict_batch_with_probs(
+                &hidden_batch,
+                batch,
+                k,
+                &mut batch_eids,
+                &mut batch_probs,
+            );
+            assert_eq!(eff_k, k);
+
+            for t in 0..batch {
+                let mut ref_eids = vec![0u32; k];
+                let mut ref_probs = vec![0.0f32; k];
+                ri8.predict_with_probs(
+                    &hidden_batch[t * hs..(t + 1) * hs],
+                    &mut ref_eids,
+                    &mut ref_probs,
+                    &mut scratch,
+                );
+                let base = t * k;
+                assert_eq!(&batch_eids[base..base + k], ref_eids.as_slice(), "batch={batch} t={t}");
+                for i in 0..k {
+                    assert!(
+                        (batch_probs[base + i] - ref_probs[i]).abs() < 1e-5,
+                        "batch={batch} t={t} i={i}: got {} expected {}",
+                        batch_probs[base + i],
+                        ref_probs[i]
+                    );
+                }
+            }
+        }
     }
 
     #[test]

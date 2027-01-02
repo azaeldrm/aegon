@@ -1,5 +1,11 @@
 static void run_dflash_topk_slice(uint32_t tid);
 static void run_hmx_pack_fitq_act_slice(uint32_t tid);
+static void run_q4_f32_tail_gemm_b_slice(uint32_t tid);
+static void run_q4p_hc_norm_b_slice(uint32_t tid);
+static void run_q4p_trunk_elem_b_slice(uint32_t tid);
+static void run_hmx_fitq_moe_pack_slice(uint32_t tid);
+static void run_hmx_fitq_moe_expand_slice(uint32_t tid);
+static void run_hmx_fitq_moe_unpack_slice(uint32_t tid);
 
 static inline void run_worker_job(uint32_t tid) {
     switch (g_ctx.job_kind) {
@@ -135,6 +141,13 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_FITQ_DENSE_GEMV:        run_fitq_dense_gemv_slice(tid); break;
         case JOB_KIND_FITQ_DENSE_FWHT_OUT:    run_fitq_dense_fwht_out_slice(tid); break;
         case JOB_KIND_HMX_FITQ_PACK_ACT:      run_hmx_pack_fitq_act_slice(tid); break;
+        case JOB_KIND_FITQ_PREQUANT_B:        run_fitq_prequant_b_slice(tid); break;
+        case JOB_KIND_Q4_F32_TAIL_GEMM_B:     run_q4_f32_tail_gemm_b_slice(tid); break;
+        case JOB_KIND_Q4P_HC_NORM_B:          run_q4p_hc_norm_b_slice(tid); break;
+        case JOB_KIND_Q4P_TRUNK_ELEM_B:       run_q4p_trunk_elem_b_slice(tid); break;
+        case JOB_KIND_HMX_FITQ_MOE_PACK:      run_hmx_fitq_moe_pack_slice(tid); break;
+        case JOB_KIND_HMX_FITQ_MOE_EXPAND:    run_hmx_fitq_moe_expand_slice(tid); break;
+        case JOB_KIND_HMX_FITQ_MOE_UNPACK:    run_hmx_fitq_moe_unpack_slice(tid); break;
         default: break;
     }
 }
@@ -265,7 +278,12 @@ static inline void dispatch_current_job(void) {
          || g_ctx.job_kind == JOB_KIND_HMX_FUSED_GU_GEGLU
          || g_ctx.job_kind == JOB_KIND_HMX_FITQ_PACK_ACT
          || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_GEMV
-         || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_FWHT_OUT)
+         || g_ctx.job_kind == JOB_KIND_FITQ_DENSE_FWHT_OUT
+         || g_ctx.job_kind == JOB_KIND_FITQ_PREQUANT_B
+         || g_ctx.job_kind == JOB_KIND_FITQ_EXPERTS_BATCH
+         || g_ctx.job_kind == JOB_KIND_HMX_FITQ_MOE_PACK
+         || g_ctx.job_kind == JOB_KIND_HMX_FITQ_MOE_EXPAND
+         || g_ctx.job_kind == JOB_KIND_HMX_FITQ_MOE_UNPACK)
         && g_ctx.n_threads > 1u) {
         pthread_t th[MAX_WORKERS];
         uint32_t nt = g_ctx.n_threads;

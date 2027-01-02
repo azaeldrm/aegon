@@ -1097,16 +1097,19 @@ static void vp_verify_big_fmt_case(
 }
 
 static void verify_prefill_big_batch(void) {
-    q4p_layout_t lay64, lay128, lay64m, lay128m;
+    q4p_layout_t lay64, lay128, lay64m, lay128m, lay512f, lay512m;
     if (q4p_big_layout(64u, 2048u, 4u, 0u, &lay64) != 0) { fprintf(stderr, "FAIL: lay64\n"); exit(1); }
     if (lay64.scratch_off + (size_t)64u * 8u * 2048u * 4u > sizeof(g_prefill_l2)) { fprintf(stderr, "FAIL: lay64 exp_out\n"); exit(1); }
     if (q4p_big_layout(128u, 2048u, 4u, 0u, &lay128) != 0) { fprintf(stderr, "FAIL: lay128\n"); exit(1); }
     if (lay128.scratch_off + (size_t)128u * 8u * 2048u * 4u > sizeof(g_prefill_l2)) { fprintf(stderr, "FAIL: lay128 exp_out\n"); exit(1); }
     if (q4p_big_layout(64u, 2048u, 4u, 1u, &lay64m) != 0) { fprintf(stderr, "FAIL: lay64m\n"); exit(1); }
     if (lay64m.scratch_off + (size_t)64u * 8u * 2048u * 4u > sizeof(g_prefill_l2)) { fprintf(stderr, "FAIL: lay64m exp_out\n"); exit(1); }
-    if (q4p_big_layout(128u, 2048u, 4u, 1u, &lay128m) == 0 &&
-        lay128m.scratch_off + (size_t)128u * 8u * 2048u * 4u <= sizeof(g_prefill_l2)) {
-        fprintf(stderr, "FAIL: lay128m unexpectedly fit 13.5 MiB\n");
+    if (q4p_big_layout(128u, 2048u, 4u, 1u, &lay128m) != 0) { fprintf(stderr, "FAIL: lay128m\n"); exit(1); }
+    if (lay128m.scratch_off + (size_t)128u * 8u * 2048u * 4u > sizeof(g_prefill_l2)) { fprintf(stderr, "FAIL: lay128m exp_out\n"); exit(1); }
+    if (q4p_big_layout_ex(512u, 2048u, 4u, 0u, 1u, &lay512f) != 0) { fprintf(stderr, "FAIL: lay512f\n"); exit(1); }
+    if (q4p_big_layout(512u, 2048u, 4u, 1u, &lay512m) == 0 &&
+        lay512m.scratch_off + (size_t)512u * 8u * 2048u * 4u <= sizeof(g_prefill_l2)) {
+        fprintf(stderr, "FAIL: lay512m unexpectedly fit g_prefill_l2\n");
         exit(1);
     }
 

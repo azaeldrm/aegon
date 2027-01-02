@@ -206,6 +206,9 @@ fn run_direct_miss_jobs_opt(
                 };
                 stripe_expert_slot_in_place(dst, stripe);
                 zero_hvx_tail_addr(job.dst_addr, *payload_len, stride);
+                if pool.clean_dcache() {
+                    cache_write_back(dst.as_ptr(), (*payload_len + 128).min(stride));
+                }
             }
         }
     }
@@ -454,6 +457,7 @@ fn run_miss_chunk_opt(
                 dst[0..tot].copy_from_slice(blob);
                 stripe_expert_slot_in_place(dst, stripe);
                 dst[tot..tail_end].fill(0);
+                cache_write_back(dst.as_ptr(), tail_end);
             }
             MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
@@ -476,6 +480,7 @@ fn run_miss_chunk_opt(
                 if dl < ed { dst[d_o + dl..d_o + ed].fill(0); }
                 stripe_expert_slot_in_place(dst, stripe);
                 dst[tot..tail_end].fill(0);
+                cache_write_back(dst.as_ptr(), tail_end);
             }
         }
     }

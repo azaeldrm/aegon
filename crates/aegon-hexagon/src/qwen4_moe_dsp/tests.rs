@@ -3925,13 +3925,13 @@ fn big_prefill_batch_l2_slots_minicpm_cap_and_split_groups() {
     assert!(q4p_big_batch_fits_l2(&q4, 64, false));
     assert!(q4p_big_batch_fits_l2(&q4, 128, false));
     assert!(q4p_big_batch_fits_l2(&q4, 64, true));
-    assert!(!q4p_big_batch_fits_l2(&q4, 128, true));
+    assert!(q4p_big_batch_fits_l2(&q4, 128, true));
 
     assert_eq!(compute_max_prefill_batch_big(&q4, 2800, false, 128), 128);
     assert_eq!(compute_max_prefill_batch_big(&q4, 2800, false, 64), 64);
     assert_eq!(compute_max_prefill_batch_big(&q4, 2800, false, 32), 32);
     let mixed_b = compute_max_prefill_batch_big(&q4, 2800, true, 128);
-    assert!((64..128).contains(&mixed_b), "got mixed_b={mixed_b}");
+    assert_eq!(mixed_b, 128, "got mixed_b={mixed_b}");
     assert_eq!(compute_max_prefill_batch_big(&q4, 271, false, 128), 31);
     assert_eq!(compute_max_prefill_batch_big(&q4, 144, false, 128), 16);
 
@@ -4700,7 +4700,7 @@ fn choose_prefill_batch_from_inspect_layer_experts_q2g64_and_striped() {
 
     let mixed = [mk_fmt(Q4_EXP_MODE_AEGON_MIXED, Q4_EXP_MODE_AEGON_MIXED)];
     let mc = choose_prefill_batch(&cfg, &mixed, false, None, 2800, Some(128));
-    assert!((64..128).contains(&mc.used));
+    assert_eq!(mc.used, 128);
     assert_eq!(mc.requested, 128);
 }
 
@@ -6370,6 +6370,9 @@ fn choose_prefill_batch_multi_tight_ram_8bucket_keeps_b128() {
     let layers = [fitq_en];
     let caps = [40usize, 52, 60, 72, 84, 96, 64, 48];
     let max_layer = [180usize, 160, 140, 120, 180, 200, 150, 90];
+    assert!(q4p_big_batch_fits_l2_ex(&cfg, 128, false, true, true));
+    assert!(q4p_big_batch_fits_l2_ex(&cfg, 256, false, true, true));
+    assert!(q4p_big_batch_fits_l2_ex(&cfg, 512, false, true, true));
     assert_eq!(
         choose_prefill_batch_multi(
             &cfg,
@@ -6380,8 +6383,8 @@ fn choose_prefill_batch_multi_tight_ram_8bucket_keeps_b128() {
             None,
         ),
         PrefillBatchChoice {
-            used: 128,
-            requested: 128,
+            used: 512,
+            requested: 512,
         }
     );
     assert_eq!(
@@ -6398,6 +6401,20 @@ fn choose_prefill_batch_multi_tight_ram_8bucket_keeps_b128() {
             requested: 64,
         }
     );
+    assert_eq!(
+        choose_prefill_batch_multi(
+            &cfg,
+            &layers,
+            false,
+            Some((&caps, &max_layer)),
+            caps.iter().sum(),
+            Some(256),
+        ),
+        PrefillBatchChoice {
+            used: 256,
+            requested: 256,
+        }
+    );
     let zero_active_caps = [40usize, 0, 60, 72, 84, 96, 64, 48];
     assert_eq!(
         choose_prefill_batch_multi(
@@ -6410,7 +6427,7 @@ fn choose_prefill_batch_multi_tight_ram_8bucket_keeps_b128() {
         ),
         PrefillBatchChoice {
             used: 0,
-            requested: 128,
+            requested: 512,
         }
     );
     let zero_inactive_caps = [40usize, 0, 60, 72, 84, 96, 64, 48];
@@ -6425,22 +6442,22 @@ fn choose_prefill_batch_multi_tight_ram_8bucket_keeps_b128() {
             None,
         ),
         PrefillBatchChoice {
-            used: 128,
-            requested: 128,
+            used: 512,
+            requested: 512,
         }
     );
     assert_eq!(
         choose_prefill_batch_multi(&cfg, &layers, false, None, 1, None),
         PrefillBatchChoice {
-            used: 128,
-            requested: 128,
+            used: 512,
+            requested: 512,
         }
     );
     assert_eq!(
         choose_prefill_batch_multi(&cfg, &layers, false, None, 0, None),
         PrefillBatchChoice {
             used: 0,
-            requested: 128,
+            requested: 512,
         }
     );
 }

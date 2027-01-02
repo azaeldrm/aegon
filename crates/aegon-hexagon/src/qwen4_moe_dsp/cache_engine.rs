@@ -1,5 +1,24 @@
 use super::*;
 
+pub(crate) fn pool_parallel_for(pool: &CpuPool, n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    struct Ctx<'a> {
+        n: usize,
+        f: &'a (dyn Fn(usize, usize) + Sync),
+    }
+    fn worker(tid: usize, nt: usize, ctx_ptr: usize) {
+        // SAFETY: `ctx_ptr` points to live `Ctx` on caller stack for the duration of `dispatch`.
+        let ctx = unsafe { &*(ctx_ptr as *const Ctx<'_>) };
+        let chunk = ctx.n.div_ceil(nt);
+        let start = tid * chunk;
+        let end = (start + chunk).min(ctx.n);
+        if start < end {
+            (ctx.f)(start, end);
+        }
+    }
+    let ctx = Ctx { n, f };
+    pool.dispatch(&ctx, worker);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ExpertSlotStorage {
     #[allow(dead_code)]
@@ -307,10 +326,32 @@ impl HexagonCacheEngine {
         evictions: &[EvictedSlot],
         filled: &mut [bool],
     ) {
-        let Some(ref t2) = self.ram_tier else {
-            return;
-        };
-        let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
+        let _ = self.resolve_misses_against_t2_inner(
+            storage,
+            layer,
+            default_payload_bytes,
+            misses,
+            evictions,
+            filled,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_misses_against_t2_inner(
+        &self,
+        storage: &[ExpertSlotStorage],
+        layer: usize,
+        default_payload_bytes: usize,
+        misses: &[(usize, usize, u32)],
+        evictions: &[EvictedSlot],
+        filled: &mut [bool],
+        deferred: bool,
+    ) -> Option<T2PendingBatch> {
+        let t2 = self.ram_tier.as_ref()?;
+        if misses.is_empty() {
+            return None;
+        }
         let len_for_new = |key: ExpertKey| -> usize {
             if let Some(Some(fb)) = self.layer_fitq_payload_bytes.get(key.layer as usize)
                 && let Some(&len) = fb.get(key.expert as usize)
@@ -325,21 +366,43 @@ impl HexagonCacheEngine {
             default_payload_bytes
         };
 
-        for &(ci, slot, eid) in misses {
-            let new_key = ExpertKey::new(layer, eid);
-            if !t2.contains(new_key) {
-                continue;
+        let mut ev_sorted: Vec<EvictedSlot> = Vec::new();
+        if evictions.len() > 8 {
+            ev_sorted.extend_from_slice(evictions);
+            ev_sorted.sort_unstable_by_key(|ev| ev.slot);
+        }
+        let find_ev = |slot: usize| -> Option<EvictedSlot> {
+            if !ev_sorted.is_empty() {
+                ev_sorted
+                    .binary_search_by_key(&slot, |ev| ev.slot)
+                    .ok()
+                    .map(|idx| ev_sorted[idx])
+            } else {
+                evictions.iter().copied().find(|ev| ev.slot == slot)
             }
+        };
+
+        let m_len = misses.len();
+        if m_len == 1 {
+            let (ci, slot, eid) = misses[0];
+            let new_key = ExpertKey::new(layer, eid);
             let new_len = len_for_new(new_key);
             let slot_stride = storage[slot].stride;
-            debug_assert!(new_len <= slot_stride, "T2 promote new_len {new_len} > slot stride {slot_stride}");
+            debug_assert!(
+                new_len <= slot_stride,
+                "T2 promote new_len {new_len} > slot stride {slot_stride}"
+            );
             if new_len > slot_stride {
-                continue;
+                return None;
             }
+            // SAFETY: caller guarantees `storage[slot].ptr` is exclusively owned for `slot_stride` bytes.
             let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, slot_stride) };
             let hit = if let Some(ev) = find_ev(slot) {
                 let old_len = self.payload_len_for_key(ev.key);
-                debug_assert!(old_len <= slot_stride, "T2 demote old_len {old_len} > slot stride {slot_stride}");
+                debug_assert!(
+                    old_len <= slot_stride,
+                    "T2 demote old_len {old_len} > slot stride {slot_stride}"
+                );
                 if old_len > slot_stride {
                     try_promote_from_ram_tier(
                         Some(t2.as_ref()),
@@ -374,58 +437,94 @@ impl HexagonCacheEngine {
                 }
                 filled[ci] = true;
             }
+            return None;
         }
+        let mut ci_map: Vec<usize> = Vec::with_capacity(m_len);
+        let mut old_items: Vec<Option<(ExpertKey, u8, usize)>> = Vec::with_capacity(m_len);
+        let mut new_keys: Vec<ExpertKey> = Vec::with_capacity(m_len);
+        let mut new_lens: Vec<usize> = Vec::with_capacity(m_len);
+        let mut t1_ptrs: Vec<*mut u8> = Vec::with_capacity(m_len);
+        let mut t1_strides: Vec<usize> = Vec::with_capacity(m_len);
 
         for &(ci, slot, eid) in misses {
-            if filled[ci] {
-                continue;
-            }
             let new_key = ExpertKey::new(layer, eid);
             let new_len = len_for_new(new_key);
             let slot_stride = storage[slot].stride;
-            debug_assert!(new_len <= slot_stride, "T2 promote new_len {new_len} > slot stride {slot_stride}");
+            debug_assert!(
+                new_len <= slot_stride,
+                "T2 promote new_len {new_len} > slot stride {slot_stride}"
+            );
             if new_len > slot_stride {
                 continue;
             }
-            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, slot_stride) };
-            let hit = if let Some(ev) = find_ev(slot) {
+            let old_item = find_ev(slot).and_then(|ev| {
                 let old_len = self.payload_len_for_key(ev.key);
-                debug_assert!(old_len <= slot_stride, "T2 demote old_len {old_len} > slot stride {slot_stride}");
-                if old_len > slot_stride {
-                    try_promote_from_ram_tier(
-                        Some(t2.as_ref()),
-                        new_key,
-                        &mut slot_buf[..new_len],
-                        false,
-                    )
+                debug_assert!(
+                    old_len <= slot_stride,
+                    "T2 demote old_len {old_len} > slot stride {slot_stride}"
+                );
+                if old_len <= slot_stride {
+                    Some((ev.key, ev.freq, old_len))
                 } else {
-                    swap_or_demote_ram_tier(
-                        Some(t2.as_ref()),
-                        ev.key,
-                        ev.freq,
-                        old_len,
-                        new_key,
-                        new_len,
-                        slot_buf,
-                        false,
-                    )
+                    None
                 }
-            } else {
-                try_promote_from_ram_tier(
-                    Some(t2.as_ref()),
-                    new_key,
-                    &mut slot_buf[..new_len],
-                    false,
-                )
-            };
-            if hit {
-                self.zero_hvx_tail(storage, slot, new_len);
-                if self.prefetch_pool.clean_dcache() {
-                    cache_write_back(storage[slot].ptr, (new_len + 128).min(slot_stride));
+            });
+            ci_map.push(ci);
+            old_items.push(old_item);
+            new_keys.push(new_key);
+            new_lens.push(new_len);
+            t1_ptrs.push(storage[slot].ptr);
+            t1_strides.push(slot_stride);
+        }
+
+        if ci_map.is_empty() {
+            return None;
+        }
+        let mut hits = vec![false; ci_map.len()];
+        let clean_dcache = self.prefetch_pool.clean_dcache();
+        let on_hit = move |t1_ptr: *mut u8, new_len: usize, slot_stride: usize| {
+            let tail_end = (new_len + 128).min(slot_stride);
+            if new_len < tail_end {
+                // SAFETY: `t1_ptr` is exclusively owned for this slot and `tail_end <= slot_stride`.
+                unsafe {
+                    std::ptr::write_bytes(t1_ptr.add(new_len), 0, tail_end - new_len);
                 }
-                filled[ci] = true;
+            }
+            if clean_dcache {
+                cache_write_back(t1_ptr, tail_end);
+            }
+        };
+        let pending = if deferred {
+            let (_, pending_opt) = t2.plan_resolve_batch(
+                &old_items,
+                &new_keys,
+                &new_lens,
+                &t1_ptrs,
+                &t1_strides,
+                &mut hits,
+                &on_hit,
+            );
+            pending_opt.map(|p| T2PendingBatch::new(Arc::clone(t2), p, clean_dcache))
+        } else {
+            aegon_core::moe_prefetch::resolve_ram_tier_batch_with_runner(
+                Some(t2.as_ref()),
+                &old_items,
+                &new_keys,
+                &new_lens,
+                &t1_ptrs,
+                &t1_strides,
+                &mut hits,
+                on_hit,
+                None,
+            );
+            None
+        };
+        for (idx, &is_hit) in hits.iter().enumerate() {
+            if is_hit {
+                filled[ci_map[idx]] = true;
             }
         }
+        pending
     }
 
     #[inline]
@@ -1252,7 +1351,24 @@ impl HexagonCacheEngine {
     ) -> Result<PrefillExpertPlan<'a>, String> {
         self.assignments_buf.clear();
         self.assignments_buf.extend_from_slice(assignments);
-        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, used_rank_mask)
+        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, used_rank_mask, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_grouped_assignments_deferred<'a>(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        weights: &'a WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        assignments: &[ExpertAssignment],
+        routes: &[Qwen4RouteOut],
+        top_k: usize,
+        used_rank_mask: &mut [u16; Q4P_BIG_MAX_B],
+    ) -> Result<PrefillExpertPlan<'a>, String> {
+        self.assignments_buf.clear();
+        self.assignments_buf.extend_from_slice(assignments);
+        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, used_rank_mask, true)
     }
 
     pub(crate) fn plan_grouped_batch<'a>(
@@ -1275,7 +1391,7 @@ impl HexagonCacheEngine {
             }
         }
         let mut used_rank_mask = [0u16; Q4P_BIG_MAX_B];
-        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, &mut used_rank_mask)
+        self.plan_grouped_inner(storage, weights, layer, en, routes, top_k, &mut used_rank_mask, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1288,13 +1404,14 @@ impl HexagonCacheEngine {
         routes: &[Qwen4RouteOut],
         top_k: usize,
         used_rank_mask: &mut [u16; Q4P_BIG_MAX_B],
+        defer_t2: bool,
     ) -> Result<PrefillExpertPlan<'a>, String> {
         self.plan_grouped_with_retry(storage, layer)?;
 
         let stripe = en.stripe_spec();
         let n_groups = self.grouped_plan.groups.len();
         let mut filled_from_t2 = vec![false; n_groups];
-        if self.ram_tier.is_some() {
+        let t2_pending = if self.ram_tier.is_some() {
             let mut miss_list: Vec<(usize, usize, u32)> =
                 Vec::with_capacity(self.grouped_plan.miss_groups.len());
             for &gi in &self.grouped_plan.miss_groups {
@@ -1303,16 +1420,21 @@ impl HexagonCacheEngine {
             }
             if !miss_list.is_empty() {
                 let evictions = self.cache.last_evictions();
-                self.resolve_misses_against_t2(
+                self.resolve_misses_against_t2_inner(
                     storage,
                     layer,
                     en.max_payload_bytes(),
                     &miss_list,
                     evictions,
                     &mut filled_from_t2,
-                );
+                    defer_t2,
+                )
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let mut hit_groups = Vec::with_capacity(n_groups);
         let mut miss_groups = Vec::with_capacity(n_groups);
         let mut miss_group_ranges = Vec::with_capacity(n_groups);
@@ -1341,9 +1463,9 @@ impl HexagonCacheEngine {
                     };
                     for i in 0..n {
                         let tok = toks[off + i] as usize;
-                        grp.tok_idx[i] = tok as u8;
-                        grp.tok_k[i] =
-                            resolve_tok_rank_k(routes, tok, eg.expert, top_k, used_rank_mask);
+                        let tk = resolve_tok_rank_k(routes, tok, eg.expert, top_k, used_rank_mask);
+                        grp.tok_idx[i] = (tok & 0xFF) as u8;
+                        grp.tok_k[i] = (tk & 0x0F) | (((tok >> 8) as u8) << 4);
                         grp.tok_w[i] = ws[off + i];
                     }
                     grp.n_toks = encode_group_n_toks(en, eg.expert, n as u32);
@@ -1357,6 +1479,9 @@ impl HexagonCacheEngine {
                         let payload_bytes = expert_payload_bytes(weights, layer, en, eg.expert)?;
                         validate_slot_payload_fits(payload_bytes, st.stride, "grouped hit sync")?;
                         let sync_len = (payload_bytes + 128).min(st.stride);
+                        if self.needs_cpu_clean[slot] {
+                            cache_write_back(st.ptr, sync_len);
+                        }
                         self.needs_dsp_sync[slot] = false;
                         self.needs_cpu_clean[slot] = false;
                         let gs = miss_groups.len();
@@ -1375,6 +1500,9 @@ impl HexagonCacheEngine {
                     let sync_len = (payload_bytes + 128).min(st.stride);
                     let ready =
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
+                    if ready && self.needs_cpu_clean[slot] {
+                        cache_write_back(st.ptr, sync_len);
+                    }
                     self.needs_dsp_sync[slot] = false;
                     self.needs_cpu_clean[slot] = false;
                     let gs = miss_groups.len();
@@ -1393,6 +1521,9 @@ impl HexagonCacheEngine {
                             false,
                         ) {
                             self.zero_hvx_tail(storage, slot, payload_bytes);
+                            if self.prefetch_pool.clean_dcache() {
+                                cache_write_back(st.ptr, sync_len);
+                            }
                             miss_jobs.push(None);
                         } else {
                             let src = build_miss_src(
@@ -1443,6 +1574,12 @@ impl HexagonCacheEngine {
             }
         }
 
+        hit_groups.sort_unstable_by(|a, b| {
+            (b.n_toks & 0xFFFF)
+                .cmp(&(a.n_toks & 0xFFFF))
+                .then_with(|| a.exp_dsp_va.cmp(&b.exp_dsp_va))
+        });
+
         Ok(PrefillExpertPlan {
             unique_experts: n_groups as u64,
             hit_groups,
@@ -1451,6 +1588,7 @@ impl HexagonCacheEngine {
             miss_ptrs,
             miss_sync_lens,
             miss_jobs,
+            t2_pending,
         })
     }
 

@@ -184,6 +184,17 @@ fn prefill_replay_enabled() -> bool {
     std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1")
 }
 
+fn fitq_hmx_min_m_env() -> u32 {
+    static VAL: OnceLock<u32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("AEGON_FITQ_HMX_MIN_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.min(255))
+            .unwrap_or(0)
+    })
+}
+
 impl Qwen4MoeHexagonSession {
     fn invoke_prefill_moe_chunk(
         model: &Qwen4MoeHexagonModel,
@@ -295,7 +306,7 @@ impl Qwen4MoeHexagonSession {
         }
         let mut dummy_prof = PrefillProf::default();
         let mut dummy_warm = PrefillProf::default();
-        self.run_method16_chunk_prof(
+        let (stats, _next_ple) = self.run_method16_chunk_prof(
             model,
             chunk_toks,
             pos0,
@@ -305,9 +316,13 @@ impl Qwen4MoeHexagonSession {
             aux_batch,
             routes,
             ple_prefetched,
+            NgramAhead(None),
+            None,
+            self.lookahead_enabled,
             &mut dummy_prof,
             &mut dummy_warm,
-        )
+        )?;
+        Ok(stats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -322,9 +337,12 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
         ple_prefetched: Option<Vec<NgramPrep>>,
+        ple_ahead: NgramAhead,
+        next_chunk_toks: Option<&[u32]>,
+        use_lookahead: bool,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
-    ) -> Result<Qwen4VerifyStats, String> {
+    ) -> Result<(Qwen4VerifyStats, NgramAhead), String> {
         if let Some(link) = self.step_link.as_mut() {
             link.pause()?;
         }
@@ -339,6 +357,9 @@ impl Qwen4MoeHexagonSession {
             aux_batch,
             routes,
             ple_prefetched,
+            ple_ahead,
+            next_chunk_toks,
+            use_lookahead,
             prof,
             warm,
         );
@@ -358,9 +379,12 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
         mut ple_prefetched: Option<Vec<NgramPrep>>,
+        ple_ahead: NgramAhead,
+        next_chunk_toks: Option<&[u32]>,
+        use_lookahead: bool,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
-    ) -> Result<Qwen4VerifyStats, String> {
+    ) -> Result<(Qwen4VerifyStats, NgramAhead), String> {
         let cfg = &model.cfg;
         let batch = chunk_toks.len();
         let is_big = batch > Q4_PREFILL_MAX_B;
@@ -397,12 +421,17 @@ impl Qwen4MoeHexagonSession {
         } else {
             0u32
         };
+        let use_ple_dsp = !capture_snaps && self.ple_dsp_on && model.ple_proj_desc().is_some();
         let t_embd = prof_on.then(Instant::now);
         let mut ngram = if ple_prefetched.is_some() {
+            drop(ple_ahead);
             NgramAhead(None)
+        } else if ple_ahead.0.is_some() {
+            ple_ahead
         } else {
-            self.start_ngram_prep(chunk_toks)
+            self.start_ngram_prep_ex(chunk_toks, use_ple_dsp)
         };
+        let mut next_ple_ahead = NgramAhead(None);
 
         for (t, &tok) in chunk_toks.iter().enumerate() {
             model
@@ -446,17 +475,43 @@ impl Qwen4MoeHexagonSession {
                         Some(p) => p,
                         None => self.ngram_prep(&mut ngram, chunk_toks, ple_w)?,
                     };
-                    for (t, &tok) in chunk_toks.iter().enumerate() {
-                        let base = t * hc_hs;
-                        self.h_streams
-                            .copy_from_slice(&h_streams_b[base..base + hc_hs]);
-                        self.run_ple_layer(tok, ple_w, &prep[t])?;
-                        h_streams_b[base..base + hc_hs].copy_from_slice(&self.h_streams);
-                        if capture_snaps && t + 1 < batch
-                            && let Some(ple) = &self.ple_state
-                        {
-                            self.verify_ple_snaps.capture_step(t, ple);
+                    let (key_n_b, val_b) = if use_ple_dsp
+                        && prep
+                            .first()
+                            .is_some_and(|p| p.key_n.is_empty() && !p.emb.is_empty())
+                    {
+                        let emb_dim = cfg.ple_embed_dim();
+                        let mut embs = Vec::with_capacity(batch * emb_dim);
+                        for p in &prep {
+                            embs.extend_from_slice(&p.emb);
                         }
+                        let t_pd = prof_on.then(Instant::now);
+                        let res = self.run_ple_proj_batch_dsp(&embs, batch, trunk_hmx_flag != 0)?;
+                        if let Some(t) = t_pd {
+                            prof.dsp_calls_wall_ns += t.elapsed().as_nanos() as u64;
+                        }
+                        res
+                    } else {
+                        let mut kn = Vec::with_capacity(batch * hc_hs);
+                        let mut vl = Vec::with_capacity(batch * hs);
+                        for p in &prep {
+                            kn.extend_from_slice(&p.key_n);
+                            vl.extend_from_slice(&p.val);
+                        }
+                        (kn, vl)
+                    };
+                    self.run_ple_layer_batch(
+                        chunk_toks,
+                        ple_w,
+                        &key_n_b,
+                        &val_b,
+                        h_streams_b,
+                        capture_snaps,
+                    )?;
+                    if let Some(nt) = next_chunk_toks
+                        && model.ple_weights[l + 1..].iter().all(|w| w.is_none())
+                    {
+                        next_ple_ahead = self.start_ngram_prep_ex(nt, use_ple_dsp);
                     }
                     if let Some(t) = t_ple {
                         prof.ple_ngram_ns += t.elapsed().as_nanos() as u64;
@@ -492,7 +547,7 @@ impl Qwen4MoeHexagonSession {
                     (0u32, 0u32, 0u32)
                 };
 
-                let want_la = self.lookahead_enabled && (l + 1 < cfg.num_hidden_layers);
+                let want_la = use_lookahead && (l + 1 < cfg.num_hidden_layers);
                 if want_la && self.lookahead_mixed_b.len() < batch * hs {
                     self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
                 }
@@ -519,9 +574,18 @@ impl Qwen4MoeHexagonSession {
 
                 let t_tr = prof_on.then(Instant::now);
                 if is_big {
+                    let trunk_step_b = if en_cur.is_fitq {
+                        if !load_h_in && batch > Q4P_TRUNK_MAX_SUB_B {
+                            batch
+                        } else {
+                            Q4P_TRUNK_MAX_SUB_B
+                        }
+                    } else {
+                        Q4_PREFILL_MAX_B
+                    };
                     let mut sub_off = 0usize;
                     while sub_off < batch {
-                        let sub_b = (batch - sub_off).min(Q4_PREFILL_MAX_B);
+                        let sub_b = (batch - sub_off).min(trunk_step_b);
                         let mut sdesc = ldesc;
                         sdesc.pos = (pos0 + sub_off) as u32;
                         let trunk_flags = (if load_h_in { 1u32 } else { 0u32 })
@@ -779,7 +843,7 @@ impl Qwen4MoeHexagonSession {
                 && (l + 1 < cfg.num_hidden_layers)
                 && model.ple_weights[l + 1].is_none();
             let want_next_la =
-                can_fuse_next && self.lookahead_enabled && (l + 2 < cfg.num_hidden_layers);
+                can_fuse_next && use_lookahead && (l + 2 < cfg.num_hidden_layers);
             if want_next_la && self.lookahead_mixed_b.len() < batch * hs {
                 self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
             }
@@ -801,6 +865,12 @@ impl Qwen4MoeHexagonSession {
                 );
                 if is_big {
                     desc.op_code = 4;
+                    if en.is_fitq && batch > Q4P_TRUNK_MAX_SUB_B {
+                        desc.flags |= Q4P_FLAG_DIRECT_ACCUM;
+                    }
+                }
+                if en.is_fitq {
+                    desc.exps_had_log2 = fitq_hmx_min_m_env();
                 }
                 if fuse_next {
                     let nl = l + 1;
@@ -841,15 +911,29 @@ impl Qwen4MoeHexagonSession {
                     PrefetchLesStats::default()
                 };
                 let t_plan = prof_on.then(Instant::now);
-                let plan = self.expert_cache.plan_grouped_assignments(
-                    &model.weights,
-                    l,
-                    en,
-                    wave_assigns,
-                    &routes[..batch],
-                    top_k,
-                    &mut used_rank_mask,
-                )?;
+                let plan = if self.expert_cache.engine.ram_tier.is_some() {
+                    self.expert_cache.engine.plan_grouped_assignments_deferred(
+                        &self.expert_cache.storage,
+                        &model.weights,
+                        l,
+                        en,
+                        wave_assigns,
+                        &routes[..batch],
+                        top_k,
+                        &mut used_rank_mask,
+                    )?
+                } else {
+                    self.expert_cache.plan_grouped_assignments(
+                        &model.weights,
+                        l,
+                        en,
+                        wave_assigns,
+                        &routes[..batch],
+                        top_k,
+                        &mut used_rank_mask,
+                    )?
+                };
+                let mut t2_pending = plan.t2_pending;
                 if let Some(t) = t_plan {
                     let dt = t.elapsed().as_nanos() as u64;
                     let les_after = self.expert_cache.les_stats().0;
@@ -881,53 +965,17 @@ impl Qwen4MoeHexagonSession {
                     all_groups.extend_from_slice(&plan.miss_groups);
                 }
 
-                if is_last_wave {
-                    if need_final_h && !capture_snaps && l == 0 && batch > 0 {
-                        let r_last = &routes[batch - 1];
-                        let slot_vec = &mut self.prefill_last_preds[0];
-                        slot_vec.clear();
-                        for k in 0..top_k {
-                            slot_vec.push((r_last.top_idx[k], r_last.top_w[k] * 0.6));
-                        }
-                    }
-
-                    if have_la_mixed && l + 1 < cfg.num_hidden_layers {
-                        let t_pred = prof_on.then(Instant::now);
-                        if need_final_h && !capture_snaps && batch > 0 {
-                            let last_h = &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
-                            predict_batch_lookahead_with_probs(
-                                last_h,
-                                1,
-                                hs,
-                                &self.lookahead_routers[l + 1],
-                                cfg.num_experts,
-                                top_k,
-                                top_k,
-                                &mut self.prefill_last_preds[l + 1],
-                                &mut self.lookahead_scratch,
-                            );
-                        }
-                        let max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
-                        predict_batch_lookahead_with_probs(
-                            &self.lookahead_mixed_b[..batch * hs],
-                            batch,
-                            hs,
-                            &self.lookahead_routers[l + 1],
-                            cfg.num_experts,
-                            top_k,
-                            max_cand,
-                            &mut self.lookahead_eids,
-                            &mut self.lookahead_scratch,
-                        );
-                        let _ = self.expert_cache.hint_next_layer_experts_gated(
-                            &model.weights,
-                            l + 1,
-                            &model.expert_names[l + 1],
-                            &self.lookahead_eids,
-                        );
-                        if let Some(t) = t_pred {
-                            prof.predict_ns += t.elapsed().as_nanos() as u64;
-                        }
+                if is_last_wave
+                    && need_final_h
+                    && !capture_snaps
+                    && l == 0
+                    && batch > 0
+                {
+                    let r_last = &routes[batch - 1];
+                    let slot_vec = &mut self.prefill_last_preds[0];
+                    slot_vec.clear();
+                    for k in 0..top_k {
+                        slot_vec.push((r_last.top_idx[k], r_last.top_w[k] * 0.6));
                     }
                 }
 
@@ -955,50 +1003,218 @@ impl Qwen4MoeHexagonSession {
                     out
                 };
 
+                let do_la = is_last_wave && have_la_mixed && l + 1 < cfg.num_hidden_layers;
+                let la_want_last_pred = need_final_h && !capture_snaps && batch > 0;
+                let la_max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
+                let mut la_done = !do_la;
+
                 if miss_ranges.is_empty() {
+                    if let Some(pending) = t2_pending.take() {
+                        pending.execute_and_finish(&self.pool);
+                    }
                     if hit_ranges.is_empty() {
                         if is_last_wave {
+                            let fuse_this = can_fuse_next;
+                            if do_la && fuse_this && want_next_la {
+                                let t_pred = prof_on.then(Instant::now);
+                                if la_want_last_pred {
+                                    let last_h =
+                                        &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
+                                    predict_batch_lookahead_with_probs(
+                                        last_h,
+                                        1,
+                                        hs,
+                                        &self.lookahead_routers[l + 1],
+                                        cfg.num_experts,
+                                        top_k,
+                                        top_k,
+                                        &mut self.prefill_last_preds[l + 1],
+                                        &mut self.lookahead_scratch,
+                                    );
+                                }
+                                predict_batch_lookahead_with_probs_pool(
+                                    &self.pool,
+                                    &self.lookahead_mixed_b[..batch * hs],
+                                    batch,
+                                    hs,
+                                    &self.lookahead_routers[l + 1],
+                                    cfg.num_experts,
+                                    top_k,
+                                    la_max_cand,
+                                    &mut self.lookahead_eids,
+                                    &mut self.lookahead_scratch,
+                                );
+                                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                    &model.weights,
+                                    l + 1,
+                                    &model.expert_names[l + 1],
+                                    &self.lookahead_eids,
+                                );
+                                la_done = true;
+                                if let Some(t) = t_pred {
+                                    prof.predict_ns += t.elapsed().as_nanos() as u64;
+                                }
+                            }
                             let flags = (if !did_prequant { 1u32 } else { 0u32 })
                                 | 2u32
-                                | if !can_fuse_next && next_needs_h { 4u32 } else { 0u32 };
+                                | if !fuse_this && next_needs_h { 4u32 } else { 0u32 };
                             did_prequant = true;
-                            let desc = make_moe_desc(0, flags, can_fuse_next);
-                            let h_out_opt = if !can_fuse_next && next_needs_h {
+                            let desc = make_moe_desc(0, flags, fuse_this);
+                            let h_out_opt = if !fuse_this && next_needs_h {
                                 Some(&mut h_streams_b[..batch * hc_hs])
                             } else {
                                 None
                             };
-                            let next_ro_opt = if can_fuse_next {
+                            let next_ro_opt = if fuse_this {
                                 Some(&mut routes[..batch])
                             } else {
                                 None
                             };
-                            let next_la_opt = if want_next_la {
-                                Some(&mut self.lookahead_mixed_b[..batch * hs])
+                            if !la_done {
+                                let t_ov = prof_on.then(Instant::now);
+                                let la_pool = &self.pool;
+                                let la_router = &self.lookahead_routers[l + 1];
+                                let la_mixed = &self.lookahead_mixed_b[..batch * hs];
+                                let la_eids = &mut self.lookahead_eids;
+                                let la_scratch = &mut self.lookahead_scratch;
+                                let la_last_pred = la_want_last_pred
+                                    .then_some(&mut self.prefill_last_preds[l + 1]);
+                                let (rpc_res, rpc_ns): (Result<(), String>, u64) =
+                                    std::thread::scope(|s| {
+                                        let rpc_handle = s.spawn(|| {
+                                            let tr = prof_on.then(Instant::now);
+                                            let r = Self::invoke_prefill_moe_chunk(
+                                                model,
+                                                &desc,
+                                                &[],
+                                                &[],
+                                                &[],
+                                                h_out_opt,
+                                                next_ro_opt,
+                                                None,
+                                            );
+                                            let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                            (r, ns)
+                                        });
+                                        if let Some(lp) = la_last_pred {
+                                            let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
+                                            predict_batch_lookahead_with_probs(
+                                                last_h,
+                                                1,
+                                                hs,
+                                                la_router,
+                                                cfg.num_experts,
+                                                top_k,
+                                                top_k,
+                                                lp,
+                                                la_scratch,
+                                            );
+                                        }
+                                        predict_batch_lookahead_with_probs_pool(
+                                            la_pool,
+                                            la_mixed,
+                                            batch,
+                                            hs,
+                                            la_router,
+                                            cfg.num_experts,
+                                            top_k,
+                                            la_max_cand,
+                                            la_eids,
+                                            la_scratch,
+                                        );
+                                        let (rpc_join, ns) = match rpc_handle.join() {
+                                            Ok(v) => v,
+                                            Err(_) => (
+                                                Err("Method 16 empty moe thread panicked".to_string()),
+                                                0,
+                                            ),
+                                        };
+                                        (rpc_join, ns)
+                                    });
+                                let t_hint = prof_on.then(Instant::now);
+                                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                    &model.weights,
+                                    l + 1,
+                                    &model.expert_names[l + 1],
+                                    &self.lookahead_eids,
+                                );
+                                let hint_ns = t_hint.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                if let Some(t) = t_ov {
+                                    let ov_wall = t.elapsed().as_nanos() as u64;
+                                    let scope_wall = ov_wall.saturating_sub(hint_ns);
+                                    prof.ov_npu_ns += scope_wall.min(rpc_ns);
+                                    prof.predict_ns += scope_wall.saturating_sub(rpc_ns) + hint_ns;
+                                    prof.dsp_calls_wall_ns += rpc_ns;
+                                }
+                                rpc_res?;
                             } else {
-                                None
-                            };
-                            let t_m = prof_on.then(Instant::now);
-                            Self::invoke_prefill_moe_chunk(
-                                model,
-                                &desc,
-                                &[],
-                                &[],
-                                &[],
-                                h_out_opt,
-                                next_ro_opt,
-                                next_la_opt,
-                            )?;
-                            if let Some(t) = t_m {
-                                let dt = t.elapsed().as_nanos() as u64;
-                                prof.moe_sync_ns += dt;
-                                prof.dsp_calls_wall_ns += dt;
+                                let next_la_opt = if want_next_la {
+                                    Some(&mut self.lookahead_mixed_b[..batch * hs])
+                                } else {
+                                    None
+                                };
+                                let t_m = prof_on.then(Instant::now);
+                                Self::invoke_prefill_moe_chunk(
+                                    model,
+                                    &desc,
+                                    &[],
+                                    &[],
+                                    &[],
+                                    h_out_opt,
+                                    next_ro_opt,
+                                    next_la_opt,
+                                )?;
+                                if let Some(t) = t_m {
+                                    let dt = t.elapsed().as_nanos() as u64;
+                                    prof.moe_sync_ns += dt;
+                                    prof.dsp_calls_wall_ns += dt;
+                                }
                             }
                         }
                     } else {
                         for (hi, hr) in hit_ranges.iter().enumerate() {
                             let is_last_call = is_last_wave && (hi + 1 == hit_ranges.len());
                             let fuse_this = is_last_call && can_fuse_next;
+                            if !la_done && fuse_this && want_next_la {
+                                let t_pred = prof_on.then(Instant::now);
+                                if la_want_last_pred {
+                                    let last_h =
+                                        &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
+                                    predict_batch_lookahead_with_probs(
+                                        last_h,
+                                        1,
+                                        hs,
+                                        &self.lookahead_routers[l + 1],
+                                        cfg.num_experts,
+                                        top_k,
+                                        top_k,
+                                        &mut self.prefill_last_preds[l + 1],
+                                        &mut self.lookahead_scratch,
+                                    );
+                                }
+                                predict_batch_lookahead_with_probs_pool(
+                                    &self.pool,
+                                    &self.lookahead_mixed_b[..batch * hs],
+                                    batch,
+                                    hs,
+                                    &self.lookahead_routers[l + 1],
+                                    cfg.num_experts,
+                                    top_k,
+                                    la_max_cand,
+                                    &mut self.lookahead_eids,
+                                    &mut self.lookahead_scratch,
+                                );
+                                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                    &model.weights,
+                                    l + 1,
+                                    &model.expert_names[l + 1],
+                                    &self.lookahead_eids,
+                                );
+                                la_done = true;
+                                if let Some(t) = t_pred {
+                                    prof.predict_ns += t.elapsed().as_nanos() as u64;
+                                }
+                            }
                             let flags = (if !did_prequant { 1u32 } else { 0u32 })
                                 | if is_last_call {
                                     2u32 | if !fuse_this && next_needs_h { 4u32 } else { 0u32 }
@@ -1017,40 +1233,292 @@ impl Qwen4MoeHexagonSession {
                             } else {
                                 None
                             };
-                            let next_la_opt = if fuse_this && want_next_la {
-                                Some(&mut self.lookahead_mixed_b[..batch * hs])
+                            if !la_done {
+                                let t_ov = prof_on.then(Instant::now);
+                                let la_pool = &self.pool;
+                                let la_router = &self.lookahead_routers[l + 1];
+                                let la_mixed = &self.lookahead_mixed_b[..batch * hs];
+                                let la_eids = &mut self.lookahead_eids;
+                                let la_scratch = &mut self.lookahead_scratch;
+                                let la_last_pred = la_want_last_pred
+                                    .then_some(&mut self.prefill_last_preds[l + 1]);
+                                let (rpc_res, rpc_ns): (Result<(), String>, u64) =
+                                    std::thread::scope(|s| {
+                                        let rpc_handle = s.spawn(|| {
+                                            let tr = prof_on.then(Instant::now);
+                                            let r = Self::invoke_prefill_moe_chunk(
+                                                model,
+                                                &desc,
+                                                &plan.hit_groups[hr.clone()],
+                                                &[],
+                                                &[],
+                                                h_out_opt,
+                                                next_ro_opt,
+                                                None,
+                                            );
+                                            let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                            (r, ns)
+                                        });
+                                        if let Some(lp) = la_last_pred {
+                                            let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
+                                            predict_batch_lookahead_with_probs(
+                                                last_h,
+                                                1,
+                                                hs,
+                                                la_router,
+                                                cfg.num_experts,
+                                                top_k,
+                                                top_k,
+                                                lp,
+                                                la_scratch,
+                                            );
+                                        }
+                                        predict_batch_lookahead_with_probs_pool(
+                                            la_pool,
+                                            la_mixed,
+                                            batch,
+                                            hs,
+                                            la_router,
+                                            cfg.num_experts,
+                                            top_k,
+                                            la_max_cand,
+                                            la_eids,
+                                            la_scratch,
+                                        );
+                                        let (rpc_join, ns) = match rpc_handle.join() {
+                                            Ok(v) => v,
+                                            Err(_) => (
+                                                Err("Method 16 hit thread panicked".to_string()),
+                                                0,
+                                            ),
+                                        };
+                                        (rpc_join, ns)
+                                    });
+                                let t_hint = prof_on.then(Instant::now);
+                                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                    &model.weights,
+                                    l + 1,
+                                    &model.expert_names[l + 1],
+                                    &self.lookahead_eids,
+                                );
+                                let hint_ns = t_hint.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                la_done = true;
+                                if let Some(t) = t_ov {
+                                    let ov_wall = t.elapsed().as_nanos() as u64;
+                                    let scope_wall = ov_wall.saturating_sub(hint_ns);
+                                    prof.ov_npu_ns += scope_wall.min(rpc_ns);
+                                    prof.predict_ns += scope_wall.saturating_sub(rpc_ns) + hint_ns;
+                                    prof.dsp_calls_wall_ns += rpc_ns;
+                                }
+                                rpc_res?;
                             } else {
-                                None
-                            };
-                            let t_m = prof_on.then(Instant::now);
-                            Self::invoke_prefill_moe_chunk(
-                                model,
-                                &desc,
-                                &plan.hit_groups[hr.clone()],
-                                &[],
-                                &[],
-                                h_out_opt,
-                                next_ro_opt,
-                                next_la_opt,
-                            )?;
-                            if let Some(t) = t_m {
-                                let dt = t.elapsed().as_nanos() as u64;
-                                prof.moe_sync_ns += dt;
-                                prof.dsp_calls_wall_ns += dt;
+                                let next_la_opt = if fuse_this && want_next_la {
+                                    Some(&mut self.lookahead_mixed_b[..batch * hs])
+                                } else {
+                                    None
+                                };
+                                let t_m = prof_on.then(Instant::now);
+                                Self::invoke_prefill_moe_chunk(
+                                    model,
+                                    &desc,
+                                    &plan.hit_groups[hr.clone()],
+                                    &[],
+                                    &[],
+                                    h_out_opt,
+                                    next_ro_opt,
+                                    next_la_opt,
+                                )?;
+                                if let Some(t) = t_m {
+                                    let dt = t.elapsed().as_nanos() as u64;
+                                    prof.moe_sync_ns += dt;
+                                    prof.dsp_calls_wall_ns += dt;
+                                }
                             }
                         }
                     }
                 } else {
-                    let dio_pool = self.expert_cache.direct_pool();
                     let first_miss_range = miss_ranges[0].clone();
                     if !hit_ranges.is_empty() {
                         for (hi, hr) in hit_ranges.iter().enumerate() {
                             let is_last_hit = hi + 1 == hit_ranges.len();
+                            let pending_here = if hi == 0 { t2_pending.take() } else { None };
                             let flags = if !did_prequant { 1u32 } else { 0u32 };
                             did_prequant = true;
                             let hit_desc = make_moe_desc(hr.len(), flags, false);
                             if is_last_hit {
                                 let t_ov = prof_on.then(Instant::now);
+                                let run_la_here = !la_done;
+                                let (rpc_res, rpc_ns, hint_ns): (Result<(), String>, u64, u64) =
+                                    if run_la_here {
+                                        let res = {
+                                            let dio_pool = self.expert_cache.direct_pool();
+                                            let la_pool = &self.pool;
+                                            let la_router = &self.lookahead_routers[l + 1];
+                                            let la_mixed = &self.lookahead_mixed_b[..batch * hs];
+                                            let la_eids = &mut self.lookahead_eids;
+                                            let la_scratch = &mut self.lookahead_scratch;
+                                            let la_last_pred = la_want_last_pred
+                                                .then_some(&mut self.prefill_last_preds[l + 1]);
+                                            std::thread::scope(|s| {
+                                                let rpc_handle = s.spawn(|| {
+                                                    let tr = prof_on.then(Instant::now);
+                                                    let r = Self::invoke_prefill_moe_chunk(
+                                                        model,
+                                                        &hit_desc,
+                                                        &plan.hit_groups[hr.clone()],
+                                                        &[],
+                                                        &[],
+                                                        None,
+                                                        None,
+                                                        None,
+                                                    );
+                                                    let ns = tr.map_or(0, |x| {
+                                                        x.elapsed().as_nanos() as u64
+                                                    });
+                                                    (r, ns)
+                                                });
+                                                let dio_handle = s.spawn(|| {
+                                                    run_miss_jobs_opt_in_scope_dio(
+                                                        s,
+                                                        &plan.miss_jobs[first_miss_range.clone()],
+                                                        en,
+                                                        slot_stride,
+                                                        dio_pool,
+                                                    )
+                                                });
+                                                if let Some(pending) = pending_here {
+                                                    pending.execute_and_finish(la_pool);
+                                                }
+                                                if let Some(lp) = la_last_pred {
+                                                    let last_h =
+                                                        &la_mixed[(batch - 1) * hs..batch * hs];
+                                                    predict_batch_lookahead_with_probs(
+                                                        last_h,
+                                                        1,
+                                                        hs,
+                                                        la_router,
+                                                        cfg.num_experts,
+                                                        top_k,
+                                                        top_k,
+                                                        lp,
+                                                        la_scratch,
+                                                    );
+                                                }
+                                                predict_batch_lookahead_with_probs_pool(
+                                                    la_pool,
+                                                    la_mixed,
+                                                    batch,
+                                                    hs,
+                                                    la_router,
+                                                    cfg.num_experts,
+                                                    top_k,
+                                                    la_max_cand,
+                                                    la_eids,
+                                                    la_scratch,
+                                                );
+                                                let miss_res = match dio_handle.join() {
+                                                    Ok(v) => v,
+                                                    Err(_) => Err(
+                                                        "Miss loader thread panicked".to_string(),
+                                                    ),
+                                                };
+                                                let (rpc_join, ns) = match rpc_handle.join() {
+                                                    Ok(v) => v,
+                                                    Err(_) => (
+                                                        Err("Method 16 hit thread panicked"
+                                                            .to_string()),
+                                                        0,
+                                                    ),
+                                                };
+                                                (rpc_join.and(miss_res), ns)
+                                            })
+                                        };
+                                        let t_hint = prof_on.then(Instant::now);
+                                        let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                            &model.weights,
+                                            l + 1,
+                                            &model.expert_names[l + 1],
+                                            &self.lookahead_eids,
+                                        );
+                                        let hns = t_hint
+                                            .map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                        la_done = true;
+                                        (res.0, res.1, hns)
+                                    } else {
+                                        let dio_pool = self.expert_cache.direct_pool();
+                                        let t2_pool = &self.pool;
+                                        let res = std::thread::scope(|s| {
+                                            let rpc_handle = s.spawn(|| {
+                                                let tr = prof_on.then(Instant::now);
+                                                let r = Self::invoke_prefill_moe_chunk(
+                                                    model,
+                                                    &hit_desc,
+                                                    &plan.hit_groups[hr.clone()],
+                                                    &[],
+                                                    &[],
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                                let ns = tr
+                                                    .map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                                (r, ns)
+                                            });
+                                            let miss_res = if let Some(pending) = pending_here {
+                                                let dio_handle = s.spawn(|| {
+                                                    run_miss_jobs_opt_in_scope_dio(
+                                                        s,
+                                                        &plan.miss_jobs[first_miss_range.clone()],
+                                                        en,
+                                                        slot_stride,
+                                                        dio_pool,
+                                                    )
+                                                });
+                                                pending.execute_and_finish(t2_pool);
+                                                match dio_handle.join() {
+                                                    Ok(v) => v,
+                                                    Err(_) => Err(
+                                                        "Miss loader thread panicked".to_string(),
+                                                    ),
+                                                }
+                                            } else {
+                                                run_miss_jobs_opt_in_scope_dio(
+                                                    s,
+                                                    &plan.miss_jobs[first_miss_range.clone()],
+                                                    en,
+                                                    slot_stride,
+                                                    dio_pool,
+                                                )
+                                            };
+                                            let (rpc_join, ns) = match rpc_handle.join() {
+                                                Ok(v) => v,
+                                                Err(_) => (
+                                                    Err("Method 16 hit thread panicked".to_string()),
+                                                    0,
+                                                ),
+                                            };
+                                            (rpc_join.and(miss_res), ns)
+                                        });
+                                        (res.0, res.1, 0)
+                                    };
+                                if let Some(t) = t_ov {
+                                    let ov_wall = t.elapsed().as_nanos() as u64;
+                                    let scope_wall = ov_wall.saturating_sub(hint_ns);
+                                    prof.ov_npu_ns += scope_wall.min(rpc_ns);
+                                    prof.ov_load_wait_ns += scope_wall.saturating_sub(rpc_ns);
+                                    prof.predict_ns += hint_ns;
+                                    prof.dsp_calls_wall_ns += rpc_ns;
+                                }
+                                rpc_res?;
+                            } else if !la_done {
+                                let t_ov = prof_on.then(Instant::now);
+                                let la_pool = &self.pool;
+                                let la_router = &self.lookahead_routers[l + 1];
+                                let la_mixed = &self.lookahead_mixed_b[..batch * hs];
+                                let la_eids = &mut self.lookahead_eids;
+                                let la_scratch = &mut self.lookahead_scratch;
+                                let la_last_pred = la_want_last_pred
+                                    .then_some(&mut self.prefill_last_preds[l + 1]);
                                 let (rpc_res, rpc_ns): (Result<(), String>, u64) =
                                     std::thread::scope(|s| {
                                         let rpc_handle = s.spawn(|| {
@@ -1065,23 +1533,94 @@ impl Qwen4MoeHexagonSession {
                                                 None,
                                                 None,
                                             );
-                                            let ns = tr.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                            let ns = tr
+                                                .map_or(0, |x| x.elapsed().as_nanos() as u64);
                                             (r, ns)
                                         });
-                                        let miss_res = run_miss_jobs_opt_in_scope_dio(
-                                            s,
-                                            &plan.miss_jobs[first_miss_range.clone()],
-                                            en,
-                                            slot_stride,
-                                            dio_pool,
+                                        if let Some(pending) = pending_here {
+                                            pending.execute_and_finish(la_pool);
+                                        }
+                                        if let Some(lp) = la_last_pred {
+                                            let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
+                                            predict_batch_lookahead_with_probs(
+                                                last_h,
+                                                1,
+                                                hs,
+                                                la_router,
+                                                cfg.num_experts,
+                                                top_k,
+                                                top_k,
+                                                lp,
+                                                la_scratch,
+                                            );
+                                        }
+                                        predict_batch_lookahead_with_probs_pool(
+                                            la_pool,
+                                            la_mixed,
+                                            batch,
+                                            hs,
+                                            la_router,
+                                            cfg.num_experts,
+                                            top_k,
+                                            la_max_cand,
+                                            la_eids,
+                                            la_scratch,
                                         );
                                         let (rpc_join, ns) = match rpc_handle.join() {
                                             Ok(v) => v,
-                                            Err(_) => {
-                                                (Err("Method 16 hit thread panicked".to_string()), 0)
-                                            }
+                                            Err(_) => (
+                                                Err("Method 16 hit thread panicked".to_string()),
+                                                0,
+                                            ),
                                         };
-                                        (rpc_join.and(miss_res), ns)
+                                        (rpc_join, ns)
+                                    });
+                                let t_hint = prof_on.then(Instant::now);
+                                let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                    &model.weights,
+                                    l + 1,
+                                    &model.expert_names[l + 1],
+                                    &self.lookahead_eids,
+                                );
+                                let hint_ns = t_hint.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                la_done = true;
+                                if let Some(t) = t_ov {
+                                    let ov_wall = t.elapsed().as_nanos() as u64;
+                                    let scope_wall = ov_wall.saturating_sub(hint_ns);
+                                    prof.ov_npu_ns += scope_wall.min(rpc_ns);
+                                    prof.predict_ns += scope_wall.saturating_sub(rpc_ns) + hint_ns;
+                                    prof.dsp_calls_wall_ns += rpc_ns;
+                                }
+                                rpc_res?;
+                            } else if let Some(pending) = pending_here {
+                                let t_ov = prof_on.then(Instant::now);
+                                let t2_pool = &self.pool;
+                                let (rpc_res, rpc_ns): (Result<(), String>, u64) =
+                                    std::thread::scope(|s| {
+                                        let rpc_handle = s.spawn(|| {
+                                            let tr = prof_on.then(Instant::now);
+                                            let r = Self::invoke_prefill_moe_chunk(
+                                                model,
+                                                &hit_desc,
+                                                &plan.hit_groups[hr.clone()],
+                                                &[],
+                                                &[],
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                            let ns = tr
+                                                .map_or(0, |x| x.elapsed().as_nanos() as u64);
+                                            (r, ns)
+                                        });
+                                        pending.execute_and_finish(t2_pool);
+                                        match rpc_handle.join() {
+                                            Ok(v) => v,
+                                            Err(_) => (
+                                                Err("Method 16 hit thread panicked".to_string()),
+                                                0,
+                                            ),
+                                        }
                                     });
                                 if let Some(t) = t_ov {
                                     let ov_wall = t.elapsed().as_nanos() as u64;
@@ -1111,17 +1650,112 @@ impl Qwen4MoeHexagonSession {
                         }
                     } else {
                         let t_ld = prof_on.then(Instant::now);
-                        run_miss_jobs_opt_dio(
-                            &plan.miss_jobs[first_miss_range],
-                            en,
-                            slot_stride,
-                            dio_pool,
-                        )?;
-                        if let Some(t) = t_ld {
-                            prof.load_sync_ns += t.elapsed().as_nanos() as u64;
+                        let pending_here = t2_pending.take();
+                        if !la_done {
+                            let dio_pool = self.expert_cache.direct_pool();
+                            let la_pool = &self.pool;
+                            let la_router = &self.lookahead_routers[l + 1];
+                            let la_mixed = &self.lookahead_mixed_b[..batch * hs];
+                            let la_eids = &mut self.lookahead_eids;
+                            let la_scratch = &mut self.lookahead_scratch;
+                            let la_last_pred = la_want_last_pred
+                                .then_some(&mut self.prefill_last_preds[l + 1]);
+                            let miss_res = std::thread::scope(|s| {
+                                let dio_handle = s.spawn(|| {
+                                    run_miss_jobs_opt_in_scope_dio(
+                                        s,
+                                        &plan.miss_jobs[first_miss_range],
+                                        en,
+                                        slot_stride,
+                                        dio_pool,
+                                    )
+                                });
+                                if let Some(pending) = pending_here {
+                                    pending.execute_and_finish(la_pool);
+                                }
+                                if let Some(lp) = la_last_pred {
+                                    let last_h = &la_mixed[(batch - 1) * hs..batch * hs];
+                                    predict_batch_lookahead_with_probs(
+                                        last_h,
+                                        1,
+                                        hs,
+                                        la_router,
+                                        cfg.num_experts,
+                                        top_k,
+                                        top_k,
+                                        lp,
+                                        la_scratch,
+                                    );
+                                }
+                                predict_batch_lookahead_with_probs_pool(
+                                    la_pool,
+                                    la_mixed,
+                                    batch,
+                                    hs,
+                                    la_router,
+                                    cfg.num_experts,
+                                    top_k,
+                                    la_max_cand,
+                                    la_eids,
+                                    la_scratch,
+                                );
+                                match dio_handle.join() {
+                                    Ok(v) => v,
+                                    Err(_) => Err("Miss loader thread panicked".to_string()),
+                                }
+                            });
+                            let t_hint = prof_on.then(Instant::now);
+                            let _ = self.expert_cache.hint_next_layer_experts_gated(
+                                &model.weights,
+                                l + 1,
+                                &model.expert_names[l + 1],
+                                &self.lookahead_eids,
+                            );
+                            let hint_ns = t_hint.map_or(0, |x| x.elapsed().as_nanos() as u64);
+                            if let Some(t) = t_ld {
+                                let tot = t.elapsed().as_nanos() as u64;
+                                prof.load_sync_ns += tot.saturating_sub(hint_ns);
+                                prof.predict_ns += hint_ns;
+                            }
+                            miss_res?;
+                        } else if let Some(pending) = pending_here {
+                            let dio_pool = self.expert_cache.direct_pool();
+                            let t2_pool = &self.pool;
+                            let miss_res = std::thread::scope(|s| {
+                                let dio_handle = s.spawn(|| {
+                                    run_miss_jobs_opt_in_scope_dio(
+                                        s,
+                                        &plan.miss_jobs[first_miss_range],
+                                        en,
+                                        slot_stride,
+                                        dio_pool,
+                                    )
+                                });
+                                pending.execute_and_finish(t2_pool);
+                                match dio_handle.join() {
+                                    Ok(v) => v,
+                                    Err(_) => Err("Miss loader thread panicked".to_string()),
+                                }
+                            });
+                            if let Some(t) = t_ld {
+                                prof.load_sync_ns += t.elapsed().as_nanos() as u64;
+                            }
+                            miss_res?;
+                        } else {
+                            let dio_pool = self.expert_cache.direct_pool();
+                            run_miss_jobs_opt_dio(
+                                &plan.miss_jobs[first_miss_range],
+                                en,
+                                slot_stride,
+                                dio_pool,
+                            )?;
+                            if let Some(t) = t_ld {
+                                prof.load_sync_ns += t.elapsed().as_nanos() as u64;
+                            }
                         }
                     }
 
+                    let dio_pool = self.expert_cache.direct_pool();
                     for ci in 0..miss_ranges.len() {
                         let r_cur = miss_ranges[ci].clone();
                         let is_last_miss = ci + 1 == miss_ranges.len();
@@ -1136,6 +1770,8 @@ impl Qwen4MoeHexagonSession {
                         did_prequant = true;
                         let cur_groups = gather_miss_groups(&r_cur);
                         let desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
+                        let rpc_ptrs = &plan.miss_ptrs[r_cur.clone()];
+                        let rpc_lens = &plan.miss_sync_lens[r_cur.clone()];
 
                         if !is_last_miss {
                             let r_next = miss_ranges[ci + 1].clone();
@@ -1148,8 +1784,8 @@ impl Qwen4MoeHexagonSession {
                                             model,
                                             &desc,
                                             &cur_groups,
-                                            &plan.miss_ptrs[r_cur.clone()],
-                                            &plan.miss_sync_lens[r_cur.clone()],
+                                            rpc_ptrs,
+                                            rpc_lens,
                                             None,
                                             None,
                                             None,
@@ -1200,8 +1836,8 @@ impl Qwen4MoeHexagonSession {
                                 model,
                                 &desc,
                                 &cur_groups,
-                                &plan.miss_ptrs[r_cur.clone()],
-                                &plan.miss_sync_lens[r_cur],
+                                rpc_ptrs,
+                                rpc_lens,
                                 h_out_opt,
                                 next_ro_opt,
                                 next_la_opt,
@@ -1267,9 +1903,18 @@ impl Qwen4MoeHexagonSession {
                     } else {
                         0u32
                     };
+                    let trunk_step_b = if en_cur.is_fitq {
+                        if batch > Q4P_TRUNK_MAX_SUB_B {
+                            batch
+                        } else {
+                            Q4P_TRUNK_MAX_SUB_B
+                        }
+                    } else {
+                        Q4_PREFILL_MAX_B
+                    };
                     let mut sub_off = 0usize;
                     while sub_off < batch {
-                        let sub_b = (batch - sub_off).min(Q4_PREFILL_MAX_B);
+                        let sub_b = (batch - sub_off).min(trunk_step_b);
                         let mut w_ldesc = model.layer_descs[l];
                         w_ldesc.pos = (pos0 + sub_off) as u32;
                         w_ldesc.state_dsp_va = self.state_dsp_va as u32;
@@ -1438,7 +2083,7 @@ impl Qwen4MoeHexagonSession {
                 have_la_mixed = false;
             }
         }
-        Ok(pass_stats)
+        Ok((pass_stats, next_ple_ahead))
     }
 
     fn emit_aux_sink_rows(
@@ -1491,6 +2136,7 @@ impl Qwen4MoeHexagonSession {
             return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
         }
         self.wait_prewarm_if_pending();
+        let _fast_guard = aegon_cpu::pool::FastCoreGuard::new();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         self.recheck_turn_headroom();
         self.ensure_aux_tap_active()?;
@@ -1503,6 +2149,20 @@ impl Qwen4MoeHexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
+
+        let total_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let t1_resident = self
+            .expert_cache
+            .slot_count()
+            .saturating_sub(self.expert_cache.engine.cache.empty_slots().len());
+        let t2_resident = self
+            .expert_cache
+            .ram_tier_stats()
+            .map_or(0usize, |s| s.slots_occupied as usize);
+        let prefill_la = self.lookahead_enabled
+            && total_experts > 0
+            && t1_resident.saturating_add(t2_resident).saturating_mul(20)
+                < total_experts.saturating_mul(19);
 
         for v in &mut self.prefill_last_preds {
             v.clear();
@@ -1578,6 +2238,7 @@ impl Qwen4MoeHexagonSession {
         };
 
         let mut offset = 0usize;
+        let mut ple_ahead = NgramAhead(None);
         while offset < tokens.len() {
             let rem = tokens.len() - offset;
             if rem < 4 {
@@ -1616,11 +2277,18 @@ impl Qwen4MoeHexagonSession {
 
             let batch = rem.min(prefill_b);
             let chunk_toks = &tokens[offset..offset + batch];
+            let next_off = offset + batch;
+            let next_rem = tokens.len() - next_off;
+            let next_chunk_toks = if next_rem >= 4 {
+                Some(&tokens[next_off..next_off + next_rem.min(prefill_b)])
+            } else {
+                None
+            };
             let is_last_chunk = offset + batch == tokens.len();
             let pos0 = self.pos;
             let need_h = is_last_chunk || self.aux_final_slot.is_some();
 
-            if let Err(e) = self.run_method16_chunk_prof(
+            match self.run_method16_chunk_prof(
                 &model,
                 chunk_toks,
                 pos0,
@@ -1630,16 +2298,24 @@ impl Qwen4MoeHexagonSession {
                 &mut aux_batch,
                 &mut routes,
                 None,
+                ple_ahead,
+                next_chunk_toks,
+                prefill_la,
                 &mut prof,
                 &mut warm,
             ) {
-                if dsp_prof_on {
-                    let _ = Self::prefill_prof_read_clear(&model, true);
+                Ok((_, next_ple)) => {
+                    ple_ahead = next_ple;
                 }
-                if let Some(sink) = aux_sink.as_deref_mut() {
-                    sink.rollback(initial_pos);
+                Err(e) => {
+                    if dsp_prof_on {
+                        let _ = Self::prefill_prof_read_clear(&model, true);
+                    }
+                    if let Some(sink) = aux_sink.as_deref_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
             prof.tokens_batched += batch as u64;
 

@@ -10,6 +10,7 @@ struct Job {
 
 struct Shared {
     n_threads: usize,
+    dispatch_lock: Mutex<()>,
     job: Mutex<Job>,
     cv: Condvar,
     done: AtomicUsize,
@@ -27,8 +28,14 @@ pub struct CpuPool {
 impl CpuPool {
     pub fn new(num_threads: usize) -> Self {
         let n = num_threads.max(1);
+        let fast_mask = if cfg!(target_os = "android") {
+            cached_fast_core_mask()
+        } else {
+            0
+        };
         let shared = Arc::new(Shared {
             n_threads: n,
+            dispatch_lock: Mutex::new(()),
             job: Mutex::new(Job {
                 func: noop_job,
                 ctx_ptr: 0,
@@ -43,6 +50,13 @@ impl CpuPool {
         for tid in 1..n {
             let sh = Arc::clone(&shared);
             workers.push(std::thread::spawn(move || {
+                if fast_mask != 0
+                    && let Some(cur) = affinity::get()
+                    && cur & fast_mask != 0
+                    && cur & fast_mask != cur
+                {
+                    let _ = affinity::set(cur & fast_mask);
+                }
                 let mut last_epoch = 0usize;
                 loop {
                     for _ in 0..SPIN_BEFORE_SLEEP {
@@ -81,6 +95,7 @@ impl CpuPool {
             func(0, 1, ptr);
             return;
         }
+        let _dispatch_guard = self.shared.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.done.store(0, Ordering::Release);
         {
             let mut g = self.shared.job.lock().unwrap();
@@ -117,10 +132,14 @@ pub struct FastCoreGuard {
     saved: Option<u64>,
 }
 
+fn cached_fast_core_mask() -> u64 {
+    static FAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FAST.get_or_init(fast_core_mask)
+}
+
 impl FastCoreGuard {
     pub fn new() -> Self {
-        static FAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let fast = *FAST.get_or_init(fast_core_mask);
+        let fast = cached_fast_core_mask();
         let saved = if fast == 0 { None } else { affinity::get() };
         match saved {
             Some(cur) if cur & fast != 0 && cur & fast != cur && affinity::set(cur & fast) => {
@@ -207,6 +226,35 @@ mod tests {
             pool.dispatch(&(), job);
         }
         assert_eq!(HITS.load(Ordering::Relaxed), 2000 | 2000 << 16 | 2000 << 32);
+    }
+
+    #[test]
+    fn pool_serializes_concurrent_dispatch_callers() {
+        struct Ctx {
+            tag: usize,
+            sum: AtomicUsize,
+        }
+        fn job(tid: usize, _n: usize, ctx_ptr: usize) {
+            // SAFETY: `ctx_ptr` points to a live `Ctx` on the dispatching thread's stack.
+            let ctx = unsafe { &*(ctx_ptr as *const Ctx) };
+            ctx.sum.fetch_add(ctx.tag + tid, Ordering::Relaxed);
+        }
+        let pool = Arc::new(CpuPool::new(4));
+        let mut handles = Vec::new();
+        for c in 0..4usize {
+            let p = Arc::clone(&pool);
+            handles.push(std::thread::spawn(move || {
+                let tag = (c + 1) * 100;
+                for _ in 0..500 {
+                    let ctx = Ctx { tag, sum: AtomicUsize::new(0) };
+                    p.dispatch(&ctx, job);
+                    assert_eq!(ctx.sum.load(Ordering::Relaxed), 4 * tag + 6);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     #[test]

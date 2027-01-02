@@ -66,7 +66,7 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
 
 pub(super) const Q4P_Q2G_TOK_STRIDE: usize = 2432;
 pub(super) const Q4P_Q3G_TOK_STRIDE: usize = 2688;
-pub(super) const Q4P_TOTAL_L2_BYTES: usize = 13824 * 1024;
+pub(super) const Q4P_TOTAL_L2_BYTES: usize = 34816 * 1024;
 
 pub(super) fn supports_big_prefill_batch(cfg: &Qwen4MoeConfig) -> bool {
     cfg.hc_count > 1
@@ -106,7 +106,11 @@ pub(super) fn q4p_big_batch_fits_l2_ex(
     let inner = cfg.ssm_inner_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-    let sub_b = batch.min(Q4_PREFILL_MAX_B);
+    let sub_b = if is_fitq {
+        batch.min(Q4P_TRUNK_MAX_SUB_B)
+    } else {
+        batch.min(Q4_PREFILL_MAX_B)
+    };
 
     let persist_base = q4p_align128(batch * hc_hs * 4)
         + q4p_align128(batch * hs * 4)
@@ -114,7 +118,12 @@ pub(super) fn q4p_big_batch_fits_l2_ex(
     let (persist_end, sub_scratch) = if is_fitq {
         let mixed_bytes = q4p_align128(batch * hs * 4);
         let moe_persist = if fitq_shared_gu {
-            persist_base + q4p_align128(batch * fitq_a8_tok_stride(hs))
+            let a8_bytes = q4p_align128(batch * fitq_a8_tok_stride(hs));
+            let tmp_end = persist_base + mixed_bytes.max(a8_bytes) + a8_bytes;
+            if tmp_end > Q4P_TOTAL_L2_BYTES {
+                return false;
+            }
+            persist_base + a8_bytes
         } else {
             persist_base + mixed_bytes
         };
@@ -172,6 +181,9 @@ pub(super) fn q4p_big_batch_fits_l2_ex(
     if r_end > Q4P_TOTAL_L2_BYTES {
         return false;
     }
+    if is_fitq && batch > Q4P_TRUNK_MAX_SUB_B {
+        return persist_end <= Q4P_TOTAL_L2_BYTES;
+    }
     let exp_out_end = persist_end + q4p_align128(batch * cfg.num_experts_per_tok * hs * 4);
     exp_out_end <= Q4P_TOTAL_L2_BYTES
 }
@@ -215,7 +227,11 @@ pub(super) fn choose_prefill_batch_multi(
         .all(|e| is_big_batch_expert_fmt(e.stripe_spec()));
     let allow_big = supports_big_prefill_batch(cfg) && !has_aux_hidden_layers && all_big_fmt;
     let max_req = if allow_big {
-        Q4P_BIG_MAX_B
+        if any_fitq {
+            Q4P_BIG_MAX_B
+        } else {
+            Q4P_TRUNK_MAX_SUB_B
+        }
     } else {
         Q4_PREFILL_MAX_B
     };
@@ -532,6 +548,55 @@ impl LayerExpertPlan<'_> {
     }
 }
 
+pub(crate) struct T2PendingBatch {
+    tier: Arc<MoeRamTier>,
+    pending: Option<Box<dyn std::any::Any + Send>>,
+    clean_dcache: bool,
+}
+
+impl T2PendingBatch {
+    pub(crate) fn new(
+        tier: Arc<MoeRamTier>,
+        pending: Box<dyn std::any::Any + Send>,
+        clean_dcache: bool,
+    ) -> Self {
+        Self {
+            tier,
+            pending: Some(pending),
+            clean_dcache,
+        }
+    }
+
+    pub(crate) fn execute_and_finish(mut self, pool: &CpuPool) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        let clean_dcache = self.clean_dcache;
+        let on_hit = move |t1_ptr: *mut u8, new_len: usize, slot_stride: usize| {
+            let tail_end = (new_len + 128).min(slot_stride);
+            if new_len < tail_end {
+                // SAFETY: `t1_ptr` is exclusively owned for this slot and `tail_end <= slot_stride`.
+                unsafe {
+                    std::ptr::write_bytes(t1_ptr.add(new_len), 0, tail_end - new_len);
+                }
+            }
+            if clean_dcache {
+                cache_write_back(t1_ptr, tail_end);
+            }
+        };
+        let runner = |n: usize, f: &(dyn Fn(usize, usize) + Sync)| {
+            pool_parallel_for(pool, n, f);
+        };
+        let prof = moe_prof::on().then(std::time::Instant::now);
+        self.tier
+            .execute_planned_batch(&mut *pending, &on_hit, Some(&runner));
+        self.tier.finish_planned_batch(pending);
+        if let Some(t) = prof {
+            moe_prof::DEMAND_RAM.add(t);
+        }
+    }
+}
+
 pub(crate) struct PrefillExpertPlan<'a> {
     pub(crate) unique_experts: u64,
     pub(crate) hit_groups: Vec<Qwen4ExpGroup>,
@@ -540,6 +605,7 @@ pub(crate) struct PrefillExpertPlan<'a> {
     pub(crate) miss_ptrs: Vec<usize>,
     pub(crate) miss_sync_lens: Vec<usize>,
     pub(crate) miss_jobs: Vec<Option<MissJob<'a>>>,
+    pub(crate) t2_pending: Option<T2PendingBatch>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -626,22 +692,23 @@ pub(super) fn predict_batch_lookahead_with_probs(
     top_k: usize,
     max_candidates: usize,
     out_candidates: &mut Vec<(u32, f32)>,
-    scratch: &mut Vec<i16>,
+    _scratch: &mut Vec<i16>,
 ) {
     out_candidates.clear();
     if batch == 0 || hs == 0 || num_experts == 0 || top_k == 0 || max_candidates == 0 {
         return;
     }
     let k = top_k.min(16).min(num_experts);
-    let mut tok_top = [0u32; 16];
-    let mut tok_probs = [0.0f32; 16];
 
     if batch == 1 {
-        let n = router.predict_with_probs(
+        let mut tok_top = [0u32; 16];
+        let mut tok_probs = [0.0f32; 16];
+        let n = router.predict_batch_with_probs(
             &mixed_in_b[..hs],
+            1,
+            k,
             &mut tok_top[..k],
             &mut tok_probs[..k],
-            scratch,
         );
         let take = n.min(max_candidates);
         for i in 0..take {
@@ -650,18 +717,22 @@ pub(super) fn predict_batch_lookahead_with_probs(
         return;
     }
 
+    let mut all_top = vec![0u32; batch * k];
+    let mut all_probs = vec![0.0f32; batch * k];
+    let eff_k = router.predict_batch_with_probs(
+        &mixed_in_b[..batch * hs],
+        batch,
+        k,
+        &mut all_top,
+        &mut all_probs,
+    );
     let mut votes: Vec<(u32, f32)> = vec![(0u32, 0.0f32); num_experts];
-    let mut seen: Vec<u32> = Vec::with_capacity(batch * k);
+    let mut seen: Vec<u32> = Vec::with_capacity((batch * eff_k).min(num_experts));
     for t in 0..batch {
-        let n = router.predict_with_probs(
-            &mixed_in_b[t * hs..(t + 1) * hs],
-            &mut tok_top[..k],
-            &mut tok_probs[..k],
-            scratch,
-        );
-        for i in 0..n {
-            let eid = tok_top[i];
-            let p = tok_probs[i];
+        let base = t * k;
+        for i in 0..eff_k {
+            let eid = all_top[base + i];
+            let p = all_probs[base + i];
             let entry = &mut votes[eid as usize];
             if entry.0 == 0 {
                 seen.push(eid);
@@ -682,5 +753,203 @@ pub(super) fn predict_batch_lookahead_with_probs(
     let take = seen.len().min(max_candidates);
     for &eid in &seen[..take] {
         out_candidates.push((eid, votes[eid as usize].1));
+    }
+}
+
+pub(super) fn predict_batch_lookahead_with_probs_pool(
+    pool: &CpuPool,
+    mixed_in_b: &[f32],
+    batch: usize,
+    hs: usize,
+    router: &RouterI8,
+    num_experts: usize,
+    top_k: usize,
+    max_candidates: usize,
+    out_candidates: &mut Vec<(u32, f32)>,
+    scratch: &mut Vec<i16>,
+) {
+    if batch < 8 || pool.num_threads() <= 1 || hs == 0 || num_experts == 0 || top_k == 0 || max_candidates == 0 {
+        predict_batch_lookahead_with_probs(
+            mixed_in_b,
+            batch,
+            hs,
+            router,
+            num_experts,
+            top_k,
+            max_candidates,
+            out_candidates,
+            scratch,
+        );
+        return;
+    }
+
+    out_candidates.clear();
+    let k = top_k.min(16).min(num_experts);
+    let n_thr = pool.num_threads();
+    let mut per_thread_votes: Vec<Vec<(u32, f32)>> =
+        (0..n_thr).map(|_| vec![(0u32, 0.0f32); num_experts]).collect();
+    let votes_ptrs: Vec<*mut (u32, f32)> =
+        per_thread_votes.iter_mut().map(|v| v.as_mut_ptr()).collect();
+
+    struct LookaheadCtx<'a> {
+        mixed_in_b: &'a [f32],
+        batch: usize,
+        hs: usize,
+        router: &'a RouterI8,
+        num_experts: usize,
+        k: usize,
+        votes_ptrs: &'a [*mut (u32, f32)],
+    }
+
+    fn worker(tid: usize, nt: usize, ctx_ptr: usize) {
+        // SAFETY: `ctx_ptr` points to `LookaheadCtx` on the caller stack for `dispatch`.
+        let ctx = unsafe { &*(ctx_ptr as *const LookaheadCtx<'_>) };
+        let chunk = ctx.batch.div_ceil(nt);
+        let t0 = tid * chunk;
+        let t1 = (t0 + chunk).min(ctx.batch);
+        if t0 >= t1 {
+            return;
+        }
+        // SAFETY: each `tid` exclusively owns `votes_ptrs[tid]` of length `ctx.num_experts`.
+        let votes = unsafe { std::slice::from_raw_parts_mut(ctx.votes_ptrs[tid], ctx.num_experts) };
+        let n_tok = t1 - t0;
+        let mut local_eids = vec![0u32; n_tok * ctx.k];
+        let mut local_probs = vec![0.0f32; n_tok * ctx.k];
+        let eff_k = ctx.router.predict_batch_with_probs(
+            &ctx.mixed_in_b[t0 * ctx.hs..t1 * ctx.hs],
+            n_tok,
+            ctx.k,
+            &mut local_eids,
+            &mut local_probs,
+        );
+        for t in 0..n_tok {
+            let base = t * ctx.k;
+            for i in 0..eff_k {
+                let entry = &mut votes[local_eids[base + i] as usize];
+                entry.0 += 1;
+                if local_probs[base + i] > entry.1 {
+                    entry.1 = local_probs[base + i];
+                }
+            }
+        }
+    }
+
+    let ctx = LookaheadCtx {
+        mixed_in_b,
+        batch,
+        hs,
+        router,
+        num_experts,
+        k,
+        votes_ptrs: &votes_ptrs,
+    };
+    pool.dispatch(&ctx, worker);
+
+    let (first, rest) = per_thread_votes.split_at_mut(1);
+    let merged = &mut first[0];
+    for other in rest {
+        for (dst, src) in merged.iter_mut().zip(other.iter()) {
+            if src.0 > 0 {
+                dst.0 += src.0;
+                if src.1 > dst.1 {
+                    dst.1 = src.1;
+                }
+            }
+        }
+    }
+
+    let mut seen: Vec<u32> = Vec::with_capacity((batch * k).min(num_experts));
+    for (eid, &(cnt, _)) in merged.iter().enumerate() {
+        if cnt > 0 {
+            seen.push(eid as u32);
+        }
+    }
+    seen.sort_unstable_by(|&a, &b| {
+        let va = merged[a as usize];
+        let vb = merged[b as usize];
+        vb.0.cmp(&va.0)
+            .then_with(|| vb.1.total_cmp(&va.1))
+            .then_with(|| a.cmp(&b))
+    });
+    let take = seen.len().min(max_candidates);
+    for &eid in &seen[..take] {
+        out_candidates.push((eid, merged[eid as usize].1));
+    }
+}
+
+#[cfg(test)]
+mod lookahead_pool_tests {
+    use super::*;
+
+    fn make_router(num_experts: usize, hs: usize, seed: u64) -> RouterI8 {
+        let mut w = vec![0.0f32; num_experts * hs];
+        let mut x = seed;
+        for v in &mut w {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *v = ((x % 2001) as f32 - 1000.0) * 0.001;
+        }
+        RouterI8::new(&w, num_experts)
+    }
+
+    fn make_mixed(batch: usize, hs: usize, seed: u64) -> Vec<f32> {
+        let mut v = vec![0.0f32; batch * hs];
+        let mut x = seed;
+        for val in &mut v {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *val = ((x % 4001) as f32 - 2000.0) * 0.001;
+        }
+        v
+    }
+
+    #[test]
+    fn predict_batch_lookahead_pool_matches_serial_exact() {
+        let pool = CpuPool::new(4);
+        let num_experts = 64usize;
+        let hs = 128usize;
+        let top_k = 8usize;
+        let router = make_router(num_experts, hs, 0x9e37_79b9_7f4a_7c15);
+
+        for &batch in &[1usize, 7, 32, 128] {
+            let mixed = make_mixed(batch, hs, 0xbf58_476d_1ce4_e5b9 ^ batch as u64);
+            let max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
+            let mut out_serial = Vec::new();
+            let mut out_pool = Vec::new();
+            let mut scratch_s = Vec::new();
+            let mut scratch_p = Vec::new();
+
+            predict_batch_lookahead_with_probs(
+                &mixed,
+                batch,
+                hs,
+                &router,
+                num_experts,
+                top_k,
+                max_cand,
+                &mut out_serial,
+                &mut scratch_s,
+            );
+            predict_batch_lookahead_with_probs_pool(
+                &pool,
+                &mixed,
+                batch,
+                hs,
+                &router,
+                num_experts,
+                top_k,
+                max_cand,
+                &mut out_pool,
+                &mut scratch_p,
+            );
+
+            assert_eq!(out_pool.len(), out_serial.len(), "batch={batch}");
+            for (i, (&(ep, pp), &(es, ps))) in out_pool.iter().zip(out_serial.iter()).enumerate() {
+                assert_eq!(ep, es, "batch={batch} idx={i} eid mismatch");
+                assert_eq!(pp.to_bits(), ps.to_bits(), "batch={batch} idx={i} prob mismatch");
+            }
+        }
     }
 }
