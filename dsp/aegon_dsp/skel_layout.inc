@@ -193,10 +193,8 @@ _Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                   
 #define JOB_KIND_HMX_FITQ_MOE_PACK       137u
 #define JOB_KIND_HMX_FITQ_MOE_EXPAND     138u
 #define JOB_KIND_HMX_FITQ_MOE_UNPACK     139u
-#define JOB_KIND_Q4P_SYNC_GROUPS         140u
 
 #define Q4P_FLAG_DIRECT_ACCUM            (1u << 15)
-#define Q4P_FLAG_DSP_SYNC_GROUPS         (1u << 16)
 
 #define Q4P_ELEM_HC_ACT_DOWN             0u
 #define Q4P_ELEM_INJECT                  1u

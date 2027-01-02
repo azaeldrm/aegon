@@ -140,7 +140,6 @@ pub(crate) const Q4P_FLAG_TRUNK_HMX: u32 = 1 << 12;
 pub(crate) const Q4P_FLAG_FITQ: u32 = 1 << 13;
 pub(crate) const Q4P_FLAG_FITQ_SHARED_GU: u32 = 1 << 14;
 pub(crate) const Q4P_FLAG_DIRECT_ACCUM: u32 = 1 << 15;
-pub(crate) const Q4P_FLAG_DSP_SYNC_GROUPS: u32 = 1 << 16;
 
 pub(crate) fn qwen4_trunk_hmx_enabled() -> bool {
     let global_on = std::env::var("AEGON_HEXAGON_HMX")
@@ -187,7 +186,6 @@ const _: () = {
         Q4P_FLAG_FITQ,
         Q4P_FLAG_FITQ_SHARED_GU,
         Q4P_FLAG_DIRECT_ACCUM,
-        Q4P_FLAG_DSP_SYNC_GROUPS,
     ];
     let mut prefill_mask = 0u32;
     let mut j = 0;

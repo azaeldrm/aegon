@@ -381,11 +381,6 @@ typedef struct {
     q2g_experts_batch_job_t q2g_batch_job;
     q2g_moe_rows_batch_job_t q2g_rows_b_job;
     q4_moe_reduce_batch_job_t q4_red_b_job;
-    struct {
-        const qwen4_exp_group_t *groups;
-        uint32_t n_groups;
-        uint32_t sync_bytes;
-    } q4p_sync_job;
     const void *step_link_mem;
     hc_norm_quant_job_t hc_nq_job;
     hc_up_mix_quant_job_t hc_umq_job;

@@ -987,34 +987,13 @@ impl Qwen4MoeHexagonSession {
                     hs_off = he;
                 }
 
-                let use_dsp_sync = is_big
-                    && en.is_fitq
-                    && self.expert_cache.engine.prefetch_pool.clean_dcache();
                 let n_miss_uniq = plan.miss_ptrs.len();
                 let mut miss_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-                if use_dsp_sync {
-                    let mut ms = 0usize;
-                    while ms < n_miss_uniq {
-                        let mut me = ms;
-                        let mut grp_cnt = 0usize;
-                        while me < n_miss_uniq {
-                            let gc = plan.miss_group_ranges[me].len();
-                            if me > ms && grp_cnt + gc > Q4_PREFILL_MAX_UNIQ {
-                                break;
-                            }
-                            grp_cnt += gc;
-                            me += 1;
-                        }
-                        miss_ranges.push(ms..me);
-                        ms = me;
-                    }
-                } else {
-                    let mut ms = 0usize;
-                    while ms < n_miss_uniq {
-                        let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
-                        miss_ranges.push(ms..me);
-                        ms = me;
-                    }
+                let mut ms = 0usize;
+                while ms < n_miss_uniq {
+                    let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
+                    miss_ranges.push(ms..me);
+                    ms = me;
                 }
                 let gather_miss_groups = |r: &std::ops::Range<usize>| -> Vec<Qwen4ExpGroup> {
                     let mut out = Vec::with_capacity(r.len());
@@ -1790,29 +1769,9 @@ impl Qwen4MoeHexagonSession {
                             };
                         did_prequant = true;
                         let cur_groups = gather_miss_groups(&r_cur);
-                        let mut desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
-                        if use_dsp_sync {
-                            let max_sync_len = plan.miss_sync_lens[r_cur.clone()]
-                                .iter()
-                                .copied()
-                                .max()
-                                .unwrap_or(0)
-                                .div_ceil(128)
-                                .saturating_mul(128)
-                                .min(slot_stride);
-                            desc.flags |= Q4P_FLAG_DSP_SYNC_GROUPS;
-                            desc.up_bytes = max_sync_len as u32;
-                        }
-                        let empty_ptrs: &[usize] = &[];
-                        let empty_lens: &[usize] = &[];
-                        let (rpc_ptrs, rpc_lens) = if use_dsp_sync {
-                            (empty_ptrs, empty_lens)
-                        } else {
-                            (
-                                &plan.miss_ptrs[r_cur.clone()],
-                                &plan.miss_sync_lens[r_cur.clone()],
-                            )
-                        };
+                        let desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
+                        let rpc_ptrs = &plan.miss_ptrs[r_cur.clone()];
+                        let rpc_lens = &plan.miss_sync_lens[r_cur.clone()];
 
                         if !is_last_miss {
                             let r_next = miss_ranges[ci + 1].clone();

@@ -22,7 +22,6 @@ const Q4_PREFILL_MAX_B: usize = 32;
 const Q4P_FLAG_FITQ: u32 = 1 << 13;
 const Q4P_FLAG_FITQ_SHARED_GU: u32 = 1 << 14;
 const Q4P_FLAG_DIRECT_ACCUM: u32 = 1 << 15;
-const Q4P_FLAG_DSP_SYNC_GROUPS: u32 = 1 << 16;
 const HMX_TILE_BYTES: usize = 2048;
 
 unsafe extern "C" {
@@ -898,7 +897,7 @@ fn fitq_hmx_routed_experts_match_hvx_and_cpu() {
 }
 
 #[test]
-fn fitq_direct_accum_and_dsp_sync_b256_b512_match_b1() {
+fn fitq_direct_accum_b256_b512_match_b1() {
     let sim = host_sim();
     let _guard = sim.lock.lock().unwrap();
     let hs = 256usize;
@@ -954,24 +953,14 @@ fn fitq_direct_accum_and_dsp_sync_b256_b512_match_b1() {
             }
         }
 
-        let mut max_rec_len = 0usize;
-        for r in &recs {
-            max_rec_len = max_rec_len.max(r.len());
-        }
-        let sync_bytes = (max_rec_len + 127) & !127;
-
         let mut got_hvx = shexp_init.clone();
         let desc_hvx = Cq4PrefillDesc {
             op_code: 4,
             batch: batch as u32,
-            flags: Q4P_FLAG_FITQ
-                | Q4P_FLAG_FITQ_SHARED_GU
-                | Q4P_FLAG_DIRECT_ACCUM
-                | Q4P_FLAG_DSP_SYNC_GROUPS,
+            flags: Q4P_FLAG_FITQ | Q4P_FLAG_FITQ_SHARED_GU | Q4P_FLAG_DIRECT_ACCUM,
             hs: hs as u32,
             hc: 4,
             inter: inter as u32,
-            up_bytes: sync_bytes as u32,
             n_groups: groups.len() as u32,
             exps_had_log2: 255,
             top_k: top_k as u32,
