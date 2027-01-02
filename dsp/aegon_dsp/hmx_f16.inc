@@ -5046,7 +5046,7 @@ static __attribute__((noinline)) void hmx_pack_fitq_a8_pair(
     uint32_t a8_stride,
     uint32_t q_b,
     uint32_t k_len,
-    const uint8_t * __restrict tok_idx,
+    const uint16_t * __restrict tok_idx,
     uint32_t mc,
     uint32_t p,
     float * __restrict tok_scales
@@ -5168,6 +5168,7 @@ typedef struct {
     int16_t  centre_x2;
     uint16_t half_ws;
     uint32_t is_dn;
+    uint32_t direct_accum;
     const uint8_t  *a8_table;
     const float    *mixed_in_b;
     const uint32_t *gu_in_signs;
@@ -5177,8 +5178,10 @@ typedef struct {
     const uint32_t *streams;
     const float    *s_row;
     float          *exp_out_b;
-    uint8_t         tok_idx[HMX_FITQ_MOE_MAX_M];
+    float          *shexp_out_b;
+    uint16_t        tok_idx[HMX_FITQ_MOE_MAX_M];
     uint8_t         tok_k[HMX_FITQ_MOE_MAX_M];
+    float           tok_w[HMX_FITQ_MOE_MAX_M];
     float           tok_scales[HMX_FITQ_MOE_MAX_M];
     uint8_t        *vtcm_base;
 } hmx_fitq_moe_job_t;
@@ -5426,20 +5429,36 @@ static __attribute__((noinline)) void run_hmx_fitq_moe_unpack_slice(uint32_t tid
             HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(qf));
             HVX_Vector y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, hvx_splat_f32(j->tok_scales[j0])));
             y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(y0, v_sr));
-            float *d0 = is_dn
-                ? (j->exp_out_b + ((size_t)j->tok_idx[j0] * top_k + j->tok_k[j0]) * hs + r0)
-                : (gu_out_vtcm + (size_t)j0 * gu_n + r0);
-            if ((((uintptr_t)d0) & 127u) == 0u) *(HVX_Vector *)d0 = y0;
-            else hvx_store_unaligned(d0, y0);
+            if (is_dn && j->direct_accum) {
+                float *d0 = j->shexp_out_b + (size_t)j->tok_idx[j0] * hs + r0;
+                HVX_Vector dv0 = ((((uintptr_t)d0) & 127u) == 0u) ? *(const HVX_Vector *)d0 : hvx_load_unaligned(d0);
+                dv0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y0, hvx_splat_f32(j->tok_w[j0])), dv0));
+                if ((((uintptr_t)d0) & 127u) == 0u) *(HVX_Vector *)d0 = dv0;
+                else hvx_store_unaligned(d0, dv0);
+            } else {
+                float *d0 = is_dn
+                    ? (j->exp_out_b + ((size_t)j->tok_idx[j0] * top_k + j->tok_k[j0]) * hs + r0)
+                    : (gu_out_vtcm + (size_t)j0 * gu_n + r0);
+                if ((((uintptr_t)d0) & 127u) == 0u) *(HVX_Vector *)d0 = y0;
+                else hvx_store_unaligned(d0, y0);
+            }
             if (j1 < mc) {
                 HVX_Vector s1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(qf));
                 HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, hvx_splat_f32(j->tok_scales[j1])));
                 y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(y1, v_sr));
-                float *d1 = is_dn
-                    ? (j->exp_out_b + ((size_t)j->tok_idx[j1] * top_k + j->tok_k[j1]) * hs + r0)
-                    : (gu_out_vtcm + (size_t)j1 * gu_n + r0);
-                if ((((uintptr_t)d1) & 127u) == 0u) *(HVX_Vector *)d1 = y1;
-                else hvx_store_unaligned(d1, y1);
+                if (is_dn && j->direct_accum) {
+                    float *d1 = j->shexp_out_b + (size_t)j->tok_idx[j1] * hs + r0;
+                    HVX_Vector dv1 = ((((uintptr_t)d1) & 127u) == 0u) ? *(const HVX_Vector *)d1 : hvx_load_unaligned(d1);
+                    dv1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y1, hvx_splat_f32(j->tok_w[j1])), dv1));
+                    if ((((uintptr_t)d1) & 127u) == 0u) *(HVX_Vector *)d1 = dv1;
+                    else hvx_store_unaligned(d1, dv1);
+                } else {
+                    float *d1 = is_dn
+                        ? (j->exp_out_b + ((size_t)j->tok_idx[j1] * top_k + j->tok_k[j1]) * hs + r0)
+                        : (gu_out_vtcm + (size_t)j1 * gu_n + r0);
+                    if ((((uintptr_t)d1) & 127u) == 0u) *(HVX_Vector *)d1 = y1;
+                    else hvx_store_unaligned(d1, y1);
+                }
             }
         }
     }
@@ -5535,15 +5554,17 @@ static inline int hmx_fitq_moe_eligible(
 static __attribute__((noinline)) void fitq_run_expert_blob_hmx(
     const uint8_t *rec,
     uint32_t valid,
-    const uint8_t *tok_idx_all,
+    const uint16_t *tok_idx_all,
     const uint8_t *tok_k_all,
+    const float *tok_w_all,
     uint32_t top_k,
     uint32_t hs,
     uint32_t inter,
     uint32_t shared_gu,
     const uint8_t *a8_table,
     const float *mixed_in_b,
-    float *exp_out_b
+    float *exp_out_b,
+    float *shexp_out_b
 ) {
     const fitq_expert_hdr_t *hdr = (const fitq_expert_hdr_t *)rec;
     const uint32_t *words = (const uint32_t *)rec;
@@ -5560,6 +5581,7 @@ static __attribute__((noinline)) void fitq_run_expert_blob_hmx(
     j->gu_rot_out = hdr->gu_rot_out;
     j->dn_rot_in = hdr->dn_rot_in;
     j->dn_rot_out = hdr->dn_rot_out;
+    j->direct_accum = (exp_out_b == NULL) ? 1u : 0u;
     j->a8_table = a8_table;
     j->mixed_in_b = mixed_in_b;
     j->gu_in_signs = (hdr->gu_rot_in > 1u) ? (words + hdr->gu_in_signs_off_w) : NULL;
@@ -5567,6 +5589,7 @@ static __attribute__((noinline)) void fitq_run_expert_blob_hmx(
     j->dn_in_signs = (hdr->dn_rot_in > 1u) ? (words + hdr->dn_in_signs_off_w) : NULL;
     j->dn_out_signs = (hdr->dn_rot_out > 1u) ? (words + hdr->dn_out_signs_off_w) : NULL;
     j->exp_out_b = exp_out_b;
+    j->shexp_out_b = shexp_out_b;
     j->vtcm_base = (uint8_t *)g_hmx.vtcm_base;
 
     const uint32_t *gu_st = words + hdr->gu_streams_off_w;
@@ -5581,6 +5604,7 @@ static __attribute__((noinline)) void fitq_run_expert_blob_hmx(
         for (uint32_t k = 0u; k < mc; k++) {
             j->tok_idx[k] = tok_idx_all[j0 + k];
             j->tok_k[k] = tok_k_all[j0 + k];
+            j->tok_w[k] = tok_w_all ? tok_w_all[j0 + k] : 0.0f;
         }
 
         j->mode = 0u;
@@ -5595,7 +5619,7 @@ static __attribute__((noinline)) void fitq_run_expert_blob_hmx(
 
         hmx_fitq_moe_run_mat(hdr->dn_code_id, hs, inter, dn_st, dn_sr, hdr->dn_unit_bits, 1u);
 
-        if (hdr->dn_rot_out > 1u) {
+        if (!j->direct_accum && hdr->dn_rot_out > 1u) {
             j->mode = 2u;
             g_ctx.job_kind = JOB_KIND_HMX_FITQ_MOE_PACK;
             dispatch_current_job();

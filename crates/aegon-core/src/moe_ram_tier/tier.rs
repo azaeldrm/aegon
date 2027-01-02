@@ -1289,7 +1289,7 @@ impl MoeRamTier {
                             let t2_ptr =
                                 st.slot_ptr(slot_idx, a.max_slots_per_chunk, &a.class_strides);
                             let common = old_len.min(stored_len);
-                            let mut tmp = [0u8; 4096];
+                            let mut tmp = [0u8; 65536];
                             let mut off = 0usize;
                             while off < common {
                                 let n = (common - off).min(tmp.len());
@@ -1649,7 +1649,7 @@ fn run_batch_op(op: &mut BatchPlannedOp, on_hit: &(dyn Fn(*mut u8, usize, usize)
             ..
         } => {
             let common = (*old_len).min(*new_len);
-            let mut tmp = [0u8; 4096];
+            let mut tmp = [0u8; 65536];
             let mut off = 0usize;
             while off < common {
                 let chunk = (common - off).min(tmp.len());

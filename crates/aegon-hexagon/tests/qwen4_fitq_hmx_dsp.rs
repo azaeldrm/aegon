@@ -21,6 +21,8 @@ const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 const Q4_PREFILL_MAX_B: usize = 32;
 const Q4P_FLAG_FITQ: u32 = 1 << 13;
 const Q4P_FLAG_FITQ_SHARED_GU: u32 = 1 << 14;
+const Q4P_FLAG_DIRECT_ACCUM: u32 = 1 << 15;
+const Q4P_FLAG_DSP_SYNC_GROUPS: u32 = 1 << 16;
 const HMX_TILE_BYTES: usize = 2048;
 
 unsafe extern "C" {
@@ -48,10 +50,17 @@ type FnRunConvSiluB =
     unsafe extern "C" fn(*const f32, *mut f32, *mut f32, *mut f32, u32, u32, u32, u32);
 type FnRunMoeBatch =
     unsafe extern "C" fn(*const Cq4PrefillDesc, *const Cq4ExpGroup, *const f32, *mut f32, *mut f32) -> i32;
+type FnRunMoeDirectBatch = unsafe extern "C" fn(
+    *const Cq4PrefillDesc,
+    *const Cq4ExpGroup,
+    u32,
+    *const f32,
+    *mut f32,
+) -> i32;
 type FnRunFitqHmxDirect = unsafe extern "C" fn(
     *const u8,
     u32,
-    *const u8,
+    *const u16,
     *const u8,
     u32,
     u32,
@@ -188,6 +197,7 @@ struct HostSim {
     run_gemm_ab: FnRunGemmAb,
     run_conv_silu_b: FnRunConvSiluB,
     run_moe_batch: FnRunMoeBatch,
+    run_moe_direct_batch: FnRunMoeDirectBatch,
     run_fitq_hmx_direct: FnRunFitqHmxDirect,
     lock: Mutex<()>,
 }
@@ -354,10 +364,44 @@ int test_run_fitq_moe_batch(
     return 0;
 }
 __attribute__((visibility("default")))
+int test_run_fitq_direct_batch(
+    const qwen4_prefill_desc_t *D,
+    const qwen4_exp_group_t *groups,
+    uint32_t n_groups,
+    const float *mixed_in,
+    float *shexp_io
+) {
+    uint32_t batch = D->batch;
+    uint32_t hs = D->hs;
+    size_t shexp_bytes = q4p_align128((size_t)batch * hs * 4u);
+    size_t mixed_bytes = q4p_align128((size_t)batch * hs * 4u);
+    size_t a8_stride = fitq_a8_tok_stride(hs);
+    size_t a8_bytes = q4p_align128((size_t)batch * a8_stride);
+    float *shexp_p = (float *)(g_prefill_l2 + 0u);
+    float *mixed_p = (float *)(g_prefill_l2 + shexp_bytes);
+    uint8_t *a8_p = g_prefill_l2 + shexp_bytes + mixed_bytes;
+    __builtin_memcpy(shexp_p, shexp_io, (size_t)batch * hs * 4u);
+    __builtin_memcpy(mixed_p, mixed_in, (size_t)batch * hs * 4u);
+    g_q4p_fitq_a8_ready = 0u;
+    q4p_layout_t lay;
+    __builtin_memset(&lay, 0, sizeof(lay));
+    lay.shexp_out_b = shexp_p;
+    lay.mixed_in_b = mixed_p;
+    lay.q2g_table = a8_p;
+    lay.scratch_off = shexp_bytes + mixed_bytes + a8_bytes;
+    qwen4_prefill_desc_t dd = *D;
+    dd.n_groups = n_groups;
+    uint64_t total_pairs = 0u;
+    int rc = q4p_run_moe_group_batch_into(&dd, groups, &total_pairs, &lay);
+    if (rc != 0) return rc;
+    __builtin_memcpy(shexp_io, shexp_p, (size_t)batch * hs * 4u);
+    return 0;
+}
+__attribute__((visibility("default")))
 int test_run_fitq_hmx_direct(
     const uint8_t *rec,
     uint32_t valid,
-    const uint8_t *tok_idx,
+    const uint16_t *tok_idx,
     const uint8_t *tok_k,
     uint32_t top_k,
     uint32_t hs,
@@ -369,7 +413,7 @@ int test_run_fitq_hmx_direct(
     if (!hmx_fitq_moe_ready() || !hmx_fitq_moe_eligible(rec, hs, inter)) return -1;
     if (!hmx_ensure_locked()) return -2;
     fitq_run_expert_blob_hmx(
-        rec, valid, tok_idx, tok_k, top_k, hs, inter, shared_gu, NULL, mixed_in_b, exp_out_b
+        rec, valid, tok_idx, tok_k, NULL, top_k, hs, inter, shared_gu, NULL, mixed_in_b, exp_out_b, NULL
     );
     hmx_release_op_lock();
     return 0;
@@ -416,6 +460,7 @@ int test_run_fitq_hmx_direct(
         run_gemm_ab,
         run_conv_silu_b,
         run_moe_batch,
+        run_moe_direct_batch,
         run_fitq_hmx_direct,
     ) =
         // SAFETY: symbol signatures match wrapper definitions above.
@@ -432,6 +477,9 @@ int test_run_fitq_hmx_direct(
             std::mem::transmute::<*mut c_void, FnRunGemmAb>(load_sym("test_run_gemm_ab")),
             std::mem::transmute::<*mut c_void, FnRunConvSiluB>(load_sym("test_run_conv_silu_b")),
             std::mem::transmute::<*mut c_void, FnRunMoeBatch>(load_sym("test_run_fitq_moe_batch")),
+            std::mem::transmute::<*mut c_void, FnRunMoeDirectBatch>(load_sym(
+                "test_run_fitq_direct_batch",
+            )),
             std::mem::transmute::<*mut c_void, FnRunFitqHmxDirect>(load_sym(
                 "test_run_fitq_hmx_direct",
             )),
@@ -469,6 +517,7 @@ int test_run_fitq_hmx_direct(
         run_gemm_ab,
         run_conv_silu_b,
         run_moe_batch,
+        run_moe_direct_batch,
         run_fitq_hmx_direct,
         lock: Mutex::new(()),
     }
@@ -546,17 +595,19 @@ fn make_streams(rng: &mut Rng, rows: usize, cols: usize, code_id: u8) -> (Vec<u8
     (b, 0.0625f32, s_row)
 }
 
-fn make_expert(
+fn make_expert_with_gu_signs(
     rng: &mut Rng,
     hs: usize,
     inter: usize,
     code_id: u8,
     rot_in: usize,
     rot_out: usize,
+    shared_gu_in_signs: Option<&[u32]>,
 ) -> Vec<u8> {
     let (gu_raw, gu_unit, gu_sr) = make_streams(rng, 2 * inter, hs, code_id);
     let (dn_raw, dn_unit, dn_sr) = make_streams(rng, hs, inter, code_id);
-    let gu_is = (rot_in > 1).then(|| rng.sign_words(hs));
+    let own_gu_is = (rot_in > 1 && shared_gu_in_signs.is_none()).then(|| rng.sign_words(hs));
+    let gu_is = shared_gu_in_signs.or(own_gu_is.as_deref());
     let gu_os = (rot_out > 1).then(|| rng.sign_words(2 * inter));
     let dn_is = (rot_in > 1).then(|| rng.sign_words(inter));
     let dn_os = (rot_out > 1).then(|| rng.sign_words(hs));
@@ -571,7 +622,7 @@ fn make_expert(
             streams_or_u8: &gu_raw,
             s_row: &gu_sr,
             out_signs_words: gu_os.as_deref(),
-            in_signs_words: gu_is.as_deref(),
+            in_signs_words: gu_is,
         },
         &FitqMatrixPackInput {
             code_id,
@@ -586,6 +637,17 @@ fn make_expert(
     )
     .unwrap()
     .0
+}
+
+fn make_expert(
+    rng: &mut Rng,
+    hs: usize,
+    inter: usize,
+    code_id: u8,
+    rot_in: usize,
+    rot_out: usize,
+) -> Vec<u8> {
+    make_expert_with_gu_signs(rng, hs, inter, code_id, rot_in, rot_out, None)
 }
 
 #[test]
@@ -723,7 +785,17 @@ fn fitq_hmx_routed_experts_match_hvx_and_cpu() {
 
         // SAFETY: enable HMX host sim.
         unsafe { (sim.hmx_open)(1) };
+        let (out_hvx_default, w_hvx_default) = run_case(0);
         let (out_hvx_forced, w_hvx_forced) = run_case(255);
+        assert_eq!(
+            out_hmx0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            out_hvx_default
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "code_id={code_id} m={m}: default hmx_min_m=0 must be 0-ULP bit-exact with HMX=0"
+        );
+        assert_eq!(w_hmx0, w_hvx_default);
         assert_eq!(
             out_hmx0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             out_hvx_forced
@@ -768,7 +840,7 @@ fn fitq_hmx_routed_experts_match_hvx_and_cpu() {
     let x_in = make_vec(&mut rng, m * hs, 0.4);
     let x_buf = AlignedBuf::from_bytes(as_bytes_slice(&x_in));
     let mut out_buf = AlignedBuf::zeroed(m * hs * 4);
-    let tok_idx: Vec<u8> = (0..m as u8).collect();
+    let tok_idx: Vec<u16> = (0..m as u16).collect();
     let tok_k = vec![0u8; m];
     // SAFETY: direct call runs two HMX strips (32 + 16).
     let rc = unsafe {
@@ -802,6 +874,159 @@ fn fitq_hmx_routed_experts_match_hvx_and_cpu() {
     }
     let rl2_48 = rel_l2(&hmx48, &cpu48);
     assert!(rl2_48 < 0.03, "m=48 strip rel_l2(HMX vs CPU)={rl2_48}");
+}
+
+#[test]
+fn fitq_direct_accum_and_dsp_sync_b256_b512_match_b1() {
+    let sim = host_sim();
+    let _guard = sim.lock.lock().unwrap();
+    let hs = 256usize;
+    let inter = 128usize;
+    let top_k = 4usize;
+    let n_experts = 6usize;
+    let mut rng = Rng(0x2026_0512_0256_0001);
+
+    let shared_gu_is = rng.sign_words(hs);
+    let recs: Vec<Vec<u8>> = (0..n_experts)
+        .map(|e| {
+            make_expert_with_gu_signs(
+                &mut rng,
+                hs,
+                inter,
+                6,
+                128,
+                if e % 2 == 0 { 1 } else { 16 },
+                Some(&shared_gu_is),
+            )
+        })
+        .collect();
+    let rec_bufs: Vec<AlignedBuf> = recs.iter().map(|r| AlignedBuf::from_bytes(r)).collect();
+
+    for &batch in &[256usize, 512usize] {
+        let x_in = make_vec(&mut rng, batch * hs, 0.35);
+        let shexp_init = make_vec(&mut rng, batch * hs, 0.25);
+
+        let mut per_exp: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); n_experts];
+        let mut ref_out = shexp_init.clone();
+        for t in 0..batch {
+            for k in 0..top_k {
+                let eid = (t * 3 + k * 2 + (t / 7)) % n_experts;
+                let w = 0.1 + 0.05 * (k as f32) + 0.0005 * (t as f32);
+                per_exp[eid].push((t, k, w));
+            }
+        }
+
+        let mut groups: Vec<Cq4ExpGroup> = Vec::new();
+        for (eid, items) in per_exp.iter().enumerate() {
+            for chunk in items.chunks(Q4_PREFILL_MAX_B) {
+                let mut g = Cq4ExpGroup {
+                    exp_dsp_va: rec_bufs[eid].as_ptr() as u32,
+                    n_toks: chunk.len() as u32,
+                    ..Default::default()
+                };
+                for (i, &(t, k, w)) in chunk.iter().enumerate() {
+                    g.tok_idx[i] = (t & 0xFF) as u8;
+                    g.tok_k[i] = ((k as u8) & 0x0F) | (((t >> 8) as u8) << 4);
+                    g.tok_w[i] = w;
+                }
+                groups.push(g);
+            }
+        }
+
+        let mut max_rec_len = 0usize;
+        for r in &recs {
+            max_rec_len = max_rec_len.max(r.len());
+        }
+        let sync_bytes = (max_rec_len + 127) & !127;
+
+        let mut got_hvx = shexp_init.clone();
+        let desc_hvx = Cq4PrefillDesc {
+            op_code: 4,
+            batch: batch as u32,
+            flags: Q4P_FLAG_FITQ
+                | Q4P_FLAG_FITQ_SHARED_GU
+                | Q4P_FLAG_DIRECT_ACCUM
+                | Q4P_FLAG_DSP_SYNC_GROUPS,
+            hs: hs as u32,
+            hc: 4,
+            inter: inter as u32,
+            up_bytes: sync_bytes as u32,
+            n_groups: groups.len() as u32,
+            exps_had_log2: 255,
+            top_k: top_k as u32,
+            ..Default::default()
+        };
+        // SAFETY: toggle HMX off under mutex so HVX path is exercised.
+        unsafe { (sim.hmx_close)() };
+        // SAFETY: buffers remain live and sized for batch * hs floats.
+        let rc = unsafe {
+            (sim.run_moe_direct_batch)(
+                &desc_hvx,
+                groups.as_ptr(),
+                groups.len() as u32,
+                x_in.as_ptr(),
+                got_hvx.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "direct_accum HVX batch={batch} failed rc={rc}");
+
+        for t in 0..batch {
+            let mut single_out = shexp_init[t * hs..(t + 1) * hs].to_vec();
+            let mut single_groups = Vec::new();
+            for eid in 0..n_experts {
+                for &(tt, kk, ww) in &per_exp[eid] {
+                    if tt == t {
+                        let mut g = Cq4ExpGroup {
+                            exp_dsp_va: rec_bufs[eid].as_ptr() as u32,
+                            n_toks: 1,
+                            ..Default::default()
+                        };
+                        g.tok_idx[0] = 0;
+                        g.tok_k[0] = kk as u8;
+                        g.tok_w[0] = ww;
+                        single_groups.push(g);
+                    }
+                }
+            }
+            if t < 4 || t + 4 >= batch || (254..260).contains(&t) {
+                let d1 = Cq4PrefillDesc {
+                    op_code: 4,
+                    batch: 1,
+                    flags: Q4P_FLAG_FITQ | Q4P_FLAG_FITQ_SHARED_GU | Q4P_FLAG_DIRECT_ACCUM,
+                    hs: hs as u32,
+                    hc: 4,
+                    inter: inter as u32,
+                    n_groups: single_groups.len() as u32,
+                    exps_had_log2: 255,
+                    top_k: top_k as u32,
+                    ..Default::default()
+                };
+                // SAFETY: single-token reference run with valid live buffers.
+                let rc1 = unsafe {
+                    (sim.run_moe_direct_batch)(
+                        &d1,
+                        single_groups.as_ptr(),
+                        single_groups.len() as u32,
+                        x_in[t * hs..(t + 1) * hs].as_ptr(),
+                        single_out.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(rc1, 0, "direct_accum B=1 tok={t} failed rc={rc1}");
+                ref_out[t * hs..(t + 1) * hs].copy_from_slice(&single_out);
+                let err = max_abs(
+                    &got_hvx[t * hs..(t + 1) * hs],
+                    &ref_out[t * hs..(t + 1) * hs],
+                );
+                assert!(
+                    err < 1e-5,
+                    "direct_accum batch={batch} tok={t} HVX vs B=1 max_abs={err}"
+                );
+            }
+        }
+    }
+
+    // SAFETY: leave host sim HMX state open for any subsequent test.
+    unsafe { (sim.hmx_open)(1) };
 }
 
 #[test]

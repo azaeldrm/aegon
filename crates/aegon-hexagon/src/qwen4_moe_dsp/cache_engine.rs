@@ -1463,9 +1463,9 @@ impl HexagonCacheEngine {
                     };
                     for i in 0..n {
                         let tok = toks[off + i] as usize;
-                        grp.tok_idx[i] = tok as u8;
-                        grp.tok_k[i] =
-                            resolve_tok_rank_k(routes, tok, eg.expert, top_k, used_rank_mask);
+                        let tk = resolve_tok_rank_k(routes, tok, eg.expert, top_k, used_rank_mask);
+                        grp.tok_idx[i] = (tok & 0xFF) as u8;
+                        grp.tok_k[i] = (tk & 0x0F) | (((tok >> 8) as u8) << 4);
                         grp.tok_w[i] = ws[off + i];
                     }
                     grp.n_toks = encode_group_n_toks(en, eg.expert, n as u32);
@@ -1479,6 +1479,9 @@ impl HexagonCacheEngine {
                         let payload_bytes = expert_payload_bytes(weights, layer, en, eg.expert)?;
                         validate_slot_payload_fits(payload_bytes, st.stride, "grouped hit sync")?;
                         let sync_len = (payload_bytes + 128).min(st.stride);
+                        if self.needs_cpu_clean[slot] {
+                            cache_write_back(st.ptr, sync_len);
+                        }
                         self.needs_dsp_sync[slot] = false;
                         self.needs_cpu_clean[slot] = false;
                         let gs = miss_groups.len();
@@ -1497,6 +1500,9 @@ impl HexagonCacheEngine {
                     let sync_len = (payload_bytes + 128).min(st.stride);
                     let ready =
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
+                    if ready && self.needs_cpu_clean[slot] {
+                        cache_write_back(st.ptr, sync_len);
+                    }
                     self.needs_dsp_sync[slot] = false;
                     self.needs_cpu_clean[slot] = false;
                     let gs = miss_groups.len();
@@ -1515,6 +1521,9 @@ impl HexagonCacheEngine {
                             false,
                         ) {
                             self.zero_hvx_tail(storage, slot, payload_bytes);
+                            if self.prefetch_pool.clean_dcache() {
+                                cache_write_back(st.ptr, sync_len);
+                            }
                             miss_jobs.push(None);
                         } else {
                             let src = build_miss_src(

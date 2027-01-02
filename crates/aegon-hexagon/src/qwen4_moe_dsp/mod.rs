@@ -99,7 +99,8 @@ pub(crate) fn batch_prefetch_workers() -> usize {
         .unwrap_or(DEFAULT_BATCH_PREFETCH_WORKERS)
 }
 pub(crate) const Q4_PREFILL_MAX_B: usize = 32;
-pub(crate) const Q4P_BIG_MAX_B: usize = 128;
+pub(crate) const Q4P_TRUNK_MAX_SUB_B: usize = 128;
+pub(crate) const Q4P_BIG_MAX_B: usize = 512;
 const Q4_PREFILL_L2_BYTES: usize = 4096 * 1024;
 const Q4_PREFILL_CANONICAL_L2_BYTES: usize = 5888 * 1024;
 const Q4P_OFF_SCRATCH: usize = 1700 * 1024;
@@ -138,6 +139,8 @@ const Q4P_FLAG_MIXED_DTYPE: u32 = 1 << 10;
 pub(crate) const Q4P_FLAG_TRUNK_HMX: u32 = 1 << 12;
 pub(crate) const Q4P_FLAG_FITQ: u32 = 1 << 13;
 pub(crate) const Q4P_FLAG_FITQ_SHARED_GU: u32 = 1 << 14;
+pub(crate) const Q4P_FLAG_DIRECT_ACCUM: u32 = 1 << 15;
+pub(crate) const Q4P_FLAG_DSP_SYNC_GROUPS: u32 = 1 << 16;
 
 pub(crate) fn qwen4_trunk_hmx_enabled() -> bool {
     let global_on = std::env::var("AEGON_HEXAGON_HMX")
@@ -183,6 +186,8 @@ const _: () = {
         Q4P_FLAG_TRUNK_HMX,
         Q4P_FLAG_FITQ,
         Q4P_FLAG_FITQ_SHARED_GU,
+        Q4P_FLAG_DIRECT_ACCUM,
+        Q4P_FLAG_DSP_SYNC_GROUPS,
     ];
     let mut prefill_mask = 0u32;
     let mut j = 0;

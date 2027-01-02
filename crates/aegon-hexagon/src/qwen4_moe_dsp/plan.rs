@@ -66,7 +66,7 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
 
 pub(super) const Q4P_Q2G_TOK_STRIDE: usize = 2432;
 pub(super) const Q4P_Q3G_TOK_STRIDE: usize = 2688;
-pub(super) const Q4P_TOTAL_L2_BYTES: usize = 13824 * 1024;
+pub(super) const Q4P_TOTAL_L2_BYTES: usize = 33792 * 1024;
 
 pub(super) fn supports_big_prefill_batch(cfg: &Qwen4MoeConfig) -> bool {
     cfg.hc_count > 1
@@ -106,7 +106,11 @@ pub(super) fn q4p_big_batch_fits_l2_ex(
     let inner = cfg.ssm_inner_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-    let sub_b = batch.min(Q4_PREFILL_MAX_B);
+    let sub_b = if is_fitq {
+        batch.min(Q4P_TRUNK_MAX_SUB_B)
+    } else {
+        batch.min(Q4_PREFILL_MAX_B)
+    };
 
     let persist_base = q4p_align128(batch * hc_hs * 4)
         + q4p_align128(batch * hs * 4)
@@ -114,7 +118,12 @@ pub(super) fn q4p_big_batch_fits_l2_ex(
     let (persist_end, sub_scratch) = if is_fitq {
         let mixed_bytes = q4p_align128(batch * hs * 4);
         let moe_persist = if fitq_shared_gu {
-            persist_base + q4p_align128(batch * fitq_a8_tok_stride(hs))
+            let a8_bytes = q4p_align128(batch * fitq_a8_tok_stride(hs));
+            let tmp_end = persist_base + mixed_bytes.max(a8_bytes) + a8_bytes;
+            if tmp_end > Q4P_TOTAL_L2_BYTES {
+                return false;
+            }
+            persist_base + a8_bytes
         } else {
             persist_base + mixed_bytes
         };
@@ -172,6 +181,9 @@ pub(super) fn q4p_big_batch_fits_l2_ex(
     if r_end > Q4P_TOTAL_L2_BYTES {
         return false;
     }
+    if is_fitq && batch > Q4P_TRUNK_MAX_SUB_B {
+        return persist_end <= Q4P_TOTAL_L2_BYTES;
+    }
     let exp_out_end = persist_end + q4p_align128(batch * cfg.num_experts_per_tok * hs * 4);
     exp_out_end <= Q4P_TOTAL_L2_BYTES
 }
@@ -215,7 +227,11 @@ pub(super) fn choose_prefill_batch_multi(
         .all(|e| is_big_batch_expert_fmt(e.stripe_spec()));
     let allow_big = supports_big_prefill_batch(cfg) && !has_aux_hidden_layers && all_big_fmt;
     let max_req = if allow_big {
-        Q4P_BIG_MAX_B
+        if any_fitq {
+            Q4P_BIG_MAX_B
+        } else {
+            Q4P_TRUNK_MAX_SUB_B
+        }
     } else {
         Q4_PREFILL_MAX_B
     };

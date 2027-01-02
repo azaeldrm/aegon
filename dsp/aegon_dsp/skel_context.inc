@@ -98,7 +98,8 @@ typedef struct {
 } hc_sigmoid_mix_job_t;
 
 #define Q4_PREFILL_MAX_B    32u
-#define Q4P_BIG_MAX_B       128u
+#define Q4P_TRUNK_MAX_SUB_B 128u
+#define Q4P_BIG_MAX_B       512u
 #define Q4_PREFILL_MAX_UNIQ 512u
 
 typedef struct {
@@ -380,6 +381,11 @@ typedef struct {
     q2g_experts_batch_job_t q2g_batch_job;
     q2g_moe_rows_batch_job_t q2g_rows_b_job;
     q4_moe_reduce_batch_job_t q4_red_b_job;
+    struct {
+        const qwen4_exp_group_t *groups;
+        uint32_t n_groups;
+        uint32_t sync_bytes;
+    } q4p_sync_job;
     const void *step_link_mem;
     hc_norm_quant_job_t hc_nq_job;
     hc_up_mix_quant_job_t hc_umq_job;
@@ -457,7 +463,8 @@ static int32_t  g_xb_q2_sum_x3[MAX_PREFILL_B][512]       __attribute__((aligned(
 static uint16_t g_xb_q2g64_sc[MAX_PREFILL_B][512]        __attribute__((aligned(128)));
 static int32_t  g_xb_q2g64_sum_even_x3[MAX_PREFILL_B][256] __attribute__((aligned(128)));
 static int32_t  g_xb_q2g64_sum_odd_x3[MAX_PREFILL_B][256]  __attribute__((aligned(128)));
-static uint8_t  g_prefill_l2[13824u * 1024u] __attribute__((aligned(128)));
+static uint8_t  g_prefill_l2[33792u * 1024u] __attribute__((aligned(128)));
+static uint32_t g_q4p_tok_lock[Q4P_BIG_MAX_B] __attribute__((aligned(128)));
 static int8_t   g_x_q2g[4][3072]    __attribute__((aligned(128)));
 static uint16_t g_x_q2g_sc_hf[384]  __attribute__((aligned(128)));
 static int32_t  g_x_q2g_sum_x3[384] __attribute__((aligned(128)));

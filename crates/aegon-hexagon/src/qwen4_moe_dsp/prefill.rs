@@ -316,6 +316,7 @@ impl Qwen4MoeHexagonSession {
             aux_batch,
             routes,
             ple_prefetched,
+            self.lookahead_enabled,
             &mut dummy_prof,
             &mut dummy_warm,
         )
@@ -333,6 +334,7 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
         ple_prefetched: Option<Vec<NgramPrep>>,
+        use_lookahead: bool,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
     ) -> Result<Qwen4VerifyStats, String> {
@@ -350,6 +352,7 @@ impl Qwen4MoeHexagonSession {
             aux_batch,
             routes,
             ple_prefetched,
+            use_lookahead,
             prof,
             warm,
         );
@@ -369,6 +372,7 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
         mut ple_prefetched: Option<Vec<NgramPrep>>,
+        use_lookahead: bool,
         prof: &mut PrefillProf,
         warm: &mut PrefillProf,
     ) -> Result<Qwen4VerifyStats, String> {
@@ -503,7 +507,7 @@ impl Qwen4MoeHexagonSession {
                     (0u32, 0u32, 0u32)
                 };
 
-                let want_la = self.lookahead_enabled && (l + 1 < cfg.num_hidden_layers);
+                let want_la = use_lookahead && (l + 1 < cfg.num_hidden_layers);
                 if want_la && self.lookahead_mixed_b.len() < batch * hs {
                     self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
                 }
@@ -531,7 +535,7 @@ impl Qwen4MoeHexagonSession {
                 let t_tr = prof_on.then(Instant::now);
                 if is_big {
                     let trunk_step_b = if en_cur.is_fitq {
-                        Q4P_BIG_MAX_B
+                        Q4P_TRUNK_MAX_SUB_B
                     } else {
                         Q4_PREFILL_MAX_B
                     };
@@ -795,7 +799,7 @@ impl Qwen4MoeHexagonSession {
                 && (l + 1 < cfg.num_hidden_layers)
                 && model.ple_weights[l + 1].is_none();
             let want_next_la =
-                can_fuse_next && self.lookahead_enabled && (l + 2 < cfg.num_hidden_layers);
+                can_fuse_next && use_lookahead && (l + 2 < cfg.num_hidden_layers);
             if want_next_la && self.lookahead_mixed_b.len() < batch * hs {
                 self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
             }
@@ -817,6 +821,9 @@ impl Qwen4MoeHexagonSession {
                 );
                 if is_big {
                     desc.op_code = 4;
+                    if en.is_fitq && batch > Q4P_TRUNK_MAX_SUB_B {
+                        desc.flags |= Q4P_FLAG_DIRECT_ACCUM;
+                    }
                 }
                 if en.is_fitq {
                     desc.exps_had_log2 = fitq_hmx_min_m_env();
@@ -936,13 +943,34 @@ impl Qwen4MoeHexagonSession {
                     hs_off = he;
                 }
 
+                let use_dsp_sync = is_big
+                    && en.is_fitq
+                    && self.expert_cache.engine.prefetch_pool.clean_dcache();
                 let n_miss_uniq = plan.miss_ptrs.len();
                 let mut miss_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-                let mut ms = 0usize;
-                while ms < n_miss_uniq {
-                    let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
-                    miss_ranges.push(ms..me);
-                    ms = me;
+                if use_dsp_sync {
+                    let mut ms = 0usize;
+                    while ms < n_miss_uniq {
+                        let mut me = ms;
+                        let mut grp_cnt = 0usize;
+                        while me < n_miss_uniq {
+                            let gc = plan.miss_group_ranges[me].len();
+                            if me > ms && grp_cnt + gc > Q4_PREFILL_MAX_UNIQ {
+                                break;
+                            }
+                            grp_cnt += gc;
+                            me += 1;
+                        }
+                        miss_ranges.push(ms..me);
+                        ms = me;
+                    }
+                } else {
+                    let mut ms = 0usize;
+                    while ms < n_miss_uniq {
+                        let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
+                        miss_ranges.push(ms..me);
+                        ms = me;
+                    }
                 }
                 let gather_miss_groups = |r: &std::ops::Range<usize>| -> Vec<Qwen4ExpGroup> {
                     let mut out = Vec::with_capacity(r.len());
@@ -1718,7 +1746,29 @@ impl Qwen4MoeHexagonSession {
                             };
                         did_prequant = true;
                         let cur_groups = gather_miss_groups(&r_cur);
-                        let desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
+                        let mut desc = make_moe_desc(cur_groups.len(), flags, fuse_this);
+                        if use_dsp_sync {
+                            let max_sync_len = plan.miss_sync_lens[r_cur.clone()]
+                                .iter()
+                                .copied()
+                                .max()
+                                .unwrap_or(0)
+                                .div_ceil(128)
+                                .saturating_mul(128)
+                                .min(slot_stride);
+                            desc.flags |= Q4P_FLAG_DSP_SYNC_GROUPS;
+                            desc.up_bytes = max_sync_len as u32;
+                        }
+                        let empty_ptrs: &[usize] = &[];
+                        let empty_lens: &[usize] = &[];
+                        let (rpc_ptrs, rpc_lens) = if use_dsp_sync {
+                            (empty_ptrs, empty_lens)
+                        } else {
+                            (
+                                &plan.miss_ptrs[r_cur.clone()],
+                                &plan.miss_sync_lens[r_cur.clone()],
+                            )
+                        };
 
                         if !is_last_miss {
                             let r_next = miss_ranges[ci + 1].clone();
@@ -1731,8 +1781,8 @@ impl Qwen4MoeHexagonSession {
                                             model,
                                             &desc,
                                             &cur_groups,
-                                            &plan.miss_ptrs[r_cur.clone()],
-                                            &plan.miss_sync_lens[r_cur.clone()],
+                                            rpc_ptrs,
+                                            rpc_lens,
                                             None,
                                             None,
                                             None,
@@ -1783,8 +1833,8 @@ impl Qwen4MoeHexagonSession {
                                 model,
                                 &desc,
                                 &cur_groups,
-                                &plan.miss_ptrs[r_cur.clone()],
-                                &plan.miss_sync_lens[r_cur],
+                                rpc_ptrs,
+                                rpc_lens,
                                 h_out_opt,
                                 next_ro_opt,
                                 next_la_opt,
@@ -1851,7 +1901,7 @@ impl Qwen4MoeHexagonSession {
                         0u32
                     };
                     let trunk_step_b = if en_cur.is_fitq {
-                        Q4P_BIG_MAX_B
+                        Q4P_TRUNK_MAX_SUB_B
                     } else {
                         Q4_PREFILL_MAX_B
                     };
@@ -2079,6 +2129,7 @@ impl Qwen4MoeHexagonSession {
             return Err("prefill_tokens_with_aux called without set_aux_hidden_layers".into());
         }
         self.wait_prewarm_if_pending();
+        let _fast_guard = aegon_cpu::pool::FastCoreGuard::new();
         let _prewarm_guard = self.expert_cache.enter_foreground();
         self.recheck_turn_headroom();
         self.ensure_aux_tap_active()?;
@@ -2091,6 +2142,20 @@ impl Qwen4MoeHexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
+
+        let total_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let t1_resident = self
+            .expert_cache
+            .slot_count()
+            .saturating_sub(self.expert_cache.engine.cache.empty_slots().len());
+        let t2_resident = self
+            .expert_cache
+            .ram_tier_stats()
+            .map_or(0usize, |s| s.slots_occupied as usize);
+        let prefill_la = self.lookahead_enabled
+            && total_experts > 0
+            && t1_resident.saturating_add(t2_resident).saturating_mul(20)
+                < total_experts.saturating_mul(19);
 
         for v in &mut self.prefill_last_preds {
             v.clear();
@@ -2218,6 +2283,7 @@ impl Qwen4MoeHexagonSession {
                 &mut aux_batch,
                 &mut routes,
                 None,
+                prefill_la,
                 &mut prof,
                 &mut warm,
             ) {

@@ -22,10 +22,10 @@
 
 _Static_assert(Q4P_L2S_TAIL_DEQ_OFF + Q4P_L2S_TAIL_DEQ_BYTES <= Q4P_L2S_SCORES_OFF, "Q4P g_l2_scratch overlap: tail_deq -> scores");
 _Static_assert(Q4P_L2S_SCORES_OFF + (size_t)MAX_WORKERS * 16384u * sizeof(float) <= Q4P_L2S_ALPHA_OFF, "Q4P g_l2_scratch overlap: scores -> alpha");
-_Static_assert(Q4P_L2S_ALPHA_OFF + (size_t)Q4P_BIG_MAX_B * 64u * sizeof(float) <= Q4P_L2S_BETA_OFF, "Q4P g_l2_scratch overlap: alpha -> beta");
-_Static_assert(Q4P_L2S_BETA_OFF + (size_t)Q4P_BIG_MAX_B * 64u * sizeof(float) <= Q4P_L2S_ATTN_INJ_OFF, "Q4P g_l2_scratch overlap: beta -> attn_inj");
-_Static_assert(Q4P_L2S_ATTN_INJ_OFF + (size_t)Q4P_BIG_MAX_B * 4u * sizeof(float) <= Q4P_L2S_SH_SCALE_OFF, "Q4P g_l2_scratch overlap: attn_inj -> sh_scale");
-_Static_assert(Q4P_L2S_SH_SCALE_OFF + (size_t)Q4P_BIG_MAX_B * sizeof(float) <= Q4P_L2S_GQA_V_OFF, "Q4P g_l2_scratch overlap: sh_scale -> gqa_v");
+_Static_assert(Q4P_L2S_ALPHA_OFF + (size_t)Q4P_TRUNK_MAX_SUB_B * 64u * sizeof(float) <= Q4P_L2S_BETA_OFF, "Q4P g_l2_scratch overlap: alpha -> beta");
+_Static_assert(Q4P_L2S_BETA_OFF + (size_t)Q4P_TRUNK_MAX_SUB_B * 64u * sizeof(float) <= Q4P_L2S_ATTN_INJ_OFF, "Q4P g_l2_scratch overlap: beta -> attn_inj");
+_Static_assert(Q4P_L2S_ATTN_INJ_OFF + (size_t)Q4P_TRUNK_MAX_SUB_B * 4u * sizeof(float) <= Q4P_L2S_SH_SCALE_OFF, "Q4P g_l2_scratch overlap: attn_inj -> sh_scale");
+_Static_assert(Q4P_L2S_SH_SCALE_OFF + (size_t)Q4P_TRUNK_MAX_SUB_B * sizeof(float) <= Q4P_L2S_GQA_V_OFF, "Q4P g_l2_scratch overlap: sh_scale -> gqa_v");
 _Static_assert(Q4P_L2S_GQA_K_OFF + Q4P_L2S_GQA_KV_MAX_B <= Q4P_L2S_ATTN_INJ_OFF, "Q4P g_l2_scratch overlap: gqa_k -> attn_inj");
 _Static_assert(Q4P_L2S_GQA_V_OFF + Q4P_L2S_GQA_KV_MAX_B <= sizeof(g_l2_scratch), "Q4P g_l2_scratch overflow: gqa_v");
 _Static_assert(((Q4P_L2S_TAIL_DEQ_OFF | Q4P_L2S_SCORES_OFF | Q4P_L2S_ALPHA_OFF | Q4P_L2S_BETA_OFF | Q4P_L2S_ATTN_INJ_OFF | Q4P_L2S_SH_SCALE_OFF | Q4P_L2S_GQA_K_OFF | Q4P_L2S_GQA_V_OFF) & 127u) == 0u, "Q4P g_l2_scratch offsets must be 128B aligned");
@@ -1105,6 +1105,7 @@ static int q4p_run_trunk_batch_into_ex(
     float attn_scale = (L->attention_scale > 0.0f) ? L->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
     if (hs > 2048u || hc > 4u || (hs & 255u) != 0u || (!std_res && (lr & 255u) != 0u)) return -2;
+    if (batch > Q4P_TRUNK_MAX_SUB_B) return -2;
     if (!is_shortconv && L->is_full_attn) {
         uint32_t cap_lim = kv_max_capacity_for_fmt(kv_fmt);
         if (L->kv_capacity == 0u || L->kv_capacity > cap_lim) return -2;
@@ -1767,6 +1768,26 @@ static void q4p_fma_scaled_add(float *dst, const float *src, float w, uint32_t h
     }
 }
 
+static void run_q4p_sync_groups_slice(uint32_t tid) {
+    const qwen4_exp_group_t *groups = g_ctx.q4p_sync_job.groups;
+    uint32_t n_groups = g_ctx.q4p_sync_job.n_groups;
+    uint32_t sb = g_ctx.q4p_sync_job.sync_bytes;
+    uint32_t nt = g_ctx.n_threads;
+    if (sb == 0u || nt == 0u) return;
+    uint32_t chunk = ((sb + nt - 1u) / nt + 127u) & ~127u;
+    uint32_t b0 = tid * chunk;
+    if (b0 >= sb) return;
+    uint32_t len = sb - b0;
+    if (len > chunk) len = chunk;
+    uint32_t prev_va = 0u;
+    for (uint32_t g = 0u; g < n_groups; g++) {
+        uint32_t va = groups[g].exp_dsp_va;
+        if (va == 0u || va == prev_va) continue;
+        prev_va = va;
+        udma_dcache_clean_range((const uint8_t *)(uintptr_t)va + b0, len);
+    }
+}
+
 __attribute__((noinline))
 static int q4p_run_moe_group_batch_into(
     const qwen4_prefill_desc_t *D,
@@ -1788,6 +1809,7 @@ static int q4p_run_moe_group_batch_into(
         if ((hs & 15u) != 0u || (inter & 15u) != 0u) return -2;
         if (n_groups > Q4_PREFILL_MAX_UNIQ || top_k > 16u) return -2;
         uint32_t shared_gu = (D->flags & Q4P_FLAG_FITQ_SHARED_GU) != 0u;
+        uint32_t direct_accum = (D->flags & Q4P_FLAG_DIRECT_ACCUM) != 0u;
         float *h_streams_b = lay->h_streams_b;
         float *mixed_in_b  = lay->mixed_in_b;
         float *shexp_out_b = lay->shexp_out_b;
@@ -1795,6 +1817,16 @@ static int q4p_run_moe_group_batch_into(
         uint8_t *a8_table  = lay->q2g_table;
 
         q4p_prof_begin();
+        if (((D->flags & Q4P_FLAG_DSP_SYNC_GROUPS) != 0u) && n_groups > 0u) {
+            uint32_t sync_bytes = (D->up_bytes + 127u) & ~127u;
+            if (sync_bytes > 0u) {
+                g_ctx.job_kind = JOB_KIND_Q4P_SYNC_GROUPS;
+                g_ctx.q4p_sync_job.groups = groups;
+                g_ctx.q4p_sync_job.n_groups = n_groups;
+                g_ctx.q4p_sync_job.sync_bytes = sync_bytes;
+                dispatch_current_job();
+            }
+        }
         size_t a8_stride = fitq_a8_tok_stride(hs);
         if (D->op_code != 4u && shared_gu && a8_stride > Q4P_Q2G_TOK_STRIDE) {
             shared_gu = 0u;
@@ -1805,9 +1837,14 @@ static int q4p_run_moe_group_batch_into(
                 ? q4p_align128((size_t)batch * a8_stride)
                 : q4p_align128((size_t)batch * hs * 4u));
         }
-        size_t exp_out_bytes = (size_t)batch * (size_t)top_k * (size_t)hs * sizeof(float);
-        if (top_k == 0u || exp_out_off + exp_out_bytes > sizeof(g_prefill_l2)) return -3;
-        float *exp_out_b = (float *)(g_prefill_l2 + exp_out_off);
+        float *exp_out_b = NULL;
+        if (direct_accum) {
+            if (!shexp_out_b) return -2;
+        } else {
+            size_t exp_out_bytes = (size_t)batch * (size_t)top_k * (size_t)hs * sizeof(float);
+            if (top_k == 0u || exp_out_off + exp_out_bytes > sizeof(g_prefill_l2)) return -3;
+            exp_out_b = (float *)(g_prefill_l2 + exp_out_off);
+        }
 
         if (shared_gu && !g_q4p_fitq_a8_ready && n_groups > 0u) {
             const uint8_t *r0 = (const uint8_t *)(uintptr_t)groups[0].exp_dsp_va;
@@ -1867,10 +1904,13 @@ static int q4p_run_moe_group_batch_into(
             q4p_prof_mark(Q4PT_MOE_QUANT);
         }
 
+        if (direct_accum && n_groups > 0u) {
+            __builtin_memset(g_q4p_tok_lock, 0, (size_t)batch * sizeof(uint32_t));
+        }
         uint64_t total_pairs = 0u;
         uint32_t n_cold = 0u;
 #if AEGON_HMX_ACTIVE
-        uint32_t hmx_min_m = (D->exps_had_log2 != 0u) ? D->exps_had_log2 : 8u;
+        uint32_t hmx_min_m = (D->exps_had_log2 != 0u) ? D->exps_had_log2 : 255u;
         uint32_t fitq_hmx_on = (hmx_min_m != 255u) && hmx_fitq_moe_ready();
         uint8_t done_mask[Q4_PREFILL_MAX_UNIQ];
         uint32_t n_hot = 0u;
@@ -1880,7 +1920,9 @@ static int q4p_run_moe_group_batch_into(
                 uint32_t m = groups[g].n_toks;
                 if (m > 0u && m <= Q4_PREFILL_MAX_B && m <= batch) {
                     total_pairs += m;
-                    if (m >= hmx_min_m && hmx_fitq_moe_eligible((const uint8_t *)(uintptr_t)groups[g].exp_dsp_va, hs, inter)) {
+                    const uint8_t *rec = (const uint8_t *)(uintptr_t)groups[g].exp_dsp_va;
+                    if (m >= hmx_min_m && hmx_fitq_moe_eligible(rec, hs, inter)
+                        && (!direct_accum || ((const fitq_expert_hdr_t *)rec)->dn_rot_out <= 1u)) {
                         n_hot++;
                     } else {
                         n_cold++;
@@ -1912,17 +1954,22 @@ static int q4p_run_moe_group_batch_into(
                     if (m_tot < hmx_min_m || m_tot > Q4_PREFILL_MAX_B || m_tot > batch || grp->exp_dsp_va == 0u) continue;
                     const uint8_t *rec = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
                     if (!hmx_fitq_moe_eligible(rec, hs, inter)) continue;
+                    if (direct_accum && ((const fitq_expert_hdr_t *)rec)->dn_rot_out > 1u) continue;
 
-                    uint8_t v_tok[Q4_PREFILL_MAX_B];
+                    uint16_t v_tok[Q4_PREFILL_MAX_B];
                     uint8_t v_k[Q4_PREFILL_MAX_B];
+                    float v_w[Q4_PREFILL_MAX_B];
                     uint32_t valid = 0u;
                     for (uint32_t j = 0u; j < m_tot; j++) {
-                        uint32_t tok = (uint32_t)grp->tok_idx[j];
-                        uint32_t tk  = (uint32_t)grp->tok_k[j];
+                        uint32_t tok = (uint32_t)grp->tok_idx[j] | (((uint32_t)grp->tok_k[j] & 0xF0u) << 4);
+                        uint32_t tk  = (uint32_t)grp->tok_k[j] & 0x0Fu;
                         if (tok >= batch || tk >= top_k) continue;
-                        g_q4p_exp_w[tok][tk] = grp->tok_w[j];
-                        v_tok[valid] = (uint8_t)tok;
+                        if (!direct_accum) {
+                            g_q4p_exp_w[tok][tk] = grp->tok_w[j];
+                        }
+                        v_tok[valid] = (uint16_t)tok;
                         v_k[valid] = (uint8_t)tk;
+                        v_w[valid] = grp->tok_w[j];
                         valid++;
                     }
                     if (valid == 0u) {
@@ -1934,8 +1981,8 @@ static int q4p_run_moe_group_batch_into(
                         continue;
                     }
                     fitq_run_expert_blob_hmx(
-                        rec, valid, v_tok, v_k, top_k, hs, inter,
-                        shared_gu, shared_gu ? a8_table : NULL, mixed_in_b, exp_out_b
+                        rec, valid, v_tok, v_k, v_w, top_k, hs, inter,
+                        shared_gu, shared_gu ? a8_table : NULL, mixed_in_b, exp_out_b, shexp_out_b
                     );
                     done_mask[g] = 1u;
                 }
@@ -1975,12 +2022,12 @@ static int q4p_run_moe_group_batch_into(
             q4p_prof_mark(Q4PT_MOE_EXPERTS);
             g_ctx.job_kind = JOB_KIND_Q4_MOE_REDUCE_B;
             g_ctx.q4_red_b_job.shexp_out_b = shexp_out_b;
-            g_ctx.q4_red_b_job.exp_out_b = exp_out_b;
+            g_ctx.q4_red_b_job.exp_out_b = direct_accum ? NULL : exp_out_b;
             g_ctx.q4_red_b_job.exp_w_b = &g_q4p_exp_w[0][0];
             g_ctx.q4_red_b_job.ffn_inj_b = ffn_inj_b;
             g_ctx.q4_red_b_job.h_streams_b = h_streams_b;
             g_ctx.q4_red_b_job.batch = batch;
-            g_ctx.q4_red_b_job.top_k = top_k;
+            g_ctx.q4_red_b_job.top_k = direct_accum ? 0u : top_k;
             g_ctx.q4_red_b_job.hs = hs;
             g_ctx.q4_red_b_job.hc = hc;
             dispatch_current_job();
@@ -2791,7 +2838,7 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
         uint32_t is_q3    = (D->flags & Q4P_FLAG_IS_Q3G32) != 0u;
         uint32_t is_mixed = (D->flags & Q4P_FLAG_MIXED_DTYPE) != 0u;
         uint32_t is_fitq  = (D->flags & Q4P_FLAG_FITQ) != 0u;
-        if (big_b == 0u || big_b > Q4P_BIG_MAX_B || sub_off + batch > big_b) {
+        if (big_b == 0u || big_b > Q4P_BIG_MAX_B || batch > Q4P_TRUNK_MAX_SUB_B || sub_off + batch > big_b) {
             hvx_leave(locked);
             return -2;
         }

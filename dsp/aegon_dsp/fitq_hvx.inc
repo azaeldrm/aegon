@@ -2872,6 +2872,7 @@ typedef struct {
     float           *cdot;
     uint32_t        *tok_idx_b;
     uint32_t        *tok_k_b;
+    float           *tok_w_b;
     float           *a8_sc_buf;
     int32_t         *a8_sum_buf;
     uint8_t         *data_l2;
@@ -2889,8 +2890,9 @@ static inline void fitq_bind_batch_ws(uint32_t tid, fitq_batch_ws_t *bws) {
     bws->cdot       = (float *)(base + 1280u);
     bws->tok_idx_b  = (uint32_t *)(base + 1408u);
     bws->tok_k_b    = (uint32_t *)(base + 1536u);
-    bws->a8_sc_buf  = (float *)(base + 1664u);
-    bws->a8_sum_buf = (int32_t *)(base + 3712u);
+    bws->tok_w_b    = (float *)(base + 1664u);
+    bws->a8_sc_buf  = (float *)(base + 1792u);
+    bws->a8_sum_buf = (int32_t *)(base + 3840u);
     bws->data_l2    = base + FITQ_BATCH_META_END;
     bws->data_l2_bytes = FITQ_BATCH_DATA_BYTES;
     if (g_ctx.vtcm_base != NULL && g_ctx.vtcm_bytes >= VTCM_UDMA_BUF_OFF + VTCM_UDMA_BUF_SIZE) {
@@ -3038,6 +3040,34 @@ static __attribute__((noinline)) void fitq_silu_mul_f32_hvx(
     }
 }
 
+static __attribute__((noinline)) void fitq_direct_accum_add(
+    uint32_t tok,
+    float * __restrict shexp_out_b,
+    const float * __restrict dn,
+    float w,
+    uint32_t hs
+) {
+    float *dst = shexp_out_b + (size_t)tok * hs;
+    while (__atomic_exchange_n(&g_q4p_tok_lock[tok], 1u, __ATOMIC_ACQUIRE) != 0u) {
+#ifdef __hexagon__
+        __asm__ volatile("pause(#8)");
+#endif
+    }
+    uint32_t hs_v = hs >> 5;
+    if ((((uintptr_t)dst | (uintptr_t)dn) & 127u) == 0u) {
+        HVX_Vector vw = hvx_splat_f32(w);
+        const HVX_Vector *sv = (const HVX_Vector *)dn;
+        HVX_Vector *dv = (HVX_Vector *)dst;
+        for (uint32_t v = 0u; v < hs_v; v++) {
+            dv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sv[v], vw), dv[v]));
+        }
+        for (uint32_t i = hs_v << 5; i < hs; i++) dst[i] += dn[i] * w;
+    } else {
+        for (uint32_t i = 0u; i < hs; i++) dst[i] += dn[i] * w;
+    }
+    __atomic_store_n(&g_q4p_tok_lock[tok], 0u, __ATOMIC_RELEASE);
+}
+
 static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
     const uint8_t * __restrict rec,
     uint32_t m_tot,
@@ -3045,6 +3075,7 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
     const uint8_t * __restrict a8_table,
     const float * __restrict x_in_base,
     float * __restrict exp_out_b,
+    float * __restrict shexp_out_b,
     fitq_thr_ws_t *ws,
     fitq_batch_ws_t *bws
 ) {
@@ -3053,6 +3084,7 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
     uint32_t hs = hdr->hs;
     uint32_t inter = hdr->inter;
     uint32_t gu_n = 2u * inter;
+    uint32_t direct_accum = (exp_out_b == NULL) ? 1u : 0u;
     const uint32_t *gu_streams = words + hdr->gu_streams_off_w;
     const float *gu_srow = (const float *)(words + hdr->gu_srow_off_w);
     const uint32_t *gu_in_signs = (hdr->gu_rot_in > 1u) ? (words + hdr->gu_in_signs_off_w) : NULL;
@@ -3082,18 +3114,20 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
     uint32_t use_shared_gu = (a8_table != NULL) ? 1u : 0u;
 
     uint32_t gu_n_bytes = (gu_n * 4u + 127u) & ~127u;
+    uint32_t hs_bytes = (hs * 4u + 127u) & ~127u;
+    uint32_t out_n_bytes = (direct_accum && hs_bytes > gu_n_bytes) ? hs_bytes : gu_n_bytes;
     uint32_t max_k = use_shared_gu ? inter : ((hs > inter) ? hs : inter);
     uint32_t a8_q_bytes = (max_k + 127u) & ~127u;
     uint32_t m_strip = 0u;
     if (eligible) {
         if (bws->use_vtcm) {
-            uint32_t per_tok = gu_n_bytes + a8_q_bytes;
+            uint32_t per_tok = out_n_bytes + a8_q_bytes;
             m_strip = (per_tok > 0u) ? (bws->data_l2_bytes / per_tok) : 0u;
             if (m_strip > FITQ_BATCH_MAX_M_VTCM) m_strip = FITQ_BATCH_MAX_M_VTCM;
         } else {
             uint32_t vec_fixed = 64u * 128u;
             uint32_t avail = (bws->data_l2_bytes > vec_fixed) ? (bws->data_l2_bytes - vec_fixed) : 0u;
-            uint32_t per_tok = 32u * 128u + gu_n_bytes + a8_q_bytes;
+            uint32_t per_tok = 32u * 128u + out_n_bytes + a8_q_bytes;
             m_strip = (per_tok > 0u) ? (avail / per_tok) : 0u;
             if (m_strip > FITQ_BATCH_MAX_M_L2) m_strip = FITQ_BATCH_MAX_M_L2;
         }
@@ -3128,13 +3162,13 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
             acc   = q_kt + 64u;
             y_acc = acc + (size_t)mc * 16u;
             gu_out_batch = bws->data_l2;
-            a8_q_batch   = gu_out_batch + (size_t)mc * gu_n_bytes;
+            a8_q_batch   = gu_out_batch + (size_t)mc * out_n_bytes;
         } else {
             q_kt  = (HVX_Vector *)(bws->data_l2);
             acc   = q_kt + 64u;
             y_acc = acc + (size_t)mc * 16u;
             gu_out_batch = (uint8_t *)(y_acc + (size_t)mc * 16u);
-            a8_q_batch   = gu_out_batch + (size_t)mc * gu_n_bytes;
+            a8_q_batch   = gu_out_batch + (size_t)mc * out_n_bytes;
         }
 
         if (use_shared_gu) {
@@ -3147,7 +3181,7 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
                 for (uint32_t b = 0u; b < n_blk_hs; b++) sc_sum += sc[b] * (float)sm[b];
                 bws->xw_ptrs[j] = (const uint32_t *)aslot;
                 bws->sc_ptrs[j] = sc;
-                bws->out_ptrs[j] = (float *)(gu_out_batch + (size_t)j * gu_n_bytes);
+                bws->out_ptrs[j] = (float *)(gu_out_batch + (size_t)j * out_n_bytes);
                 bws->cdot[j] = gu_centre * sc_sum;
             }
         } else {
@@ -3163,7 +3197,7 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
                 for (uint32_t b = 0u; b < n_blk_hs; b++) sc_sum += sc[b] * (float)sm[b];
                 bws->xw_ptrs[j] = (const uint32_t *)qj;
                 bws->sc_ptrs[j] = sc;
-                bws->out_ptrs[j] = (float *)(gu_out_batch + (size_t)j * gu_n_bytes);
+                bws->out_ptrs[j] = (float *)(gu_out_batch + (size_t)j * out_n_bytes);
                 bws->cdot[j] = gu_centre * sc_sum;
             }
         }
@@ -3174,7 +3208,7 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
         );
 
         for (uint32_t j = 0u; j < mc; j++) {
-            float *gu_j = (float *)(gu_out_batch + (size_t)j * gu_n_bytes);
+            float *gu_j = (float *)(gu_out_batch + (size_t)j * out_n_bytes);
             if (hdr->gu_rot_out > 1u) {
                 fitq_fwht_transform_f32(gu_j, gu_j, inter, hdr->gu_rot_out, gu_out_signs, 0u, 0u);
                 fitq_fwht_transform_f32(gu_j + inter, gu_j + inter, inter, hdr->gu_rot_out, gu_out_signs, inter, 0u);
@@ -3191,7 +3225,9 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
             uint32_t tk = bws->tok_k_b[j0 + j];
             bws->xw_ptrs[j] = (const uint32_t *)qj;
             bws->sc_ptrs[j] = sc;
-            bws->out_ptrs[j] = exp_out_b + ((size_t)tok * top_k + tk) * hs;
+            bws->out_ptrs[j] = direct_accum
+                ? (float *)(gu_out_batch + (size_t)j * out_n_bytes)
+                : (exp_out_b + ((size_t)tok * top_k + tk) * hs);
             bws->cdot[j] = dn_centre * sc_sum;
         }
 
@@ -3203,6 +3239,13 @@ static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(
         if (hdr->dn_rot_out > 1u) {
             for (uint32_t j = 0u; j < mc; j++) {
                 fitq_fwht_transform_f32(bws->out_ptrs[j], bws->out_ptrs[j], hs, hdr->dn_rot_out, dn_out_signs, 0u, 0u);
+            }
+        }
+        if (direct_accum) {
+            for (uint32_t j = 0u; j < mc; j++) {
+                fitq_direct_accum_add(
+                    bws->tok_idx_b[j0 + j], shexp_out_b, bws->out_ptrs[j], bws->tok_w_b[j0 + j], hs
+                );
             }
         }
         j0 += mc;
@@ -3265,13 +3308,17 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
         const uint8_t *rec = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
 
         uint32_t valid = 0u;
+        uint32_t direct_accum = (jb->exp_out_b == NULL) ? 1u : 0u;
         for (uint32_t j = 0u; j < m_tot; j++) {
-            uint32_t tok = (uint32_t)grp->tok_idx[j];
-            uint32_t tk  = (uint32_t)grp->tok_k[j];
+            uint32_t tok = (uint32_t)grp->tok_idx[j] | (((uint32_t)grp->tok_k[j] & 0xF0u) << 4);
+            uint32_t tk  = (uint32_t)grp->tok_k[j] & 0x0Fu;
             if (tok >= batch || tk >= top_k) continue;
-            jb->exp_w_b[(size_t)tok * 16u + tk] = grp->tok_w[j];
+            if (!direct_accum) {
+                jb->exp_w_b[(size_t)tok * 16u + tk] = grp->tok_w[j];
+            }
             bws.tok_idx_b[valid] = tok;
             bws.tok_k_b[valid] = tk;
+            bws.tok_w_b[valid] = grp->tok_w[j];
             valid++;
         }
         if (valid == 0u) continue;
@@ -3279,13 +3326,15 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
         if (valid >= 2u) {
             done = fitq_run_expert_blob_batch(
                 rec, valid, top_k, shared_gu ? jb->q2g_table : NULL,
-                (const float *)jb->q3g_table, jb->exp_out_b, &ws, &bws
+                (const float *)jb->q3g_table, jb->exp_out_b, jb->shexp_out_b, &ws, &bws
             );
         }
         for (uint32_t j = done; j < valid; j++) {
             uint32_t tok = bws.tok_idx_b[j];
             uint32_t tk = bws.tok_k_b[j];
-            float *d_out = jb->exp_out_b + ((size_t)tok * top_k + tk) * hs;
+            float *d_out = direct_accum
+                ? ws.x_rot
+                : (jb->exp_out_b + ((size_t)tok * top_k + tk) * hs);
             if (shared_gu && jb->q2g_table) {
                 const uint8_t *aslot = jb->q2g_table + (size_t)tok * a8_stride;
                 fitq_run_expert_blob(
@@ -3298,6 +3347,9 @@ static __attribute__((noinline)) void run_fitq_experts_batch_slice(uint32_t tid)
             } else {
                 const float *xin = ((const float *)jb->q3g_table) + (size_t)tok * hs;
                 fitq_run_expert_blob(rec, xin, NULL, NULL, NULL, d_out, &ws);
+            }
+            if (direct_accum) {
+                fitq_direct_accum_add(tok, jb->shexp_out_b, d_out, bws.tok_w_b[j], hs);
             }
         }
     }
