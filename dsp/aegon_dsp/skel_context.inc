@@ -463,8 +463,8 @@ static int32_t  g_xb_q2_sum_x3[MAX_PREFILL_B][512]       __attribute__((aligned(
 static uint16_t g_xb_q2g64_sc[MAX_PREFILL_B][512]        __attribute__((aligned(128)));
 static int32_t  g_xb_q2g64_sum_even_x3[MAX_PREFILL_B][256] __attribute__((aligned(128)));
 static int32_t  g_xb_q2g64_sum_odd_x3[MAX_PREFILL_B][256]  __attribute__((aligned(128)));
-static uint8_t  g_prefill_l2[33792u * 1024u] __attribute__((aligned(128)));
-static uint32_t g_q4p_tok_lock[Q4P_BIG_MAX_B] __attribute__((aligned(128)));
+static uint8_t  g_prefill_l2[34816u * 1024u] __attribute__((aligned(128)));
+static uint32_t g_q4p_tok_lock[Q4P_BIG_MAX_B][16] __attribute__((aligned(128)));
 static int8_t   g_x_q2g[4][3072]    __attribute__((aligned(128)));
 static uint16_t g_x_q2g_sc_hf[384]  __attribute__((aligned(128)));
 static int32_t  g_x_q2g_sum_x3[384] __attribute__((aligned(128)));

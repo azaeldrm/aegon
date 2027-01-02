@@ -3048,7 +3048,17 @@ static __attribute__((noinline)) void fitq_direct_accum_add(
     uint32_t hs
 ) {
     float *dst = shexp_out_b + (size_t)tok * hs;
-    while (__atomic_exchange_n(&g_q4p_tok_lock[tok], 1u, __ATOMIC_ACQUIRE) != 0u) {
+    uint32_t *lk = &g_q4p_tok_lock[tok][0];
+    for (;;) {
+        while (__atomic_load_n(lk, __ATOMIC_RELAXED) != 0u) {
+#ifdef __hexagon__
+            __asm__ volatile("pause(#16)");
+#endif
+        }
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(lk, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            break;
+        }
 #ifdef __hexagon__
         __asm__ volatile("pause(#8)");
 #endif
@@ -3065,7 +3075,7 @@ static __attribute__((noinline)) void fitq_direct_accum_add(
     } else {
         for (uint32_t i = 0u; i < hs; i++) dst[i] += dn[i] * w;
     }
-    __atomic_store_n(&g_q4p_tok_lock[tok], 0u, __ATOMIC_RELEASE);
+    (void)__atomic_exchange_n(lk, 0u, __ATOMIC_SEQ_CST);
 }
 
 static __attribute__((noinline)) uint32_t fitq_run_expert_blob_batch(

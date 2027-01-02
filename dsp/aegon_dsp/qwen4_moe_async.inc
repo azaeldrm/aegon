@@ -1935,7 +1935,9 @@ static int q4p_run_moe_group_batch_into(
         }
 
         if (direct_accum && n_groups > 0u) {
-            __builtin_memset(g_q4p_tok_lock, 0, (size_t)batch * sizeof(uint32_t));
+            for (uint32_t t = 0u; t < batch; t++) {
+                g_q4p_tok_lock[t][0] = 0u;
+            }
         }
         uint64_t total_pairs = 0u;
         uint32_t n_cold = 0u;

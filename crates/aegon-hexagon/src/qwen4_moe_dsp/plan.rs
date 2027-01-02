@@ -66,7 +66,7 @@ pub(super) fn q4p_batch_fits_l2(cfg: &Qwen4MoeConfig, batch: usize) -> bool {
 
 pub(super) const Q4P_Q2G_TOK_STRIDE: usize = 2432;
 pub(super) const Q4P_Q3G_TOK_STRIDE: usize = 2688;
-pub(super) const Q4P_TOTAL_L2_BYTES: usize = 33792 * 1024;
+pub(super) const Q4P_TOTAL_L2_BYTES: usize = 34816 * 1024;
 
 pub(super) fn supports_big_prefill_batch(cfg: &Qwen4MoeConfig) -> bool {
     cfg.hc_count > 1
