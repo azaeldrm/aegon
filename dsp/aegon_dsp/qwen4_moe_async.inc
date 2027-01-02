@@ -1768,23 +1768,53 @@ static void q4p_fma_scaled_add(float *dst, const float *src, float w, uint32_t h
     }
 }
 
+static inline uint32_t fitq_expert_record_sync_bytes(
+    const fitq_expert_hdr_t *hdr, uint32_t max_bytes
+) {
+    if (!hdr || hdr->magic != FITQ_EXPERT_MAGIC) return 128u;
+    if (hdr->gu_code_id > FITQ_PLAIN8_CODE_ID || hdr->dn_code_id > FITQ_PLAIN8_CODE_ID) return 128u;
+    uint32_t hs = hdr->hs;
+    uint32_t inter = hdr->inter;
+    if (hs == 0u || inter == 0u || hs > 2048u || inter > 2048u || (hs & 15u) != 0u || (inter & 15u) != 0u) {
+        return 128u;
+    }
+    uint32_t gu_n = 2u * inter;
+    uint32_t gu_w = (hdr->gu_code_id == FITQ_PLAIN8_CODE_ID)
+        ? ((gu_n * hs) >> 2)
+        : ((gu_n >> 4) * (hs >> 4) * g_fitq_codes[hdr->gu_code_id].words_per_tile);
+    uint32_t dn_w = (hdr->dn_code_id == FITQ_PLAIN8_CODE_ID)
+        ? ((hs * inter) >> 2)
+        : ((hs >> 4) * (inter >> 4) * g_fitq_codes[hdr->dn_code_id].words_per_tile);
+    uint32_t end_w = 20u;
+    uint32_t e;
+    e = hdr->gu_streams_off_w + gu_w; if (e > end_w) end_w = e;
+    e = hdr->gu_srow_off_w + gu_n;    if (e > end_w) end_w = e;
+    if (hdr->gu_rot_out > 1u) { e = hdr->gu_out_signs_off_w + ((gu_n + 31u) >> 5); if (e > end_w) end_w = e; }
+    if (hdr->gu_rot_in > 1u)  { e = hdr->gu_in_signs_off_w + ((hs + 31u) >> 5);    if (e > end_w) end_w = e; }
+    e = hdr->dn_streams_off_w + dn_w; if (e > end_w) end_w = e;
+    e = hdr->dn_srow_off_w + hs;      if (e > end_w) end_w = e;
+    if (hdr->dn_rot_out > 1u) { e = hdr->dn_out_signs_off_w + ((hs + 31u) >> 5);   if (e > end_w) end_w = e; }
+    if (hdr->dn_rot_in > 1u)  { e = hdr->dn_in_signs_off_w + ((inter + 31u) >> 5); if (e > end_w) end_w = e; }
+    uint32_t bytes = ((end_w << 2) + 127u) & ~127u;
+    if (max_bytes > 0u && bytes > max_bytes) bytes = max_bytes;
+    return bytes;
+}
+
 static void run_q4p_sync_groups_slice(uint32_t tid) {
     const qwen4_exp_group_t *groups = g_ctx.q4p_sync_job.groups;
     uint32_t n_groups = g_ctx.q4p_sync_job.n_groups;
-    uint32_t sb = g_ctx.q4p_sync_job.sync_bytes;
+    uint32_t max_sb = g_ctx.q4p_sync_job.sync_bytes;
     uint32_t nt = g_ctx.n_threads;
-    if (sb == 0u || nt == 0u) return;
-    uint32_t chunk = ((sb + nt - 1u) / nt + 127u) & ~127u;
-    uint32_t b0 = tid * chunk;
-    if (b0 >= sb) return;
-    uint32_t len = sb - b0;
-    if (len > chunk) len = chunk;
-    uint32_t prev_va = 0u;
-    for (uint32_t g = 0u; g < n_groups; g++) {
+    if (max_sb == 0u || nt == 0u) return;
+    for (uint32_t g = tid; g < n_groups; g += nt) {
         uint32_t va = groups[g].exp_dsp_va;
-        if (va == 0u || va == prev_va) continue;
-        prev_va = va;
-        udma_dcache_clean_range((const uint8_t *)(uintptr_t)va + b0, len);
+        if (va == 0u || (g > 0u && va == groups[g - 1u].exp_dsp_va)) continue;
+        const uint8_t *rec = (const uint8_t *)(uintptr_t)va;
+        udma_dcache_clean_range(rec, 128u);
+        uint32_t sb = fitq_expert_record_sync_bytes((const fitq_expert_hdr_t *)rec, max_sb);
+        if (sb > 128u) {
+            udma_dcache_clean_range(rec + 128u, sb - 128u);
+        }
     }
 }
 
